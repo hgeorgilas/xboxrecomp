@@ -123,6 +123,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_bridge.c | - | g_is_spawned_thread | tls | reset | kernel | thread is spawned; its guest stack top |
 | src/kernel/kernel_bridge.c | - | g_thread_stack_top | tls | reset | kernel | thread is spawned; its guest stack top |
 | src/kernel/kernel_bridge.c | - | g_defer_io_apc | file_static | keep | - | deferred I/O APC config |
+| src/kernel/kernel_bridge.c | nt_va_align | align | local_static | keep | - | env cache (RECOMP_NT_VA_ALIGN) |
 | src/kernel/kernel_bridge.c | thread_set_os_name | set_desc | local_static | constant | - | host SetThreadDescription pointer lookup |
 | src/kernel/kernel_bridge.c | thread_set_os_name | resolved | local_static | constant | - | host SetThreadDescription pointer lookup |
 | src/kernel/kernel_bridge.c | xbox_log_thread_role | main_tid | local_static | keep | - | host main thread id for role logs |
@@ -227,6 +228,16 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_bridge.c | - | g_thunk_table_count | file_static | constant | - | thunk table address parsed from the XBE header |
 | src/kernel/kernel_bridge.c | - | g_ordinal_remap | file_static | constant | - | per-title ordinal remap the game sets |
 | src/kernel/kernel_bridge.c | - | g_ordinal_remap_count | file_static | constant | - | per-title ordinal remap the game sets |
+| src/kernel/kernel_bridge.c | bridge_NtSetTimerEx | warned | local_static | keep | - | warn-once guard |
+
+### src/kernel/file_read_filter.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/file_read_filter.c | - | s_filter | file_static | keep | - | read filters (mod API 13), host fn pointers |
+| src/kernel/file_read_filter.c | - | s_nfilter | file_static | keep | - | read filter count |
+| src/kernel/file_read_filter.c | - | s_open | file_static | keep | - | filtered handles; each open of a handle value rewrites its entry, so a reset's reused handle never keeps another file's filters |
+| src/kernel/file_read_filter.c | - | s_lock | file_static | keep | - | host spin lock over the handle table, never held at a stop point |
 
 ### src/kernel/kernel_file.c
 
@@ -244,6 +255,9 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_file.c | - | s_saves_stamp | file_static | keep | - | save write stamp and generation, monotonic host counters |
 | src/kernel/kernel_file.c | - | s_saves_gen | file_static | keep | - | save write stamp and generation, monotonic host counters |
 | src/kernel/kernel_file.c | - | s_saves_lock | file_static | keep | - | host lock guarding module state |
+| src/kernel/kernel_file.c | - | s_utility_sectors_per_cluster | file_static | reset | kernel | utility cluster size from the XBE init flags; set again by the layout init |
+| src/kernel/kernel_file.c | - | s_cache_vol | file_static | reset | kernel | guest volume handles opened on a cache partition |
+| src/kernel/kernel_file.c | handle_granted_access | query | local_static | constant | - | host ntdll entry point resolved once |
 
 ### src/kernel/kernel_guest_cpu.c
 
@@ -252,7 +266,16 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_guest_cpu.c | - | g_xbox_guest_cpu_waiters | global | reset | kernel | guest CPU lock waiter count and preempt request |
 | src/kernel/kernel_guest_cpu.c | - | g_xbox_guest_cpu_preempt | global | reset | kernel | guest CPU lock waiter count and preempt request |
 | src/kernel/kernel_guest_cpu.c | - | s_lock | file_static | keep | - | host lock and CV for the guest CPU lock |
-| src/kernel/kernel_guest_cpu.c | - | s_cv | file_static | keep | - | host lock and CV for the guest CPU lock |
+| src/kernel/kernel_guest_cpu.c | - | t_cv | tls | keep | - | per-thread host CV a waiter sleeps on, never destroyed |
+| src/kernel/kernel_guest_cpu.c | - | t_cv_ready | tls | keep | - | per-thread host CV a waiter sleeps on, never destroyed |
+| src/kernel/kernel_guest_cpu.c | - | s_rewake | file_static | reset | kernel | guest CPU lock state: a wake since the last take |
+| src/kernel/kernel_guest_cpu.c | - | s_wakes | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_vain | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_kicks_kept | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_wakes_total | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_vain_total | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_kicks_kept_total | file_static | keep | - | guest CPU lock wake statistics |
+| src/kernel/kernel_guest_cpu.c | - | s_poll_ms | file_static | keep | - | waiter poll period, a ctest knob (xbox_GuestCpuTestPoll) |
 | src/kernel/kernel_guest_cpu.c | - | s_once | once | keep | - | no rerun: env config read only |
 | src/kernel/kernel_guest_cpu.c | - | s_on | file_static | keep | - | guest CPU lock config |
 | src/kernel/kernel_guest_cpu.c | - | s_trace_ns | file_static | keep | - | guest CPU lock config |
@@ -395,6 +418,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_hal.c | - | s_irq_mode | file_static | keep | - | IRQ config from env |
 | src/kernel/kernel_hal.c | - | s_irq_force | file_static | keep | - | IRQ config from env |
 | src/kernel/kernel_hal.c | - | s_dpc_on | file_static | keep | - | IRQ config from env |
+| src/kernel/kernel_hal.c | - | s_dpc_wake | file_static | keep | - | IRQ config from env |
 | src/kernel/kernel_hal.c | - | t_guest_thread | tls | reset | kernel | marks this thread as a guest thread |
 | src/kernel/kernel_hal.c | - | t_in_dpc | tls | reset | kernel | thread is inside an ISR or DPC |
 | src/kernel/kernel_hal.c | - | s_irq_wait_ns | file_static | keep | - | IRQ config from env |
@@ -509,7 +533,6 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_path.c | - | s_initialized | file_static | keep | - | host path config resolved at path init |
 | src/kernel/kernel_path.c | xbox_path_init | subs | local_static | constant | - | fixed path substitution tables |
 | src/kernel/kernel_path.c | xbox_path_init | names | local_static | constant | - | fixed path substitution tables |
-| src/kernel/kernel_path.c | - | s_case_warned | file_static | keep | - | host path config resolved at path init |
 | src/kernel/kernel_path.c | xbox_path_adopt_legacy_saves | names | local_static | constant | - | fixed legacy save names |
 
 ### src/kernel/kernel_prof.c
@@ -579,6 +602,9 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_rtl.c | crt_lock_trace | all | local_static | keep | - | CRT lock trace env cache |
 | src/kernel/kernel_rtl.c | crt_lock_trace | watch | local_static | keep | - | CRT lock trace env cache |
 | src/kernel/kernel_rtl.c | crt_lock_trace | watch_va | local_static | keep | - | CRT lock trace env cache |
+| src/kernel/kernel_rtl.c | - | g_cs_sem_memo | file_static | reset | kernel | guest CS address to host semaphore memo |
+| src/kernel/kernel_rtl.c | - | g_cs_sem_lock | file_static | keep | - | host lock guarding module state |
+| src/kernel/kernel_rtl.c | - | g_cs_sem_once | once | keep | - | no rerun: host lock init only |
 
 ### src/kernel/kernel_sync.c
 
@@ -587,6 +613,17 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_sync.c | - | g_timer_queue | file_static | reset | kernel | host timer queue holding guest KTIMER/DPC callbacks; delete timers |
 | src/kernel/kernel_sync.c | - | g_timer_cs | file_static | keep | - | host lock for the timer queue |
 | src/kernel/kernel_sync.c | - | g_timer_cs_init | once | keep | - | no rerun: host lock init only |
+
+### src/kernel/kernel_suspend_trace.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/kernel_suspend_trace.c | - | s_on | file_static | keep | - | suspend-trace diagnostic, process-wide |
+| src/kernel/kernel_suspend_trace.c | - | s_va | file_static | keep | - | suspend-trace diagnostic, process-wide |
+| src/kernel/kernel_suspend_trace.c | - | s_slot | file_static | keep | - | suspend-trace diagnostic, process-wide |
+| src/kernel/kernel_suspend_trace.c | - | s_slot_full | file_static | keep | - | suspend-trace diagnostic, process-wide |
+| src/kernel/kernel_suspend_trace.c | - | s_t0 | file_static | keep | - | suspend-trace diagnostic, process-wide |
+| src/kernel/kernel_suspend_trace.c | - | s_started | once | keep | - | suspend-trace diagnostic, process-wide |
 
 ### src/kernel/kernel_thread.c
 
@@ -618,17 +655,23 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_user_apc.c | - | t_count | file_static | reset | kernel | per-thread user APC ring with guest routine VAs |
 | src/kernel/kernel_user_apc.c | - | t_seq | file_static | reset | kernel | per-thread user APC ring with guest routine VAs |
 
+### src/kernel/kernel_keys.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/kernel_keys.c | - | xbox_EEPROMKey | global | constant | - | host-native kernel data; bridge uses guest copies instead |
+| src/kernel/kernel_keys.c | - | xbox_HDKey | global | constant | - | host-native kernel data; bridge uses guest copies instead |
+| src/kernel/kernel_keys.c | - | xbox_SignatureKey | global | constant | - | host-native kernel data; bridge uses guest copies instead |
+| src/kernel/kernel_keys.c | - | xbox_LANKey | global | constant | - | host-native kernel data; bridge uses guest copies instead |
+| src/kernel/kernel_keys.c | - | xbox_AlternateSignatureKeys | global | constant | - | host-native kernel data; bridge uses guest copies instead |
+| src/kernel/kernel_keys.c | xbox_saves_keys_id | id | local_static | constant | - | key id string, the same on every boot |
+
 ### src/kernel/kernel_xbox.c
 
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/kernel/kernel_xbox.c | - | xbox_HardwareInfo | global | constant | - | host-native kernel data; bridge uses guest copies instead |
 | src/kernel/kernel_xbox.c | - | xbox_KrnlVersion | global | constant | - | host-native kernel data; bridge uses guest copies instead |
-| src/kernel/kernel_xbox.c | - | xbox_EEPROMKey | global | constant | - | host-native kernel data; bridge uses guest copies instead |
-| src/kernel/kernel_xbox.c | - | xbox_HDKey | global | constant | - | host-native kernel data; bridge uses guest copies instead |
-| src/kernel/kernel_xbox.c | - | xbox_SignatureKey | global | constant | - | host-native kernel data; bridge uses guest copies instead |
-| src/kernel/kernel_xbox.c | - | xbox_LANKey | global | constant | - | host-native kernel data; bridge uses guest copies instead |
-| src/kernel/kernel_xbox.c | - | xbox_AlternateSignatureKeys | global | constant | - | host-native kernel data; bridge uses guest copies instead |
 | src/kernel/kernel_xbox.c | - | xbox_XePublicKeyData | global | constant | - | host-native kernel data; bridge uses guest copies instead |
 | src/kernel/kernel_xbox.c | - | g_image_filename | file_static | constant | - | host-native kernel data; bridge uses guest copies instead |
 | src/kernel/kernel_xbox.c | - | xbox_XeImageFileName | global | constant | - | host-native kernel data; bridge uses guest copies instead |
@@ -636,7 +679,68 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/kernel_xbox.c | - | xbox_LaunchDataPage | global | constant | - | host-native kernel data; bridge uses guest copies instead |
 | src/kernel/kernel_xbox.c | - | s_tz | file_static | constant | - | host time zone, read once |
 | src/kernel/kernel_xbox.c | tz_init | done | local_static | constant | - | time zone read-once guard |
-| src/kernel/kernel_xbox.c | xbox_saves_keys_id | id | local_static | constant | - | key id string, the same on every boot |
+
+### src/kernel/nv2a_glyph_pages.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_glyph_pages.c | - | s_file | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_rows | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_count | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_page_w | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_page_h | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_fmt | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_cell_w | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_cell_h | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_gw | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_gh | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_max | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_nscales | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_scales | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_ramp | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_registered | once | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_trace | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_stats | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_slots | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_stamp | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_out | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | - | s_out_cap | file_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | cell_xbr | in | local_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+| src/kernel/nv2a_glyph_pages.c | cell_xbr | tmp | local_static | keep | - | glyph file and composition buffers (textures.glyphs), host-side, keyed by content |
+
+### src/kernel/nv2a_host_image.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_host_image.c | - | s_prov | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
+| src/kernel/nv2a_host_image.c | - | s_n | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
+| src/kernel/nv2a_host_image.c | - | s_scale | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
+| src/kernel/nv2a_host_image.c | - | s_answers | file_static | keep | - | host image providers (textures.glyphs), host-side; the guest is never read outside a call |
+| src/kernel/nv2a_host_image.c | - | s_slot | file_static | keep | - | switched providers (a mod's) and their want, host-side |
+| src/kernel/nv2a_host_image.c | - | s_nslots | file_static | keep | - | switched provider count, fixed before the guest starts |
+| src/kernel/nv2a_host_image.c | - | s_slot_gen | file_static | keep | - | monotonic want counter |
+| src/kernel/nv2a_host_image.c | - | s_slot_seen | file_static | keep | - | want counter the walker last applied |
+
+### src/kernel/nv2a_xbr.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_xbr.c | - | s_cut | file_static | keep | - | xBR coverage tables, constant once built |
+| src/kernel/nv2a_xbr.c | - | s_ncut | file_static | keep | - | xBR coverage tables, constant once built |
+| src/kernel/nv2a_xbr.c | - | s_tables_done | file_static | keep | - | xBR coverage tables, constant once built |
+| src/kernel/nv2a_xbr.c | - | s_scratch | file_static | keep | - | scratch planes, rewritten by every call |
+| src/kernel/nv2a_xbr.c | - | s_scratch_cap | file_static | keep | - | scratch planes, rewritten by every call |
+
+### src/kernel/recomp_diff.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/recomp_diff.c | - | g_trace | file_static | keep | - | debug diff trace ring, per-run debug state |
+| src/kernel/recomp_diff.c | - | g_trace_written | file_static | keep | - | debug diff trace ring, per-run debug state |
+| src/kernel/recomp_diff.c | - | g_filter_begin | file_static | keep | - | debug diff trace filter from env |
+| src/kernel/recomp_diff.c | - | g_filter_end | file_static | keep | - | debug diff trace filter from env |
+| src/kernel/recomp_diff.c | - | g_ring | file_static | keep | - | debug diff trace ring, per-run debug state |
+| src/kernel/recomp_diff.c | - | g_written | file_static | keep | - | debug diff trace ring, per-run debug state |
 
 ### src/kernel/recomp_hook.c
 
@@ -648,6 +752,28 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/recomp_hook.c | - | s_nq | file_static | keep | - | mod hook chains published at init; code VAs fixed |
 | src/kernel/recomp_hook.c | - | s_chains | file_static | keep | - | mod hook chains published at init; code VAs fixed |
 | src/kernel/recomp_hook.c | - | s_published | file_static | keep | - | mod hook chains published at init; code VAs fixed |
+
+### src/kernel/recomp_store_trace.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/recomp_store_trace.c | - | g_store_trace_state | global | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | g_store_trace_nranges | global | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | g_store_trace_lo | global | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | g_store_trace_hi | global | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | t_ring | tls | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | s_rings | file_static | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | s_fd | file_static | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | s_last_flush_frame | file_static | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | s_frames | file_static | keep | - | test seam: the frame clock the trace reads |
+| src/kernel/recomp_store_trace.c | - | s_old_int | file_static | keep | - | host signal handler chained to at exit |
+| src/kernel/recomp_store_trace.c | - | s_old_term | file_static | keep | - | host signal handler chained to at exit |
+| src/kernel/recomp_store_trace.c | recomp_store_trace_init | exits_taken | local_static | keep | - | no rerun: exit, signal and death hooks stay registered |
+| src/kernel/recomp_store_trace.c | - | s_seq | file_static | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | s_rows | file_static | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | s_max_rows | file_static | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | s_threads | file_static | keep | - | debug store trace: ranges, rings and file run on across a reset |
+| src/kernel/recomp_store_trace.c | - | s_lock | file_static | keep | - | host lock, never held at a stop point |
 
 ### src/kernel/recomp_trace.c
 
@@ -688,6 +814,8 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/xbox_memory_layout.c | - | g_span_base | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_span_size | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_span_whole_window | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
+| src/kernel/xbox_memory_layout.c | - | g_early_window | file_static | keep | - | host reservation of the guest window before layout init; adopted as the span or released by init and shutdown |
+| src/kernel/xbox_memory_layout.c | - | g_span_method | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_tiled_view | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_contig_memory | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_nv2a_memory | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
@@ -745,10 +873,13 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/xbox_memory_layout.c | - | g_scanned_put | file_static | reset | pgraph | DMA_PUT the walker executed to; guest pushbuffer restarts |
 | src/kernel/xbox_memory_layout.c | - | g_kick_wait_ns | file_static | keep | - | kick statistics |
 | src/kernel/xbox_memory_layout.c | - | g_kick_event | file_static | keep | - | kick and run-ahead config from env |
+| src/kernel/xbox_memory_layout.c | - | g_kick_spin_ns | file_static | keep | - | kick and run-ahead config from env |
+| src/kernel/xbox_memory_layout.c | - | g_kick_walked | file_static | keep | - | ack thread report and idle timing |
 | src/kernel/xbox_memory_layout.c | - | g_kick_wake | file_static | keep | - | nv2a-kick thread handle and wake object; thread keeps running |
 | src/kernel/xbox_memory_layout.c | xbox_Nv2aKickReport | last_cpu | local_static | keep | - | kick report statistics |
 | src/kernel/xbox_memory_layout.c | - | g_run_ahead | file_static | keep | - | kick and run-ahead config from env |
 | src/kernel/xbox_memory_layout.c | - | g_gr_notify_mask | file_static | keep | - | kick and run-ahead config from env |
+| src/kernel/xbox_memory_layout.c | - | g_gr_callbacks | file_static | keep | - | kick and run-ahead config from env |
 | src/kernel/xbox_memory_layout.c | - | g_run_ahead_depth | file_static | keep | - | kick and run-ahead config from env |
 | src/kernel/xbox_memory_layout.c | - | g_walk_acks | file_static | reset | pgraph | acks given in the walk in progress |
 | src/kernel/xbox_memory_layout.c | - | g_gr | file_static | reset | pgraph | pending and queued PGRAPH notify state |
@@ -762,6 +893,7 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/xbox_memory_layout.c | nv2a_ack_thread | report_ms | local_static | keep | - | ack thread report and idle timing |
 | src/kernel/xbox_memory_layout.c | nv2a_ack_thread | last_start | local_static | keep | - | ack thread report and idle timing |
 | src/kernel/xbox_memory_layout.c | nv2a_ack_thread | last_active | local_static | keep | - | ack thread report and idle timing |
+| src/kernel/xbox_memory_layout.c | nv2a_ack_thread | last_work | local_static | keep | - | ack thread report and idle timing |
 | src/kernel/xbox_memory_layout.c | - | g_kernel_memory | file_static | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_xbox_mem_offset | global | keep | - | host mapping of the guest window; cleared in place, never unmapped |
 | src/kernel/xbox_memory_layout.c | - | g_xbox_image_lo | global | keep | - | XBE image and region geometry; same image reloads |
@@ -884,6 +1016,8 @@ The key of a row is `file | scope | name`; line numbers are not part of it.
 | src/kernel/xbox_memory_layout.c | heap_quarantine_limit | limit | local_static | keep | - | quarantine limit env cache |
 | src/kernel/xbox_memory_layout.c | heap_trace_va | init | once | keep | - | no rerun: env trace VA read only |
 | src/kernel/xbox_memory_layout.c | heap_trace_va | va | local_static | keep | - | heap trace VA env cache |
+| src/kernel/xbox_memory_layout.c | xbox_PhysRamAlias | alias | local_static | keep | - | env cache |
+| src/kernel/xbox_memory_layout.c | heap_alloc_locked | split | local_static | keep | - | env cache |
 
 ### src/kernel/kernel_reset_probe.c
 
@@ -960,12 +1094,27 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_backend_common.c | - | s_rt_hashes | file_static | keep | - | render-target hash counter stat |
+| src/kernel/nv2a_backend_common.c | - | s_rt_hash_bytes | file_static | keep | - | render-target hash bytes stat |
+| src/kernel/nv2a_backend_common.c | - | s_rt_hash_ns | file_static | keep | - | render-target hash time stat |
+| src/kernel/nv2a_backend_common.c | - | nv2a_rt_own_cost_on | global | keep | - | cached RECOMP_TRACE=pb_cost read (nv2a_pb_cost_init) |
+| src/kernel/nv2a_backend_common.c | - | nv2a_occ_wait_us | global | keep | - | settle wait total stat; the walker reads differences |
 | src/kernel/nv2a_backend_common.c | - | s_host_opts | file_static | keep | - | enhance options and pending menu requests, host settings |
 | src/kernel/nv2a_backend_common.c | - | s_req_opts | file_static | keep | - | enhance options and pending menu requests, host settings |
 | src/kernel/nv2a_backend_common.c | - | s_req_mask | file_static | keep | - | enhance options and pending menu requests, host settings |
 | src/kernel/nv2a_backend_common.c | - | s_req_lock | file_static | keep | - | host spinlock |
+| src/kernel/nv2a_backend_common.c | - | s_vsync_mode | file_static | keep | - | present.vsync mode (stock, on, off), host setting |
 | src/kernel/nv2a_backend_common.c | - | s_req_pending | file_static | keep | - | enhance options and pending menu requests, host settings |
 | src/kernel/nv2a_backend_common.c | - | s_opts_gen | file_static | keep | - | options generation; backends cache it, must not go back |
+| src/kernel/nv2a_backend_common.c | - | s_req_pack | file_static | keep | - | pack file the menu asked for, host settings |
+| src/kernel/nv2a_backend_common.c | - | s_pack_said | file_static | keep | - | outcome of the last menu pack load, host files |
+| src/kernel/nv2a_backend_common.c | - | s_pack_seq | file_static | keep | - | count of menu pack loads, must not go back |
+| src/kernel/nv2a_backend_common.c | - | s_host_max_dim | file_static | keep | - | GPU largest texture side, set by the backend at device init |
+| src/kernel/nv2a_backend_common.c | - | s_scale_asked | file_static | keep | - | render.scale the player asked for, host setting |
+| src/kernel/nv2a_backend_common.c | scale_fit_device | said_asked | local_static | keep | - | log-once guard |
+| src/kernel/nv2a_backend_common.c | scale_fit_device | said_used | local_static | keep | - | log-once guard |
+| src/kernel/nv2a_backend_common.c | - | s_scale_wh | file_static | keep | - | largest display mode seen, the frame render.scale is fitted to; only grows so the scale cannot swing |
+| src/kernel/nv2a_backend_common.c | - | s_scale_live | file_static | keep | - | a flip has run: refits go through the request queue from then on |
+| src/kernel/nv2a_backend_common.c | nv2a_host_target_fail | said_n | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_backend_common.c | - | s_hud_state | file_static | reset | enhance | HUD layer active flag and guest target size |
 | src/kernel/nv2a_backend_common.c | - | s_frame_wh | file_static | reset | renderer.common | last guest frame size |
 | src/kernel/nv2a_backend_common.c | nv2a_bump_trace | seen | local_static | keep | - | trace dedupe list |
@@ -985,6 +1134,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_backend_common.h | nv2a_rt_reject_new | set | local_static | keep | - | trace dedupe set per translation unit |
+| src/kernel/nv2a_backend_common.h | nv2a_csc_note | noted | local_static | keep | - | log-once guard per translation unit |
 
 ### src/kernel/nv2a_dbg_draw.c
 
@@ -1035,13 +1185,30 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_overlay_font.c | - | s_font | file_static | keep | - | baked font atlas, host |
-| src/kernel/nv2a_overlay_font.c | token_px | px | local_static | constant | - | fixed theme token sizes |
+| src/kernel/nv2a_overlay_font.c | - | s_zero | file_static | keep | - | baked plain-zero glyph bitmaps, host |
+| src/kernel/nv2a_overlay_font.c | face_of | m | local_static | keep | - | the face's vertical metrics, read once, host |
+| src/kernel/nv2a_overlay_font.c | face_of | loaded | local_static | keep | - | face metrics read flag |
 
 ### src/kernel/nv2a_overlay_glyph.c
 
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/kernel/nv2a_overlay_glyph.c | - | s_namer | file_static | keep | - | glyph namer callback, host UI |
+
+### src/kernel/nv2a_overlay_theme.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_overlay_theme.c | - | nv2a_ovl_theme_veto | global | constant | - | a test hook, zero in a game; never written outside tests/overlay_theme |
+
+### src/kernel/nv2a_overlay_touch.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_overlay_touch.c | - | s_cs | file_static | constant | - | corner cos/sin lookup table from fixed angles |
+| src/kernel/nv2a_overlay_touch.c | - | s_cs_ready | once | keep | - | no rerun: the corner table stays valid |
+| src/kernel/nv2a_overlay_touch.c | - | s_cs_on | file_static | keep | - | whether outline() reads the corner table, host UI |
+| src/kernel/nv2a_overlay_touch.c | - | s_tc | file_static | keep | - | touch layer's cached pieces and counters, host overlay cache |
 
 ### src/kernel/nv2a_overlay_ui.c
 
@@ -1053,6 +1220,18 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_overlay_ui.c | - | s_probe | file_static | keep | - | UI scale and display probe, host |
 | src/kernel/nv2a_overlay_ui.c | - | s_probed | file_static | keep | - | UI scale and display probe, host |
 | src/kernel/nv2a_overlay_ui.c | - | s_comp | file_static | keep | - | UI scale and display probe, host |
+| src/kernel/nv2a_overlay_ui.c | - | s_theme | file_static | keep | - | the overlay theme in force, host UI; set once at enhance start |
+
+### src/kernel/nv2a_pb_cost.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_pb_cost.c | - | nv2a_pb_cost_on | global | keep | - | cached RECOMP_TRACE=pb_cost read |
+| src/kernel/nv2a_pb_cost.c | - | nv2a_pb_cost_ticks | global | keep | - | profiler totals, cleared each flip |
+| src/kernel/nv2a_pb_cost.c | - | s_cost_last | file_static | keep | - | profiler clock and counter baseline |
+| src/kernel/nv2a_pb_cost.c | - | s_m_ticks | file_static | keep | - | per-method profiler totals, cleared each table |
+| src/kernel/nv2a_pb_cost.c | - | s_m_calls | file_static | keep | - | per-method call counts, cleared each table |
+| src/kernel/nv2a_pb_cost.c | - | s_m_flips | file_static | keep | - | flips since the last method table |
 
 ### src/kernel/nv2a_pb_exec.c
 
@@ -1084,6 +1263,10 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_pb_exec.c | - | s_sema_releases | file_static | reset | pgraph | semaphore release state, guest addresses |
 | src/kernel/nv2a_pb_exec.c | - | s_sema_last_va | file_static | reset | pgraph | semaphore release state, guest addresses |
 | src/kernel/nv2a_pb_exec.c | - | s_sema_last_value | file_static | reset | pgraph | semaphore release state, guest addresses |
+| src/kernel/nv2a_pb_exec.c | - | s_sema_q | file_static | reset | pgraph | semaphore releases queued behind a pending report |
+| src/kernel/nv2a_pb_exec.c | - | s_sema_written_value | file_static | reset | pgraph | last released value in memory |
+| src/kernel/nv2a_pb_exec.c | - | s_sema_deferred | file_static | reset | pgraph | queued releases since the last flip line |
+| src/kernel/nv2a_pb_exec.c | - | s_sema_defer | file_static | keep | - | cached env override |
 | src/kernel/nv2a_pb_exec.c | - | s_zpass_count | file_static | reset | pgraph | zpass report state of guest |
 | src/kernel/nv2a_pb_exec.c | - | s_zpass_enable | file_static | reset | pgraph | zpass report state of guest |
 | src/kernel/nv2a_pb_exec.c | - | t_cnt | file_static | keep | - | thread-local raster counters |
@@ -1174,6 +1357,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_pb_exec.c | - | s_ff_cache_next | file_static | keep | - | fixed-function cache keyed by content |
 | src/kernel/nv2a_pb_exec.c | - | s_ff_serial | file_static | keep | - | backends memoise shaders on it; never reset |
 | src/kernel/nv2a_pb_exec.c | - | s_ff_save | file_static | reset | pgraph | fixed-function state from guest |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_cache | file_static | reset | pgraph | lit-tail cache keyed by guest upload count (prog_dwords) |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_cache_n | file_static | reset | pgraph | lit-tail cache keyed by guest upload count (prog_dwords) |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_cache_next | file_static | reset | pgraph | lit-tail cache keyed by guest upload count (prog_dwords) |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_active | file_static | reset | pgraph | lit-tail state from guest |
+| src/kernel/nv2a_pb_exec.c | - | s_lit_save | file_static | reset | pgraph | lit-tail state from guest |
+| src/kernel/nv2a_pb_exec.c | lit_begin | said | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_pb_exec.c | vsh_note_program | said | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_pb_exec.c | - | s_zbc | file_static | reset | renderer.common | depth slots keyed by guest zeta offset |
 | src/kernel/nv2a_pb_exec.c | - | s_zb_z | file_static | reset | renderer.common | depth slots keyed by guest zeta offset |
@@ -1258,6 +1447,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_pb_exec.c | raster_batch | ab | local_static | keep | - | cached env read for A/B check |
 | src/kernel/nv2a_pb_exec.c | - | s_backend | file_static | constant | - | backend function table set at init |
 | src/kernel/nv2a_pb_exec.c | - | s_report_owed | file_static | reset | pgraph | pending guest report writes |
+| src/kernel/nv2a_pb_exec.c | - | s_report_owed_va | file_static | reset | pgraph | walk place of the oldest owed report |
+| src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_checkpoint_try | defer | local_static | keep | - | cached env override |
 | src/kernel/nv2a_pb_exec.c | get_report | fixed_set | local_static | keep | - | cached env override |
 | src/kernel/nv2a_pb_exec.c | get_report | fixed | local_static | keep | - | cached env override |
 | src/kernel/nv2a_pb_exec.c | - | s_gpu_backend_batches | file_static | keep | - | stats totals |
@@ -1274,16 +1465,25 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_pb_exec.c | vsh_note_gpu | on | local_static | keep | - | cached env read |
 | src/kernel/nv2a_pb_exec.c | draw_primitive | shown | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_pb_exec.c | - | s_mrg | file_static | reset | pgraph | draw merge carry-over across methods |
+| src/kernel/nv2a_pb_exec.c | - | s_mrg_cull | file_static | reset | pgraph | draw merge carry-over across methods |
+| src/kernel/nv2a_pb_exec.c | - | s_mrg_front | file_static | reset | pgraph | draw merge carry-over across methods |
 | src/kernel/nv2a_pb_exec.c | - | s_batch_pure | file_static | reset | pgraph | draw merge carry-over across methods |
 | src/kernel/nv2a_pb_exec.c | - | s_mrg_save_n | file_static | reset | pgraph | draw merge carry-over across methods |
 | src/kernel/nv2a_pb_exec.c | - | s_mrg_save | file_static | reset | pgraph | draw merge carry-over across methods |
-| src/kernel/nv2a_pb_exec.c | merge_on | env | local_static | keep | - | cached env read |
-| src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | inited | once | reset | pgraph | rerun: s_gpu min/max, s_vsh.inl w=1; split out backend registration |
-| src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | mlog_flip | local_static | keep | - | cached env read |
-| src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | verbose | local_static | keep | - | cached env read |
+| src/kernel/nv2a_pb_exec.c | - | s_mrg_defer | file_static | reset | pgraph | draw merge carry-over across methods |
+| src/kernel/nv2a_pb_exec.c | - | s_mrg_defer_n | file_static | reset | pgraph | draw merge carry-over across methods |
+| src/kernel/nv2a_pb_exec.c | - | s_mrg_replay | file_static | reset | pgraph | draw merge carry-over across methods |
+| src/kernel/nv2a_pb_exec.c | merge_mode | env | local_static | keep | - | cached env read |
+| src/kernel/nv2a_pb_exec.c | - | s_mwhy | file_static | keep | - | pb_merge_why debug counters; zeroed each flip, continue across reset |
+| src/kernel/nv2a_pb_exec.c | merge_why_note | on | local_static | keep | - | cached env read |
+| src/kernel/nv2a_pb_exec.c | - | s_exec_inited | once | reset | pgraph | rerun: s_gpu min/max, s_vsh.inl w=1; split out backend registration |
+| src/kernel/nv2a_pb_exec.c | - | s_mlog_flip | file_static | keep | - | cached env read |
+| src/kernel/nv2a_pb_exec.c | - | s_diag_prologue | file_static | keep | - | cached env read |
+| src/kernel/nv2a_pb_exec.c | exec_diag_prologue | verbose | local_static | keep | - | cached env read |
+| src/kernel/nv2a_pb_exec.c | exec_diag_prologue | shown | local_static | keep | - | log-once guard |
+| src/kernel/nv2a_pb_exec.c | exec_diag_prologue | from | local_static | keep | - | cached env read |
+| src/kernel/nv2a_pb_exec.c | exec_diag_prologue | lines | local_static | keep | - | log line counter |
 | src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | shown | local_static | keep | - | log-once guard |
-| src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | from | local_static | keep | - | cached env read |
-| src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | lines | local_static | keep | - | log line counter |
 | src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | said | local_static | keep | - | log-once guard |
 | src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | prev | local_static | reset | pgraph | delta bases of s_gpu counters; wrap if s_gpu zeroed |
 | src/kernel/nv2a_pb_exec.c | nv2a_pb_exec_method | last_draws | local_static | reset | pgraph | delta bases of s_gpu counters; wrap if s_gpu zeroed |
@@ -1324,6 +1524,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_pb_scan.c | - | s_method | file_static | reset | pgraph | method header carried over between walks |
 | src/kernel/nv2a_pb_scan.c | - | s_noninc | file_static | reset | pgraph | method header carried over between walks |
 | src/kernel/nv2a_pb_scan.c | - | s_in_call | file_static | reset | pgraph | pushbuffer CALL nesting state of guest stream |
+| src/kernel/nv2a_pb_scan.c | - | s_top_va | file_static | reset | pgraph | top-level word the walk last started on |
 | src/kernel/nv2a_pb_scan.c | - | s_checkpoint | file_static | keep | - | run_ahead callback set at init |
 | src/kernel/nv2a_pb_scan.c | nv2a_pb_scan | inject | local_static | keep | - | debug inject env and log-once |
 | src/kernel/nv2a_pb_scan.c | nv2a_pb_scan | said | local_static | keep | - | debug inject env and log-once |
@@ -1361,6 +1562,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_present_chain.c | - | s_novr | file_static | keep | - | host present shader chain, params and library |
 | src/kernel/nv2a_present_chain.c | ovr_add | s_full_said | local_static | keep | - | host present shader chain, params and library |
 
+### src/kernel/nv2a_scene_ao.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_scene_ao.c | - | s_cfg | file_static | keep | - | render.ao config, cached from the enhancements layer |
+
 ### src/kernel/nv2a_stats.c
 
 | file | scope | name | kind | class | hook | why |
@@ -1394,7 +1601,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_tex_dump.c | - | s_rt | file_static | keep | - | debug dump catalog, content-hash keyed |
 | src/kernel/nv2a_tex_dump.c | - | s_rt_n | file_static | keep | - | debug dump catalog, content-hash keyed |
 | src/kernel/nv2a_tex_dump.c | hook_exit_once | hooked | local_static | keep | - | exit hook registered once |
-| src/kernel/nv2a_tex_dump.c | nv2a_tex_dump_upload | why | local_static | keep | - | stop-reason text for log |
+| src/kernel/nv2a_tex_dump.c | dump_upload | why | local_static | keep | - | stop-reason text for log |
+| src/kernel/nv2a_tex_dump.c | write_json | p8buf | local_static | keep | - | scratch text of a P8 sidecar, rewritten at each write |
 | src/kernel/nv2a_tex_dump.c | - | s_mag | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
 | src/kernel/nv2a_tex_dump.c | - | s_mag_tab | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
 | src/kernel/nv2a_tex_dump.c | - | s_mag_cap | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
@@ -1411,8 +1619,13 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_tex_pack.c | - | s_text_scale | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_kind_count | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_bc3_count | file_static | keep | - | texture pack keyed by content hash |
+| src/kernel/nv2a_tex_pack.c | - | s_recolour_count | file_static | keep | - | texture pack keyed by content hash |
+| src/kernel/nv2a_tex_pack.c | - | s_blend_count | file_static | keep | - | texture pack keyed by content hash |
+| src/kernel/nv2a_tex_pack.c | - | s_recolour_buf | file_static | keep | - | recolour output, rewritten at each upload from the bound palette |
+| src/kernel/nv2a_tex_pack.c | - | s_recolour_cap | file_static | keep | - | recolour output, rewritten at each upload from the bound palette |
 | src/kernel/nv2a_tex_pack.c | - | s_path | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_hits | file_static | keep | - | texture pack keyed by content hash |
+| src/kernel/nv2a_tex_pack.c | - | s_top_hits | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_lru_head | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_lru_tail | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_resident | file_static | keep | - | texture pack keyed by content hash |
@@ -1421,6 +1634,11 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_tex_pack.c | - | s_file_size | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_file_mtime | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_file_changed | file_static | keep | - | texture pack keyed by content hash |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_want | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_loaded | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_count | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_replaced | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_edits_err | file_static | keep | - | edit pack over the texture pack (textures.edits), host-side |
 | src/kernel/nv2a_tex_pack.c | - | s_mask | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_gen | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_miss | file_static | keep | - | texture pack keyed by content hash |
@@ -1434,7 +1652,35 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/kernel/nv2a_tex_pack.c | read_failed | said | local_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_version | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_bc1_count | file_static | keep | - | texture pack keyed by content hash |
+| src/kernel/nv2a_tex_pack.c | - | s_detile_count | file_static | keep | - | texture pack keyed by content hash |
 | src/kernel/nv2a_tex_pack.c | - | s_keep | file_static | keep | - | texture pack keyed by content hash |
+| src/kernel/nv2a_tex_pack.c | - | s_exact_only | file_static | keep | - | texture pack keyed by content hash |
+| src/kernel/nv2a_tex_pack.c | - | s_flip | file_static | keep | - | recolour volatile clock, host-side pack state |
+| src/kernel/nv2a_tex_pack.c | - | s_bump_flip | file_static | keep | - | recolour volatile clock, host-side pack state |
+| src/kernel/nv2a_tex_pack.c | - | s_volatile | file_static | keep | - | recolour volatile planes, reset at unload |
+| src/kernel/nv2a_tex_pack.c | - | s_rc_set | file_static | keep | - | last recolour lookup, for the miss tag |
+| src/kernel/nv2a_tex_pack.c | - | s_rc_hash | file_static | keep | - | last recolour lookup, for the miss tag |
+| src/kernel/nv2a_tex_pack.c | - | s_rc_why | file_static | keep | - | last recolour lookup, for the miss tag |
+| src/kernel/nv2a_tex_pack.c | - | s_rc_kind | file_static | keep | - | last recolour lookup, for the miss tag |
+| src/kernel/nv2a_tex_pack.c | - | s_stock | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_count | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_version | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_astc | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_hits | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_top_hits | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+| src/kernel/nv2a_tex_pack.c | - | s_stock_short | file_static | keep | - | stock transcode cache (textures.stock), host-side |
+
+### src/kernel/nv2a_vsh_cpu.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/kernel/nv2a_vsh_cpu.c | - | nv2a_vsh_count_on | global | keep | - | cached RECOMP_TRACE=pb_cost read (nv2a_pb_cost_init) |
+| src/kernel/nv2a_vsh_cpu.c | - | nv2a_vsh_run_count | global | keep | - | profiler totals, read as deltas |
+| src/kernel/nv2a_vsh_cpu.c | - | nv2a_vsh_step_count | global | keep | - | profiler totals, read as deltas |
+| src/kernel/nv2a_vsh_cpu.c | - | s_slices | file_static | keep | - | oPos slices keyed by the whole program words; a pure function of them |
+| src/kernel/nv2a_vsh_cpu.c | - | s_slice_next | file_static | keep | - | slice cache round-robin victim per set |
+| src/kernel/nv2a_vsh_cpu.c | - | nv2a_vsh_slice_hits | global | keep | - | profiler totals, read as deltas |
+| src/kernel/nv2a_vsh_cpu.c | - | nv2a_vsh_slice_misses | global | keep | - | profiler totals, read as deltas |
 
 ### src/nv2a/nv2a_core.c
 
@@ -1493,9 +1739,86 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/nv2a/nv2a_pgraph_d3d11.c | - | g_textures_loaded | file_static | constant | - | fixed textures loaded once |
 | src/nv2a/nv2a_pgraph_d3d11.c | - | g_pg | file_static | reset | pgraph | PGRAPH translator state from guest stream |
 
+### RECOMP_TRACE=pb_census state (nv2a_census.c, its hooks in the backends)
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/d3d/nv2a_pb_metal.m | - | s_census_key | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/d3d/nv2a_pb_metal.m | - | s_census_rc | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_backend_common.c | - | nv2a_occ_census | global | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | nv2a_census_on | global | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_every_flip | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_keys | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_vs | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_ps | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_feat | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_mode | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_rc_stages | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_tex_fmt | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_flip | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_win | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_wb | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_wb_bytes | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_ev | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_tex_bytes | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_tex_n | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_zero | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_min | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_max | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_val | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_nval | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_occ_more | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_cur_flip | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_cur_window | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_kps | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+| src/kernel/nv2a_census.c | - | s_kvs | file_static | keep | - | RECOMP_TRACE=pb_census totals and key sets (trace only) |
+
 ## HLE D3D8, translators, shader cache, D3D11 and Metal backends
 
-538 rows.
+541 rows.
+
+### src/d3d/d3d11_hlsl_vkd3d.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/d3d/d3d11_hlsl_vkd3d.c | d3d11_hlsl_version | v | local_static | constant | - | vkd3d-shader version string from the loaded library |
+
+### src/d3d/d3d11_host_sdl.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/d3d/d3d11_host_sdl.c | - | s_hlsl | file_static | constant | - | HLSL compiler version, the shader cache key |
+| src/d3d/d3d11_host_sdl.c | - | s_hold_w | file_static | keep | - | drawable size at the output hold's start |
+| src/d3d/d3d11_host_sdl.c | - | s_hold_h | file_static | keep | - | drawable size at the output hold's start |
+| src/d3d/d3d11_host_sdl.c | - | s_hold_saved | file_static | keep | - | the hold's drawable size is saved |
+| src/d3d/d3d11_host_sdl.c | - | s_rest_w | file_static | keep | - | the hold restore's target until the drawable shows it |
+| src/d3d/d3d11_host_sdl.c | - | s_rest_h | file_static | keep | - | the hold restore's target until the drawable shows it |
+| src/d3d/d3d11_host_sdl.c | - | s_rest_from_w | file_static | keep | - | the drawable when the hold restore was asked |
+| src/d3d/d3d11_host_sdl.c | - | s_rest_from_h | file_static | keep | - | the drawable when the hold restore was asked |
+| src/d3d/d3d11_host_sdl.c | - | s_rest_t | file_static | keep | - | when the hold restore was asked |
+
+### src/d3d/d3d11_host_win32.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/d3d/d3d11_host_win32.c | d3d11_host_now_ms | f | local_static | constant | - | QPC frequency |
+| src/d3d/d3d11_host_win32.c | d3d11_host_now_us | f | local_static | constant | - | QPC frequency |
+| src/d3d/d3d11_host_win32.c | - | s_dll | file_static | constant | - | d3dcompiler_47 module handle |
+| src/d3d/d3d11_host_win32.c | - | s_compile | file_static | constant | - | D3DCompile function pointer from loaded DLL |
+| src/d3d/d3d11_host_win32.c | - | s_create_blob | file_static | constant | - | D3DCreateBlob function pointer from loaded DLL |
+| src/d3d/d3d11_host_win32.c | - | s_hwnd | file_static | keep | - | host window handle |
+| src/d3d/d3d11_host_win32.c | - | s_title_clock | file_static | keep | - | window title refresh clock, host |
+| src/d3d/d3d11_host_win32.c | - | s_client_w | file_static | keep | - | window client size from WM_SIZE |
+| src/d3d/d3d11_host_win32.c | - | s_client_h | file_static | keep | - | window client size from WM_SIZE |
+| src/d3d/d3d11_host_win32.c | - | s_hold_style | file_static | keep | - | window style at the output hold's start |
+| src/d3d/d3d11_host_win32.c | - | s_hold_place | file_static | keep | - | window placement at the output hold's start |
+| src/d3d/d3d11_host_win32.c | - | s_hold_rect | file_static | keep | - | client rect at the output hold's start |
+| src/d3d/d3d11_host_win32.c | - | s_hold_saved | file_static | keep | - | the hold's window state is saved |
+| src/d3d/d3d11_host_win32.c | d3d11_host_pump | quit_at | local_static | keep | - | bench quit deadline from env, host |
+| src/d3d/d3d11_host_win32.c | d3d11_host_pump | quit_posted | local_static | keep | - | bench quit already posted |
+| src/d3d/d3d11_host_win32.c | d3d11_host_fullscreen | s_windowed | local_static | keep | - | saved windowed placement |
+| src/d3d/d3d11_host_win32.c | d3d11_host_fullscreen | s_have_windowed | local_static | keep | - | saved placement valid |
 
 ### src/d3d/d3d8_combiners.c
 
@@ -1507,6 +1830,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/d3d8_combiners.c | - | g_combiner_cb | file_static | keep | - | host D3D11 PS constant buffer object |
 | src/d3d/d3d8_combiners.c | - | g_cache | file_static | keep | - | compiled PS keyed by full combiner-state content |
 | src/d3d/d3d8_combiners.c | - | g_frame_counter | file_static | keep | - | LRU clock for combiner cache, host only |
+| src/d3d/d3d8_combiners.c | - | g_last_entry | file_static | reset | hle_d3d8 | last combiner-state hit; derived from guest render states |
+| src/d3d/d3d8_combiners.c | - | g_texts | file_static | keep | - | compiled PS keyed by HLSL text content |
+| src/d3d/d3d8_combiners.c | - | g_ntexts | file_static | keep | - | compiled PS keyed by HLSL text content |
+| src/d3d/d3d8_combiners.c | - | g_text_compiles | file_static | keep | - | shader cache statistics |
+| src/d3d/d3d8_combiners.c | - | g_text_reuses | file_static | keep | - | shader cache statistics |
+| src/d3d/d3d8_combiners.c | compile_combiner_shader | text_cache | local_static | keep | - | env cache |
 
 ### src/d3d/d3d8_device.c
 
@@ -1623,24 +1952,21 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/d3d/nv2a_pb_d3d11.c | - | s_failed | file_static | keep | - | device init failed flag, host |
-| src/d3d/nv2a_pb_d3d11.c | - | s_hwnd | file_static | keep | - | host window handle |
-| src/d3d/nv2a_pb_d3d11.c | - | s_title_clock | file_static | keep | - | window title refresh clock, host |
-| src/d3d/nv2a_pb_d3d11.c | - | s_sync_interval | file_static | keep | - | present vsync interval from env |
+| src/d3d/nv2a_pb_d3d11.c | - | s_sync_interval | file_static | keep | - | stock present vsync interval from env |
+| src/d3d/nv2a_pb_d3d11.c | - | s_sync_said | file_static | keep | - | last vsync interval logged (present.vsync) |
 | src/d3d/nv2a_pb_d3d11.c | - | s_dev | file_static | keep | - | D3D11 device |
+| src/d3d/nv2a_pb_d3d11.c | - | s_tex_sgn | file_static | keep | - | signed channels for the next tex_bind, set and cleared by the stage loop |
 | src/d3d/nv2a_pb_d3d11.c | - | s_ctx | file_static | keep | - | D3D11 immediate context |
 | src/d3d/nv2a_pb_d3d11.c | - | s_ctx1 | file_static | keep | - | D3D11.1 context for partial clears |
 | src/d3d/nv2a_pb_d3d11.c | - | s_swap | file_static | keep | - | DXGI swap chain |
+| src/d3d/nv2a_pb_d3d11.c | - | s_max_dim | file_static | keep | - | device texture size limit from the feature level |
 | src/d3d/nv2a_pb_d3d11.c | - | s_back | file_static | keep | - | swap chain back buffer |
 | src/d3d/nv2a_pb_d3d11.c | - | s_back_w | file_static | keep | - | back buffer width |
 | src/d3d/nv2a_pb_d3d11.c | - | s_back_h | file_static | keep | - | back buffer height |
 | src/d3d/nv2a_pb_d3d11.c | - | s_made_w | file_static | keep | - | swap chain size at init |
 | src/d3d/nv2a_pb_d3d11.c | - | s_made_h | file_static | keep | - | swap chain size at init |
-| src/d3d/nv2a_pb_d3d11.c | - | s_client_w | file_static | keep | - | window client size from WM_SIZE |
-| src/d3d/nv2a_pb_d3d11.c | - | s_client_h | file_static | keep | - | window client size from WM_SIZE |
 | src/d3d/nv2a_pb_d3d11.c | - | s_back_rtv | file_static | keep | - | back buffer RTV for the scaling blit |
 | src/d3d/nv2a_pb_d3d11.c | - | s_dump_rt | file_static | keep | - | frame dump source choice, host option |
-| src/d3d/nv2a_pb_d3d11.c | - | s_compile | file_static | constant | - | D3DCompile function pointer from loaded DLL |
-| src/d3d/nv2a_pb_d3d11.c | - | s_create_blob | file_static | constant | - | D3DCreateBlob function pointer from loaded DLL |
 | src/d3d/nv2a_pb_d3d11.c | - | s_shc | file_static | keep | - | on-disk DXBC cache keyed by source and compiler |
 | src/d3d/nv2a_pb_d3d11.c | - | s_shc_compiler | file_static | constant | - | compiler identity string for cache keys |
 | src/d3d/nv2a_pb_d3d11.c | - | s_sh_compiled | file_static | keep | - | compile count stats |
@@ -1652,8 +1978,11 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_cb_ps | file_static | keep | - | host PS constant buffer object |
 | src/d3d/nv2a_pb_d3d11.c | - | s_memo | file_static | keep | - | cached RENV_D3D11_MEMO read |
 | src/d3d/nv2a_pb_d3d11.c | - | s_state_gen | file_static | keep | - | monotonic bound-state generation; bump, never zero |
+| src/d3d/nv2a_pb_d3d11.c | - | s_srv_gen | file_static | keep | - | monotonic SRV-slot generation for s_sc.srv; bump, never zero |
+| src/d3d/nv2a_pb_d3d11.c | - | s_cc | file_static | keep | - | d3d11_calls trace counters, host diagnostics |
 | src/d3d/nv2a_pb_d3d11.c | - | s_sc | file_static | reset | renderer.d3d11 | bound-state filter; may name released RT views |
 | src/d3d/nv2a_pb_d3d11.c | - | s_sc_init | once | reset | renderer.d3d11 | rerun: clear s_sc after caches drop and ClearState |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ib_first | file_static | keep | - | first index of the batch in the ring; set before each draw |
 | src/d3d/nv2a_pb_d3d11.c | - | s_vb | file_static | keep | - | host vertex ring buffer object |
 | src/d3d/nv2a_pb_d3d11.c | - | s_vb_size | file_static | keep | - | vertex ring size |
 | src/d3d/nv2a_pb_d3d11.c | - | s_vb_pos | file_static | keep | - | vertex ring position, host transient |
@@ -1682,6 +2011,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_rt | file_static | reset | renderer.d3d11 | render targets keyed by guest surface offset/address |
 | src/d3d/nv2a_pb_d3d11.c | - | s_drawn | file_static | reset | renderer.d3d11 | points into s_rt: last presented target |
 | src/d3d/nv2a_pb_d3d11.c | - | s_cur | file_static | reset | renderer.d3d11 | points into s_rt: target being drawn |
+| src/d3d/nv2a_pb_d3d11.c | - | s_draw_n | file_static | reset | renderer.d3d11 | scale of the target being drawn |
 | src/d3d/nv2a_pb_d3d11.c | - | s_tick | file_static | keep | - | monotonic LRU clock |
 | src/d3d/nv2a_pb_d3d11.c | - | s_seq | file_static | keep | - | monotonic draw/clear order |
 | src/d3d/nv2a_pb_d3d11.c | - | s_rtt_binds | file_static | keep | - | stats counter |
@@ -1689,9 +2019,6 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_vs | file_static | keep | - | VS/layouts keyed by vertex program content hash |
 | src/d3d/nv2a_pb_d3d11.c | - | s_blend | file_static | keep | - | blend states keyed by state words |
 | src/d3d/nv2a_pb_d3d11.c | - | s_blend_n | file_static | keep | - | blend cache fill count |
-| src/d3d/nv2a_pb_d3d11.c | pump | quit_at | local_static | keep | - | bench quit deadline from env, host |
-| src/d3d/nv2a_pb_d3d11.c | pump | quit_posted | local_static | keep | - | bench quit already posted |
-| src/d3d/nv2a_pb_d3d11.c | sh_now_ms | f | local_static | constant | - | QPC frequency |
 | src/d3d/nv2a_pb_d3d11.c | init | tried | local_static | keep | - | device init ran once; device kept |
 | src/d3d/nv2a_pb_d3d11.c | - | s_rt_gen | file_static | keep | - | monotonic RT-set gen; rt_release bumps it |
 | src/d3d/nv2a_pb_d3d11.c | - | s_stale_drops | file_static | keep | - | stats counter |
@@ -1711,6 +2038,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | rt_drop_if_stale | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_d3d11.c | rt_grow | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_d3d11.c | - | s_dt | file_static | reset | renderer.d3d11 | depth targets keyed by guest zeta offset |
+| src/d3d/nv2a_pb_d3d11.c | - | s_depth_tex_seen | file_static | keep | - | a depth texture was bound: depth buffers made readable from then on |
+| src/d3d/nv2a_pb_d3d11.c | - | s_zonly | file_static | reset | renderer.d3d11 | the colour side of depth-only passes (never in s_rt) |
+| src/d3d/nv2a_pb_d3d11.c | zonly_surface | said | local_static | keep | - | warn-once guard |
 | src/d3d/nv2a_pb_d3d11.c | - | s_dss | file_static | keep | - | depth-stencil states keyed by state key |
 | src/d3d/nv2a_pb_d3d11.c | - | s_dss_count | file_static | keep | - | DSS cache fill count |
 | src/d3d/nv2a_pb_d3d11.c | - | s_zclears | file_static | keep | - | stats counter |
@@ -1737,6 +2067,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_stage | file_static | reset | renderer.d3d11 | stages decoded from guest texture registers |
 | src/d3d/nv2a_pb_d3d11.c | - | s_stage_src | file_static | reset | renderer.d3d11 | per-stage SRV source, trace |
 | src/d3d/nv2a_pb_d3d11.c | - | s_stage_rt | file_static | reset | renderer.d3d11 | per-stage pointers into s_rt |
+| src/d3d/nv2a_pb_d3d11.c | - | s_stage_cmp | file_static | keep | - | per-stage shadow compare, set again on each draw |
+| src/d3d/nv2a_pb_d3d11.c | - | s_depth_far_srv | file_static | keep | - | fixed far-plane depth texture view |
+| src/d3d/nv2a_pb_d3d11.c | depth_far | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_d3d11.c | - | s_stage_fail | file_static | keep | - | a shadow-map stage with nothing to bind this draw, set again on each draw |
+| src/d3d/nv2a_pb_d3d11.c | depth_texture | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_d3d11.c | depth_texture | n_said | local_static | keep | - | warn-once guard (per texture) |
 | src/d3d/nv2a_pb_d3d11.c | - | s_tc | file_static | reset | renderer.d3d11 | textures keyed by guest offset/format, from guest memory |
 | src/d3d/nv2a_pb_d3d11.c | tex_cache_n | n | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | - | s_tc_clock | file_static | keep | - | monotonic texture LRU clock |
@@ -1757,6 +2093,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_smp_n | file_static | keep | - | sampler cache fill count |
 | src/d3d/nv2a_pb_d3d11.c | - | s_smp_last | file_static | keep | - | per-stage index into kept sampler cache, key-checked |
 | src/d3d/nv2a_pb_d3d11.c | sampler | point | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_d3d11.c | sampler | blend_bias | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | sampler | fallback | local_static | keep | - | host fallback sampler object |
 | src/d3d/nv2a_pb_d3d11.c | sampler | next | local_static | keep | - | round-robin eviction index |
 | src/d3d/nv2a_pb_d3d11.c | - | s_rc | file_static | keep | - | combiner PS keyed by combiner-state content |
@@ -1768,6 +2105,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_self | file_static | reset | renderer.d3d11 | self-sample copy of a guest frame target |
 | src/d3d/nv2a_pb_d3d11.c | - | s_self_copies | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_d3d11.c | rt_self_copy | said | local_static | keep | - | log-once guard |
+| src/d3d/nv2a_pb_d3d11.c | - | s_win | file_static | reset | renderer.d3d11 | window copy of a guest frame target (a texture inside it) |
+| src/d3d/nv2a_pb_d3d11.c | - | s_win_copies | file_static | keep | - | stats counter |
+| src/d3d/nv2a_pb_d3d11.c | rt_window_copy | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_d3d11.c | rt_texture | off | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | - | s_last_rc | file_static | keep | - | paired with setup_pixel memo; reset both or neither |
 | src/d3d/nv2a_pb_d3d11.c | - | s_last_rc_on | file_static | keep | - | per-batch flag, rewritten before use |
@@ -1779,6 +2119,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | setup_pixel | bump_trace | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | setup_pixel | lm | local_static | reset | renderer.d3d11 | stage-loop memo of s_tc views, keyed on flips |
 | src/d3d/nv2a_pb_d3d11.c | setup_pixel | memo | local_static | keep | - | keyed by combiner register content, kept s_rc |
+| src/d3d/nv2a_pb_d3d11.c | setup_pixel | sh | local_static | keep | - | scratch copy of s_last_rc for the hex-tile compile fallback, rewritten before each use |
 | src/d3d/nv2a_pb_d3d11.c | setup_pixel | st0 | local_static | keep | - | scratch copy of s_last_rc for the W fallback, rewritten before each use |
 | src/d3d/nv2a_pb_d3d11.c | read_tex_pixel | st | local_static | keep | - | debug staging texture |
 | src/d3d/nv2a_pb_d3d11.c | trace_stream_out | buf | local_static | keep | - | debug stream-out buffer |
@@ -1806,10 +2147,15 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | aspect_trace | on | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_squeeze | said | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_squeeze | n | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_post | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_post | used | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_flat | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_d3d11.c | aspect_log_flat | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_fill | key | local_static | keep | - | log-first-N program hashes |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_fill | seen | local_static | keep | - | log-first-N count per program |
+| src/d3d/nv2a_pb_d3d11.c | aspect_log_fill | used | local_static | keep | - | log-first-N program count |
 | src/d3d/nv2a_pb_d3d11.c | aspect_flat | vf | local_static | keep | - | scratch vertex sample buffer |
 | src/d3d/nv2a_pb_d3d11.c | set_vp | vp_shadow | local_static | keep | - | bytes held by kept viewport buffer, memcmp-checked |
 | src/d3d/nv2a_pb_d3d11.c | set_vp | vp_ok | local_static | keep | - | shadow valid; buffer kept |
@@ -1831,6 +2177,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | dump_frame | warned | local_static | keep | - | warn-once guard |
 | src/d3d/nv2a_pb_d3d11.c | - | s_occ | file_static | reset | renderer.d3d11 | pending occlusion reports at guest VAs; return queries |
 | src/d3d/nv2a_pb_d3d11.c | flip_log | on | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_d3d11.c | skip_note | on | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_d3d11.c | flip_log | cc_on | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_d3d11.c | flip_log | p_cc | local_static | keep | - | d3d11_calls previous totals |
 | src/d3d/nv2a_pb_d3d11.c | flip_log | p_draws | local_static | keep | - | flip log previous totals |
 | src/d3d/nv2a_pb_d3d11.c | flip_log | p_prog | local_static | keep | - | flip log previous totals |
 | src/d3d/nv2a_pb_d3d11.c | flip_log | p_tex | local_static | keep | - | flip log previous totals |
@@ -1862,6 +2211,18 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_blit_cb | file_static | keep | - | present blit constant buffer |
 | src/d3d/nv2a_pb_d3d11.c | - | s_blit_failed | file_static | keep | - | present blit build failed flag |
 | src/d3d/nv2a_pb_d3d11.c | - | s_ovl_place | file_static | keep | - | where this present placed the frame |
+| src/d3d/nv2a_pb_d3d11.c | - | s_held | file_static | keep | - | the last present held the output-sized surface |
+| src/d3d/nv2a_pb_d3d11.c | - | s_held_end | file_static | keep | - | this present ended the output hold |
+| src/d3d/nv2a_pb_d3d11.c | - | s_resize_fail_w | file_static | keep | - | width ResizeBuffers last refused, logged once |
+| src/d3d/nv2a_pb_d3d11.c | - | s_resize_fail_h | file_static | keep | - | height ResizeBuffers last refused, logged once |
+| src/d3d/nv2a_pb_d3d11.c | - | s_hold_win | file_static | keep | - | the window at the hold's start is kept (cleared by a fullscreen switch) |
+| src/d3d/nv2a_pb_d3d11.c | - | s_popup | file_static | keep | - | output_surface made the window a popup |
+| src/d3d/nv2a_pb_d3d11.c | - | s_hold_on | file_static | keep | - | output_surface holds the output-sized surface |
+| src/d3d/nv2a_pb_d3d11.c | - | s_hold_bw | file_static | keep | - | swap chain width at the hold's start |
+| src/d3d/nv2a_pb_d3d11.c | - | s_hold_bh | file_static | keep | - | swap chain height at the hold's start |
+| src/d3d/nv2a_pb_d3d11.c | - | s_hold_cw | file_static | keep | - | client width at the hold's start |
+| src/d3d/nv2a_pb_d3d11.c | - | s_hold_ch | file_static | keep | - | client height at the hold's start |
+| src/d3d/nv2a_pb_d3d11.c | d3d11_flip | s_menu_until | local_static | keep | - | end of the menu's output hold tail, host clock |
 | src/d3d/nv2a_pb_d3d11.c | - | s_lrs_chain | file_static | keep | - | librashader present chain |
 | src/d3d/nv2a_pb_d3d11.c | - | s_lrs_gen | file_static | keep | - | present chain request generation applied |
 | src/d3d/nv2a_pb_d3d11.c | - | s_lrs_frames | file_static | keep | - | frames fed to the present chain |
@@ -1879,7 +2240,6 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_lrs_sp | file_static | constant | - | librashader set_param function pointer |
 | src/d3d/nv2a_pb_d3d11.c | - | s_lrs_pgen | file_static | keep | - | present chain parameter generation applied |
 | src/d3d/nv2a_pb_d3d11.c | - | s_lrs_ov_said | file_static | keep | - | log-once guard |
-| src/d3d/nv2a_pb_d3d11.c | chain_surface | s_popup | local_static | keep | - | window popup style state |
 | src/d3d/nv2a_pb_d3d11.c | - | s_ovl_vs | file_static | keep | - | overlay VS |
 | src/d3d/nv2a_pb_d3d11.c | - | s_ovl_ps | file_static | keep | - | overlay PS |
 | src/d3d/nv2a_pb_d3d11.c | - | s_ovl_il | file_static | keep | - | overlay input layout |
@@ -1910,13 +2270,17 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | gpu_mem_note | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_d3d11.c | d3d11_flip | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_d3d11.c | d3d11_flip | said_nb | local_static | keep | - | log-once guard |
-| src/d3d/nv2a_pb_d3d11.c | fullscreen_switch | s_windowed | local_static | keep | - | saved windowed placement |
-| src/d3d/nv2a_pb_d3d11.c | fullscreen_switch | s_have_windowed | local_static | keep | - | saved placement valid |
 | src/d3d/nv2a_pb_d3d11.c | - | s_occ_pool | file_static | keep | - | free host query objects |
 | src/d3d/nv2a_pb_d3d11.c | - | s_occ_pool_n | file_static | keep | - | free query count |
 | src/d3d/nv2a_pb_d3d11.c | - | s_occ_made | file_static | keep | - | queries made total |
 | src/d3d/nv2a_pb_d3d11.c | - | s_occ_mode | file_static | keep | - | cached RENV_D3D11_OCC read |
-| src/d3d/nv2a_pb_d3d11.c | occ_now_us | f | local_static | constant | - | QPC frequency |
+| src/d3d/nv2a_pb_d3d11.c | - | s_occ_q | file_static | keep | - | host query objects and their end stamps; free ones sit in s_occ_pool |
+| src/d3d/nv2a_pb_d3d11.c | - | s_occ_fence | file_static | keep | - | settle fence (ID3D11Fence), device-owned |
+| src/d3d/nv2a_pb_d3d11.c | - | s_occ_ctx4 | file_static | keep | - | ID3D11DeviceContext4 for the settle fence |
+| src/d3d/nv2a_pb_d3d11.c | - | s_occ_fence_on | file_static | keep | - | fence probe done once per device |
+| src/d3d/nv2a_pb_d3d11.c | - | s_occ_fval | file_static | keep | - | last fence value signalled; must only grow |
+| src/d3d/nv2a_pb_d3d11.c | - | s_occ_ends | file_static | keep | - | query end stamp counter; must only grow (compared with s_occ_fends) |
+| src/d3d/nv2a_pb_d3d11.c | - | s_occ_fends | file_static | keep | - | last end stamp the fence covers; must only grow |
 | src/d3d/nv2a_pb_d3d11.c | - | s_mag_buf | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
 | src/d3d/nv2a_pb_d3d11.c | - | s_mag_read | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
 | src/d3d/nv2a_pb_d3d11.c | - | s_mag_cb | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
@@ -1926,8 +2290,52 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_d3d11.c | - | s_mag_cur | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
 | src/d3d/nv2a_pb_d3d11.c | - | s_mag_copied | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
 | src/d3d/nv2a_pb_d3d11.c | - | s_mag_state | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
+| src/d3d/nv2a_pb_d3d11.c | - | s_detile_cb | file_static | keep | - | textures.detile flags buffer, a device object made once |
+| src/d3d/nv2a_pb_d3d11.c | - | s_detile_mask | file_static | keep | - | textures.detile, what the flags buffer holds; rewritten when a draw's mask differs |
+| src/d3d/nv2a_pb_d3d11.c | - | s_detile_state | file_static | keep | - | textures.detile flags buffer, a device object made once |
 | src/d3d/nv2a_pb_d3d11.c | - | s_mag_hash | file_static | keep | - | the tex_mag trace and the dump's facts, debug figures keyed by content hash |
 | src/d3d/nv2a_pb_d3d11.c | - | s_mag_scale | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao | file_static | reset | renderer.d3d11 | render.ao trigger: candidate points into s_rt (rt_release drops it), memo and fit of the running boot |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_on | file_static | keep | - | render.ao, latched at each flip |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_cfg | file_static | keep | - | render.ao settings, latched at each flip from the menu's |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_bad | file_static | keep | - | render.ao passes failed to build, host |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_tex | file_static | keep | - | render.ao occlusion map (R8) and the two RG32F records (total occlusion, depth), host, remade on size change |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_runs | file_static | keep | - | ao trace totals |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_skips | file_static | keep | - | ao trace totals: top-ups skipped (record no longer fits) |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_gpu_ns | file_static | keep | - | ao trace totals |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_gpu_n | file_static | keep | - | ao trace totals |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_trace | file_static | keep | - | ao trace channel from env |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_frames | file_static | keep | - | ao_frames trace channel from env |
+| src/d3d/nv2a_pb_d3d11.c | ao_flip | runs0 | local_static | keep | - | ao_frames trace: s_ao_runs at the last flip |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_dump | file_static | keep | - | ao_dump debug trigger and its log, from env |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_vs | file_static | keep | - | render.ao shader from fixed source |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_ps | file_static | keep | - | render.ao shader from fixed source |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_comp_ps | file_static | keep | - | render.ao shader from fixed source |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_i | file_static | keep | - | render.ao top-up: record the last pass wrote, set before each read |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_rec_rt | file_static | keep | - | render.ao top-up: target of the last pass and its record, cleared at each flip |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_snap | file_static | keep | - | render.ao fallback: colour copies before and after the frame's last event, host, remade on size change |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_snap_srv | file_static | keep | - | render.ao fallback: views of s_ao_snap |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_snap_w | file_static | keep | - | render.ao fallback: size of s_ao_snap |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_snap_h | file_static | keep | - | render.ao fallback: size of s_ao_snap |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_snap_rt | file_static | keep | - | render.ao fallback: target of the before copy, cleared at each flip |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_left | file_static | keep | - | render.ao top-up: colour the last pass left, host, remade on size change |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_left_srv | file_static | keep | - | render.ao top-up: view of s_ao_left |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_left_w | file_static | keep | - | render.ao top-up: size of s_ao_left |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_left_h | file_static | keep | - | render.ao top-up: size of s_ao_left |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_mul_bs | file_static | keep | - | render.ao blend state |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_rep_bs | file_static | keep | - | render.ao blend state |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_cb | file_static | keep | - | render.ao constant buffer |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_rtv | file_static | keep | - | views of s_ao_tex |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_srv | file_static | keep | - | views of s_ao_tex |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_w | file_static | keep | - | size of s_ao_tex |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_h | file_static | keep | - | size of s_ao_tex |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_q | file_static | keep | - | ao trace timestamp queries, host |
+| src/d3d/nv2a_pb_d3d11.c | - | s_ao_q_busy | file_static | keep | - | ao trace query in flight, host |
+| src/d3d/nv2a_pb_d3d11.c | - | s_d11p | file_static | keep | - | d3d11_prof mode from env, host |
+| src/d3d/nv2a_pb_d3d11.c | - | s_d11p_q | file_static | keep | - | d3d11_prof timestamp query ring, host |
+| src/d3d/nv2a_pb_d3d11.c | - | s_d11p_open | file_static | keep | - | d3d11_prof slot bracketing the frame being built, host |
+| src/d3d/nv2a_pb_d3d11.c | - | s_d11p_next | file_static | keep | - | d3d11_prof next ring slot, host |
+| src/d3d/nv2a_pb_d3d11.c | - | s_d11p_acc | file_static | keep | - | d3d11_prof run totals, host |
 
 ### src/d3d/nv2a_pb_metal.m
 
@@ -1947,6 +2355,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_failed | file_static | keep | - | init failed flag, host |
 | src/d3d/nv2a_pb_metal.m | - | s_unified | file_static | constant | - | device has unified memory |
 | src/d3d/nv2a_pb_metal.m | - | s_bc | file_static | constant | - | device samples BC3 |
+| src/d3d/nv2a_pb_metal.m | - | s_border | file_static | constant | - | device takes sampler border colours |
 | src/d3d/nv2a_pb_metal.m | - | s_vb | file_static | keep | - | host vertex ring buffer |
 | src/d3d/nv2a_pb_metal.m | - | s_ib | file_static | keep | - | host index ring buffer |
 | src/d3d/nv2a_pb_metal.m | - | s_vb_size | file_static | keep | - | vertex ring size |
@@ -1966,16 +2375,26 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_flushes | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_writebacks | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_cmd_errors | file_static | keep | - | stats counter |
+| src/d3d/nv2a_pb_metal.m | - | s_cmd_occ_wake | file_static | keep | - | s_cmd has its settle wake handler; ensure_cmd clears it with each new s_cmd |
 | src/d3d/nv2a_pb_metal.m | - | s_draws_stretch | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_rt | file_static | reset | renderer.metal | render targets keyed by guest surface; drop without write-back |
 | src/d3d/nv2a_pb_metal.m | - | s_enc_rt | file_static | reset | renderer.metal | points into s_rt: encoder target |
 | src/d3d/nv2a_pb_metal.m | - | s_enc_dt | file_static | reset | renderer.metal | points into s_dt: encoder depth |
 | src/d3d/nv2a_pb_metal.m | - | s_dt | file_static | reset | renderer.metal | depth targets keyed by guest zeta offset |
+| src/d3d/nv2a_pb_metal.m | - | s_depth_tex_seen | file_static | keep | - | a depth texture was bound: depth buffers made readable from then on |
+| src/d3d/nv2a_pb_metal.m | - | s_depth_far | file_static | keep | - | fixed far-plane depth texture |
+| src/d3d/nv2a_pb_metal.m | depth_far | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_metal.m | - | s_stage_cmp | file_static | keep | - | per-stage shadow compare, set again on each draw |
+| src/d3d/nv2a_pb_metal.m | - | s_zonly | file_static | reset | renderer.metal | the colour side of depth-only passes (never in s_rt) |
+| src/d3d/nv2a_pb_metal.m | zonly_surface | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_metal.m | depth_texture | said | local_static | keep | - | warn-once guard |
+| src/d3d/nv2a_pb_metal.m | depth_texture | n_said | local_static | keep | - | warn-once guard (per texture) |
 | src/d3d/nv2a_pb_metal.m | - | s_tick | file_static | keep | - | monotonic LRU clock |
 | src/d3d/nv2a_pb_metal.m | - | s_zclears | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_draws_z | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_rtt_binds | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_self_copies | file_static | keep | - | stats counter |
+| src/d3d/nv2a_pb_metal.m | - | s_win_copies | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_stale_drops | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_retired | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_evict_lost | file_static | keep | - | stats counter |
@@ -1993,6 +2412,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_prof_ncmd | file_static | keep | - | profiled command buffer count |
 | src/d3d/nv2a_pb_metal.m | - | s_pa | file_static | keep | - | profiler totals |
 | src/d3d/nv2a_pb_metal.m | - | s_last_cmd | file_static | keep | - | last committed command buffer, waited by drain |
+| src/d3d/nv2a_pb_metal.m | - | s_in_flight | file_static | keep | - | iOS: command buffers committed and not completed, the background wait's count |
 | src/d3d/nv2a_pb_metal.m | - | s_decode_syncs | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_pitch_alias_binds | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_pitch_alias_seen | file_static | keep | - | trace log-once pair set |
@@ -2001,6 +2421,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_enc_serial | file_static | keep | - | monotonic encoder serial; never zero |
 | src/d3d/nv2a_pb_metal.m | - | s_vc1 | file_static | reset | renderer.metal | c[] gen memo on encoder; pgraph gen rewinds |
 | src/d3d/nv2a_pb_metal.m | - | s_c_uploads | file_static | keep | - | stats counter |
+| src/d3d/nv2a_pb_metal.m | - | s_bind | file_static | keep | - | encoder binding shadow; keyed on monotonic s_enc_serial |
 | src/d3d/nv2a_pb_metal.m | init | tried | local_static | keep | - | device init ran once; device kept |
 | src/d3d/nv2a_pb_metal.m | alias_check_on | on | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_metal.m | rt_drop_if_stale | said | local_static | keep | - | log-once guard |
@@ -2015,6 +2436,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_tc | file_static | reset | renderer.metal | textures keyed by guest offset/format, from guest memory |
 | src/d3d/nv2a_pb_metal.m | tex_cache_n | n | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_metal.m | - | s_tc_clock | file_static | keep | - | monotonic texture LRU clock |
+| src/d3d/nv2a_pb_metal.m | - | s_tc_hint | file_static | reset | renderer.metal | key hash to s_tc slot hints |
 | src/d3d/nv2a_pb_metal.m | - | s_texels | file_static | keep | - | host decode scratch buffer |
 | src/d3d/nv2a_pb_metal.m | - | s_texels_cap | file_static | keep | - | scratch buffer capacity |
 | src/d3d/nv2a_pb_metal.m | - | s_black | file_static | keep | - | fixed black texture |
@@ -2029,6 +2451,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_smp | file_static | keep | - | sampler states keyed by sampler state |
 | src/d3d/nv2a_pb_metal.m | - | s_smp_n | file_static | keep | - | sampler cache fill count |
 | src/d3d/nv2a_pb_metal.m | sampler | point | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_metal.m | blend_bias | b | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_metal.m | sampler | next | local_static | keep | - | round-robin eviction index |
 | src/d3d/nv2a_pb_metal.m | - | s_compile_errors | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | - | s_vs_compiled | file_static | keep | - | stats counter |
@@ -2052,13 +2475,20 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_dss | file_static | keep | - | depth-stencil states keyed by state key |
 | src/d3d/nv2a_pb_metal.m | - | s_dss_n | file_static | keep | - | DSS cache fill count |
 | src/d3d/nv2a_pb_metal.m | - | s_self | file_static | reset | renderer.metal | self-sample copy of a guest frame target |
+| src/d3d/nv2a_pb_metal.m | - | s_win | file_static | reset | renderer.metal | window copy of a guest frame target (a texture inside it) |
+| src/d3d/nv2a_pb_metal.m | rt_window_copy | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_metal.m | rt_texture | off | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_metal.m | rt_texture | said | local_static | keep | - | log-once guard |
 | src/d3d/nv2a_pb_metal.m | aspect_trace | on | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_metal.m | aspect_log | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_metal.m | aspect_log | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_metal.m | aspect_log_squeeze | said | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_metal.m | aspect_log_squeeze | n | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_metal.m | aspect_log_flat | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_metal.m | aspect_log_flat | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_metal.m | aspect_log_fill | key | local_static | keep | - | log-first-N program hashes |
+| src/d3d/nv2a_pb_metal.m | aspect_log_fill | seen | local_static | keep | - | log-first-N count per program |
+| src/d3d/nv2a_pb_metal.m | aspect_log_fill | used | local_static | keep | - | log-first-N program count |
 | src/d3d/nv2a_pb_metal.m | aspect_log_post | set | local_static | keep | - | log-once key set |
 | src/d3d/nv2a_pb_metal.m | aspect_log_post | used | local_static | keep | - | log-once key count |
 | src/d3d/nv2a_pb_metal.m | metal_on_draw | idx | local_static | keep | - | scratch index buffer |
@@ -2090,8 +2520,11 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_occ | file_static | reset | renderer.metal | pending occlusion reports at guest VAs |
 | src/d3d/nv2a_pb_metal.m | - | s_occ_mode | file_static | keep | - | cached RENV_METAL_OCC read |
 | src/d3d/nv2a_pb_metal.m | - | s_occ_ovf | file_static | keep | - | stats counter |
+| src/d3d/nv2a_pb_metal.m | - | s_occ_mu | file_static | keep | - | host lock for the settle wake; never held at a stop point |
+| src/d3d/nv2a_pb_metal.m | - | s_occ_cv | file_static | keep | - | settle wake condvar, broadcast by completed handlers |
 | src/d3d/nv2a_pb_metal.m | - | s_report_commits | file_static | keep | - | stats counter |
 | src/d3d/nv2a_pb_metal.m | flip_log | on | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_metal.m | skip_note | on | local_static | keep | - | cached env read |
 | src/d3d/nv2a_pb_metal.m | flip_log | p_draws | local_static | keep | - | flip log previous totals |
 | src/d3d/nv2a_pb_metal.m | flip_log | p_prog | local_static | keep | - | flip log previous totals |
 | src/d3d/nv2a_pb_metal.m | flip_log | p_skip | local_static | keep | - | flip log previous totals |
@@ -2130,13 +2563,340 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/d3d/nv2a_pb_metal.m | - | s_mag_cur | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
 | src/d3d/nv2a_pb_metal.m | - | s_mag_state | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
 | src/d3d/nv2a_pb_metal.m | - | s_fs_mag | file_static | keep | - | the tex_mag trace, a debug figure keyed by content hash |
+| src/d3d/nv2a_pb_metal.m | - | s_fs_hex | file_static | keep | - | textures.detile, the batch's hex stages, set again on each draw |
 | src/d3d/nv2a_pb_metal.m | - | s_up_scale | file_static | keep | - | the upload just made, read back by its caller |
+| src/d3d/nv2a_pb_metal.m | - | s_up_detile | file_static | keep | - | the upload just made, read back by its caller |
+| src/d3d/nv2a_pb_metal.m | - | s_up_biased | file_static | keep | - | the upload just made, read back by its caller |
+| src/d3d/nv2a_pb_metal.m | - | s_tex_sgn | file_static | keep | - | signed channels for the next tex_bind, set and cleared by the stage loop |
+| src/d3d/nv2a_pb_metal.m | - | s_fs_sraw | file_static | keep | - | signed stages bound unbiased, set again on each draw |
+| src/d3d/nv2a_pb_metal.m | - | s_fs_ycvt | file_static | keep | - | raw YUV stages bound converted, set again on each draw |
+| src/d3d/nv2a_pb_metal.m | - | s_up_blend | file_static | keep | - | the upload just made, read back by its caller |
 | src/d3d/nv2a_pb_metal.m | - | s_up_levels | file_static | keep | - | the upload just made, read back by its caller |
 | src/d3d/nv2a_pb_metal.m | - | s_tex_last | file_static | keep | - | the entry tex_bind just bound, set again on each bind |
 | src/d3d/nv2a_pb_metal.m | - | s_stage_pack | file_static | keep | - | the entry each stage just bound, set again on each draw |
 | src/d3d/nv2a_pb_metal.m | - | s_stage_hash | file_static | keep | - | the entry each stage just bound, set again on each draw |
+| src/d3d/nv2a_pb_metal.m | - | s_stage_detile | file_static | keep | - | the entry each stage just bound, set again on each draw |
+| src/d3d/nv2a_pb_metal.m | - | s_ao | file_static | reset | renderer.metal | render.ao trigger: candidate points into s_rt (rt_free drops it), memo and fit of the running boot |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_on | file_static | keep | - | render.ao, latched at each flip |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_cfg | file_static | keep | - | render.ao settings, latched at each flip from the menu's |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_bad | file_static | keep | - | render.ao passes failed to build, host |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_tex | file_static | keep | - | render.ao occlusion map (R8), host, remade on size change |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_rec | file_static | keep | - | render.ao records (total occlusion, depth) of the last two passes, host, remade on size change |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_i | file_static | keep | - | render.ao top-up: record the last pass wrote, set before each read |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_rec_rt | file_static | keep | - | render.ao top-up: target of the last pass and its record, cleared at each flip |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_snap | file_static | keep | - | render.ao fallback: colour copies before and after the frame's last event, host, remade on size change |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_snap_rt | file_static | keep | - | render.ao fallback: target of the before copy, cleared at each flip |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_left | file_static | keep | - | render.ao top-up: colour the last pass left, host, remade on size change |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_runs | file_static | keep | - | ao trace totals |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_skips | file_static | keep | - | ao trace totals: top-ups skipped (record no longer fits) |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_gpu_ns | file_static | keep | - | ao trace totals |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_gpu_n | file_static | keep | - | ao trace totals |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_trace | file_static | keep | - | ao trace channel from env |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_frames | file_static | keep | - | ao_frames trace channel from env |
+| src/d3d/nv2a_pb_metal.m | ao_flip | runs0 | local_static | keep | - | ao_frames trace: s_ao_runs at the last flip |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_dump | file_static | keep | - | ao_dump debug trigger and its log, from env |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_pso | file_static | keep | - | render.ao pipeline from fixed source |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_mul_pso | file_static | keep | - | render.ao pipeline from fixed source |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_rep_pso | file_static | keep | - | render.ao pipeline from fixed source |
+| src/d3d/nv2a_pb_metal.m | - | s_ao_cmd | file_static | keep | - | ao trace command buffer of the last pass, host |
+
+### src/d3d/nv2a_pb_gles.c and gles_host.c
+
+The GLES backend registers no reset hook yet (game reset is Metal and D3D11
+only; gles parity is P6): its guest-derived state is classed reset with that
+gap in the row.
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/d3d/nv2a_pb_gles.c | - | s_up | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_failed | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_clip01 | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_why | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_pass | file_static | keep | - | pass-through VS from fixed source |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_basic | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_kill | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_vao | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_glc | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_glk | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_comp_flip | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_shs | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_shs_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc | file_static | keep | - | program-binary cache directory, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_id | file_static | keep | - | program-binary cache directory, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_tried | file_static | keep | - | program-binary cache directory, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_hits | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_misses | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_pbc_refused | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_rd_ms | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_ot | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_ctx_gen | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_presents | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_clears | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_skipped | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_prog | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_culled | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_tex | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_uploads | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_stock_uploads | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_stock_bytes | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_stock_refused | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | tex_stock | said | local_static | keep | - | once-per-process log flag |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_rehash | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_changed | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_writebacks | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_zclears | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_z | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_rtt_binds | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_self_copies | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_win_copies | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_stale_drops | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_retired | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_evict_lost | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_blits_gpu | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_blits_guest | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_grows | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_partial_clears | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_decode_syncs | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_pitch_alias_binds | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_compile_errors | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_compiled | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_compiled | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_progs_linked | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_waits | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_losses | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_window_presents | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_st | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_ring | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_pos | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_seg | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_lap | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_fence | file_static | keep | - | vertex, index and uniform ring |
+| src/d3d/nv2a_pb_gles.c | - | s_vao_key | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_vao_on | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_lay | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_lay_stride | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_lay_val | file_static | keep | - | GL state shadow |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_plans | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_verts | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_bytes | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_vs_idx | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | vp | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | f4 | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | init | tried | local_static | keep | - | init tried once (host) |
+| src/d3d/nv2a_pb_gles.c | - | s_life_seq | file_static | keep | - | lifecycle hook handshake (host) |
+| src/d3d/nv2a_pb_gles.c | - | s_life_done_seq | file_static | keep | - | lifecycle hook handshake (host) |
+| src/d3d/nv2a_pb_gles.c | - | s_life_served | file_static | keep | - | lifecycle hook handshake (host) |
+| src/d3d/nv2a_pb_gles.c | - | s_released | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_gpu_stuck | file_static | keep | - | backend up or failed, host mode (a fence wait gave up; cleared by loss_rebuild) |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_hits | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_wait | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_mode | file_static | keep | - | log-once guard or cached env read (RECOMP_GLES_WARM) |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_path | file_static | keep | - | warm list path, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_open | file_static | keep | - | warm list read once the HDD root is known, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_dead | file_static | keep | - | backend up or failed, host mode (no compile thread) |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_share | file_static | keep | - | the compile thread's shared GL context, host |
+| src/d3d/nv2a_pb_gles.c | - | s_warm_sig | file_static | keep | - | settings the warm list was last queued for, host mode |
+| src/d3d/nv2a_pb_gles.c | - | s_wpbc | file_static | keep | - | program-binary cache directory, host mode (the compile thread's handle) |
+| src/d3d/nv2a_pb_gles.c | warm_text_leaf | w | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | warm_text_leaf | parsed | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | salted | read | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | salted | salt | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_rt | file_static | reset | - | render targets keyed by guest surface; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_dt | file_static | reset | - | depth targets keyed by guest zeta offset; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tick | file_static | reset | - | target LRU clock; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | alias_check_on | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | rt_drop_if_stale | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | rt_grow | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_zonly | file_static | reset | - | the colour side of depth-only passes; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | zonly_surface | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_stage | file_static | reset | - | stages decoded from guest texture registers; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tc | file_static | reset | - | textures keyed by guest offset/format, from guest memory; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tc_hint | file_static | reset | - | texture cache hints by guest offset; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tc_clock | file_static | reset | - | texture LRU clock; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | tex_cache_n | n | local_static | keep | - | cached config read or round-robin index |
+| src/d3d/nv2a_pb_gles.c | - | s_texels | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | - | s_texels_cap | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | - | s_black | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | - | s_magenta | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | - | s_black_cube | file_static | keep | - | fixed textures and the decode scratch |
+| src/d3d/nv2a_pb_gles.c | build_stages | memo | local_static | reset | - | stage decode memo of guest registers; no gles reset hook yet (P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_sgn | file_static | reset | - | signed-stage flags of the bind in progress; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_up_biased | file_static | reset | - | upload bias of the bind in progress; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_tex_last | file_static | reset | - | points into s_tc; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | tex_bind_body | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_smp | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_smp_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | sampler | next | local_static | keep | - | cached config read or round-robin index |
+| src/d3d/nv2a_pb_gles.c | compile_failed | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | depth_target | d24 | local_static | keep | - | env switch, read once |
+| src/d3d/nv2a_pb_gles.c | - | s_vs | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | vs_cache | parsed | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | vs_cache | glsl | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | vs_cache | memo | local_static | reset | - | vertex program memo by guest slot; no gles reset hook yet (P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_fs | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_comb | file_static | reset | - | fs_select pick of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_w | file_static | reset | - | fs_select pick of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_sraw | file_static | reset | - | stage variant bits of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_ycvt | file_static | reset | - | stage variant bits of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_census_key | file_static | reset | - | pb_census key of the current draw; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_census_rc | file_static | reset | - | pb_census key valid; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | fs_select_body | glsl | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | fs_select_body | memo | local_static | reset | - | combiner key memo of guest registers; no gles reset hook yet (P6) |
+| src/d3d/nv2a_pb_gles.c | fs_select_body | memos | local_static | reset | - | the last combiner keys' picks; no gles reset hook yet (P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_prog | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_prog_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_prog_last | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | program | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_ovar | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_ovar_n | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_self | file_static | reset | - | self-copy target of a guest surface; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_win | file_static | reset | - | window-copy target of a guest surface; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | rt_window_copy | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | rt_texture | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | skip_note | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_vc1 | file_static | reset | - | c[] gen memo; pgraph gen rewinds; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_pc_memo | file_static | reset | - | pixel constants memo of the ring lap; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_vp_memo | file_static | reset | - | transform constants memo of the ring lap; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_wd_memo | file_static | reset | - | W-depth constants memo of the ring lap; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_occ | file_static | reset | - | visibility tracker: guest report addresses; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_q | file_static | reset | - | query counting now; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_count | file_static | keep | - | backend up or failed, host mode |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | idx | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | idx_cap | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_shown_w | file_static | reset | - | last shown guest extent; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_shown_h | file_static | reset | - | last shown guest extent; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | write_back | px | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | write_back | cap | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | nv2a_pb_gles_host_pixels | px | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | nv2a_pb_gles_host_pixels | cap | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | - | s_qpool | file_static | reset | - | queries of pending guest reports; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_qfree | file_static | reset | - | free list into s_qpool; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_qmade | file_static | reset | - | queries made from s_qpool; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_ofence | file_static | reset | - | shared fences of pending guest reports' queries; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_unfenced | file_static | reset | - | ended queries of pending guest reports without a fence yet; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_nunfenced | file_static | reset | - | count of s_unfenced; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_fence | file_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_budget | file_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_buf | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_map | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_ring_ptr | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_stride | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_occ_inexact | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | occ_inexact | said | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_cpu | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_cpu_on | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_wimg | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_wimg_pend | file_static | reset | - | the window image published at the next flip; no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_wimg_on | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_cap | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_w | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_h | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_full | file_static | reset | - | a read frame waits in a PBO (guest frame); no gles reset hook yet (game reset on gles: P6) |
+| src/d3d/nv2a_pb_gles.c | - | s_pbo_i | file_static | keep | - | host GL buffers |
+| src/d3d/nv2a_pb_gles.c | present_sync | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | draw_range | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | window_present | px | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | window_present | cap | local_static | keep | - | scratch buffer reused each call |
+| src/d3d/nv2a_pb_gles.c | flip_trace | on | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_draws | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_prog | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_skip | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_cull | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_clears | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_tex | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_up | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_occ | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_trace | p_glc | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | - | s_ft | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_q | file_static | keep | - | host GL timer queries |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_open | file_static | keep | - | host GL timer queries |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_i | file_static | keep | - | host GL timer queries |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_on | file_static | keep | - | trace switch, read once |
+| src/d3d/nv2a_pb_gles.c | - | s_gt_active | file_static | keep | - | host GL timer queries |
+| src/d3d/nv2a_pb_gles.c | flip_log | glc0 | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_times_log | tk0 | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | flip_times_log | ms0 | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | glk_log | k0 | local_static | keep | - | stats: last window totals |
+| src/d3d/nv2a_pb_gles.c | lose_at | at | local_static | keep | - | log-once guard or cached env read |
+| src/d3d/gles_host.c | - | s_egl_lib | file_static | keep | - | libEGL handle |
+| src/d3d/gles_host.c | - | s_gles_lib | file_static | keep | - | libGLESv2 handle |
+| src/d3d/gles_host.c | - | s_dpy | file_static | keep | - | EGL display |
+| src/d3d/gles_host.c | - | s_cfg | file_static | keep | - | EGL config |
+| src/d3d/gles_host.c | - | s_ctx | file_static | keep | - | EGL context |
+| src/d3d/gles_host.c | - | s_pbuf | file_static | keep | - | 1x1 pbuffer fallback |
+| src/d3d/gles_host.c | - | s_caps | file_static | keep | - | driver caps after the gles_caps mask |
+| src/d3d/gles_host.c | - | s_state | file_static | keep | - | init once state |
+| src/d3d/gles_host.c | - | s_lost | file_static | keep | - | context lost flag |
+| src/d3d/gles_host.c | - | s_why | file_static | keep | - | why init failed |
+| src/d3d/gles_host.c | - | s_ahb | file_static | keep | - | entry points resolved once, process-wide |
+| src/d3d/nv2a_pb_gles.c | - | s_fs_snap | file_static | keep | - | shaders, programs and samplers keyed by content |
+| src/d3d/nv2a_pb_gles.c | - | s_draws_stretch | file_static | keep | - | stats totals |
+| src/d3d/nv2a_pb_gles.c | vf_decode | buf | local_static | keep | - | scratch hor+ float4 vertices |
+| src/d3d/nv2a_pb_gles.c | vf_decode | cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_gles.c | aspect_trace | on | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_gles.c | aspect_copy_tracks | said | local_static | keep | - | log-once guard |
+| src/d3d/nv2a_pb_gles.c | aspect_log_squeeze | said | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_gles.c | aspect_log_squeeze | n | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_gles.c | aspect_log | set | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_gles.c | aspect_log | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_gles.c | aspect_log_flat | set | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_gles.c | aspect_log_flat | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_gles.c | aspect_log_fill | key | local_static | keep | - | log-first-N program hashes |
+| src/d3d/nv2a_pb_gles.c | aspect_log_fill | seen | local_static | keep | - | log-first-N count per program |
+| src/d3d/nv2a_pb_gles.c | aspect_log_fill | used | local_static | keep | - | log-first-N program count |
+| src/d3d/nv2a_pb_gles.c | aspect_log_post | set | local_static | keep | - | log-once key set |
+| src/d3d/nv2a_pb_gles.c | aspect_log_post | used | local_static | keep | - | log-once key count |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | hxy | local_static | keep | - | scratch hor+ vertex xy |
+| src/d3d/nv2a_pb_gles.c | gles_on_draw | hxy_cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_gles.c | host_readback | px | local_static | keep | - | scratch host-size readback |
+| src/d3d/nv2a_pb_gles.c | host_readback | cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_gles.c | write_back_scaled | row | local_static | keep | - | scratch row buffer |
+| src/d3d/nv2a_pb_gles.c | write_back_scaled | row_cap | local_static | keep | - | scratch capacity |
+| src/d3d/nv2a_pb_gles.c | flip_log | p_stretch | local_static | keep | - | flip log previous totals |
+| src/d3d/nv2a_pb_gles.c | host_dump_due | prefix | local_static | keep | - | cached env read |
+| src/d3d/nv2a_pb_gles.c | host_dump_due | every | local_static | keep | - | cached env read |
 
 ## Devices: APU, DSP, audio, input, USB, video, platform
+
+
+### src/d3d/gles_warm.c
+
+The GLES shader warm-up's queue, compile thread and warm list (openspec
+gles-warmup): programs and identities keyed by shader content and the
+game's own vertex programs and combiner keys, which a reset does not
+change.
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/d3d/gles_warm.c | - | s_mu | file_static | keep | - | host lock guarding the warm queue, never held at a stop point |
+| src/d3d/gles_warm.c | - | s_work | file_static | keep | - | host condition of the compile thread |
+| src/d3d/gles_warm.c | - | s_done | file_static | keep | - | host condition of the compile thread |
+| src/d3d/gles_warm.c | - | s_thread | file_static | keep | - | handle of the compile thread (host; a context loss stops and restarts it) |
+| src/d3d/gles_warm.c | - | s_started | once | keep | - | compile thread up, host mode |
+| src/d3d/gles_warm.c | - | s_stop | file_static | keep | - | compile thread state, host mode |
+| src/d3d/gles_warm.c | - | s_paused | file_static | keep | - | compile thread state, host mode (suspend) |
+| src/d3d/gles_warm.c | - | s_dead | file_static | keep | - | compile thread state, host mode |
+| src/d3d/gles_warm.c | - | s_busy | file_static | keep | - | compile thread state, host mode |
+| src/d3d/gles_warm.c | - | s_stuck | file_static | keep | - | compile thread state, host mode (cleared by the stop at a context loss) |
+| src/d3d/gles_warm.c | - | s_last | file_static | keep | - | compile thread state, host mode |
+| src/d3d/gles_warm.c | - | s_full_said | file_static | keep | - | log-once guard or cached env read |
+| src/d3d/gles_warm.c | - | s_ops | file_static | keep | - | function table chosen at start, host |
+| src/d3d/gles_warm.c | - | s_jobs | file_static | keep | - | programs keyed by shader content |
+| src/d3d/gles_warm.c | - | s_njobs | file_static | keep | - | programs keyed by shader content |
+| src/d3d/gles_warm.c | - | s_next | file_static | keep | - | programs keyed by shader content |
+| src/d3d/gles_warm.c | - | s_st | file_static | keep | - | stats totals |
+| src/d3d/gles_warm.c | - | s_lpath | file_static | keep | - | warm list path, host mode |
+| src/d3d/gles_warm.c | - | s_lheader | file_static | keep | - | warm list file state, host |
+| src/d3d/gles_warm.c | - | s_lv | file_static | keep | - | warm list (settings-independent program identities), host |
+| src/d3d/gles_warm.c | - | s_lf | file_static | keep | - | warm list (settings-independent program identities), host |
+| src/d3d/gles_warm.c | - | s_lh | file_static | keep | - | warm list (settings-independent program identities), host |
+| src/d3d/gles_warm.c | - | s_ln | file_static | keep | - | warm list (settings-independent program identities), host |
+| src/d3d/gles_warm.c | - | s_lrewrite | file_static | keep | - | warm list file state, host |
+| src/d3d/gles_warm.c | - | s_lfresh | file_static | keep | - | warm list file state, host |
 
 ### src/apu/apu_core.c
 
@@ -2165,8 +2925,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/apu/apu_core.c | - | g_waveout | file_static | keep | - | host waveOut device |
 | src/apu/apu_core.c | - | g_hs | file_static | keep | - | host stream stats |
 | src/apu/apu_core.c | waveout_submit | fill | local_static | keep | - | host stream staging |
-| src/apu/apu_core.c | mcpx_apu_pace_step | shown | local_static | keep | - | host log guard or debug state |
 | src/apu/apu_core.c | apu_mixer_play | play_log_count | local_static | keep | - | host log guard or debug state |
+| src/apu/apu_core.c | pace_watch_stall | shown | local_static | keep | - | host log guard or debug state |
+| src/apu/apu_core.c | apu_frame_gap_check | shown | local_static | keep | - | host log guard or debug state |
 
 ### src/apu/apu_dsp.c
 
@@ -2193,6 +2954,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 |---|---|---|---|---|---|---|
 | src/apu/apu_dsp_run.c | - | s | file_static | reset | dsp | DSP cores; keep workers and env fields |
 | src/apu/apu_dsp_run.c | sg_rw | logs | local_static | keep | - | log guard |
+
+### src/apu/apu_gain.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/apu/apu_gain.c | - | g_master_volume | file_static | keep | - | menu setting (audio.volume), the master volume |
 
 ### src/apu/apu_lockstat.c
 
@@ -2275,6 +3042,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/apu/apu_vp.c | - | s_trace_dropped | file_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | - | s_vstat | file_static | reset | apu | per-voice stats keyed by guest buffer address |
 | src/apu/apu_vp.c | - | s_vstat_on | file_static | keep | - | trace or dump state, env gated |
+| src/apu/apu_vp.c | - | s_ssl_on | file_static | keep | - | trace or dump state, env gated |
+| src/apu/apu_vp.c | - | s_ssl_done_at | file_static | reset | apu | frame stamps of the running boot's stream lists |
+| src/apu/apu_vp.c | - | s_ssl_dry_at | file_static | reset | apu | frame stamps of the running boot's stream lists |
 | src/apu/apu_vp.c | - | s_vdump_voice | file_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | - | s_vdump | file_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | - | s_vdump_all | file_static | keep | - | trace or dump state, env gated |
@@ -2291,6 +3061,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/apu/apu_vp.c | voice_process | hrtf_on | local_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | - | s_pos_frames | file_static | keep | - | trace or dump state, env gated |
 | src/apu/apu_vp.c | mcpx_apu_vp_frame | queue_full_warned | local_static | keep | - | trace or dump state, env gated |
+| src/apu/apu_vp.c | - | s_ssl_advance | file_static | keep | - | SSL advance switch from env |
 
 ### src/apu/apu_wav.c
 
@@ -2352,6 +3123,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/input_core.c | - | g_seen | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_glyphs | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_raw | file_static | keep | - | host pad backend; pads stay connected |
+| src/input/input_core.c | - | g_touch | file_static | keep | - | host touch controls source; the screen stays |
+| src/input/input_core.c | - | g_tilt | file_static | keep | - | host tilt steering filter; the sensors stay |
+| src/input/input_core.c | - | g_joy | file_static | keep | - | host wheels and joysticks hook; the devices stay |
 | src/input/input_core.c | - | g_raw_lock | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_cfg | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | xbox_InputInit | atexit_done | local_static | keep | - | host pad backend; pads stay connected |
@@ -2360,6 +3134,16 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/input_core.c | - | g_last_lock | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_neutral | file_static | keep | - | host pad backend; pads stay connected |
 | src/input/input_core.c | - | g_neutral_bump | file_static | keep | - | monotonic packet number bump |
+
+### src/input/joy.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/joy.c | - | g_cfg | file_static | keep | - | input.joy config, host side |
+| src/input/joy.c | - | g_listen | file_static | keep | - | host menu device page shown |
+| src/input/joy.c | - | g_gen | file_static | keep | - | host joystick config generation |
+| src/input/joy.c | - | g_last | file_static | keep | - | host joysticks' last part of each port, for the packet count |
+| src/input/joy.c | - | g_changes | file_static | keep | - | host joysticks' change count added to the packet |
 
 ### src/input/kbm_script.c
 
@@ -2440,6 +3224,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/mouse.c | - | s_have_abs | file_static | keep | - | host mouse state |
 | src/input/mouse.c | - | s_wheel_rem | file_static | keep | - | host mouse state |
 | src/input/mouse.c | - | s_cur_hidden | file_static | keep | - | host mouse state |
+| src/input/mouse.c | - | s_place_x | file_static | keep | - | host mouse state |
+| src/input/mouse.c | - | s_place_y | file_static | keep | - | host mouse state |
 | src/input/mouse.c | xbox_InputMouseWin32Sync | hooked | local_static | keep | - | host mouse state |
 
 ### src/input/mouse_sdl.c
@@ -2467,6 +3253,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/pointer.c | - | s_y | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_buttons | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_seq | file_static | keep | - | host pointer state |
+| src/input/pointer.c | - | s_placed | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_wheel | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_presses | file_static | keep | - | host pointer state |
 | src/input/pointer.c | - | s_press_x | file_static | keep | - | host pointer state |
@@ -2499,6 +3286,92 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 |---|---|---|---|---|---|---|
 | src/input/text_input_sdl.c | - | s_applied | file_static | keep | - | host text input state |
 
+### src/input/tilt.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/tilt.c | - | s_cfg | file_static | keep | - | tilt.* config, host side |
+| src/input/tilt.c | - | s_recentre | file_static | keep | - | host re-centre request |
+| src/input/tilt.c | - | s_gyro_seen | file_static | keep | - | host sensor: a gyroscope sample came |
+| src/input/tilt.c | - | s_sensors | file_static | keep | - | host sensors listed |
+| src/input/tilt.c | - | s_gate | file_static | keep | - | host game's tilt gate (mod API); the game sets it each frame |
+| src/input/tilt.c | - | s_flat | file_static | keep | - | host near-flat band state |
+| src/input/tilt.c | - | s_flat_s | file_static | keep | - | host time near flat |
+| src/input/tilt.c | - | s_old_held | file_static | keep | - | host old pose held, waiting for a turn |
+| src/input/tilt.c | - | s_g | file_static | keep | - | host gravity estimate from the phone sensors |
+| src/input/tilt.c | - | s_have_g | file_static | keep | - | host gravity estimate valid |
+| src/input/tilt.c | - | s_t_acc | file_static | keep | - | host accelerometer sample time |
+| src/input/tilt.c | - | s_t_gyro | file_static | keep | - | host gyroscope sample time |
+| src/input/tilt.c | - | s_centre | file_static | keep | - | host tilt centre; the player holds the phone across a reset |
+| src/input/tilt.c | - | s_offset | file_static | keep | - | host grip offset |
+| src/input/tilt.c | - | s_have_centre | file_static | keep | - | host tilt centre taken |
+| src/input/tilt.c | - | s_requadrant | file_static | keep | - | host orientation change pending |
+| src/input/tilt.c | - | s_settled | file_static | keep | - | host orientation settle count |
+| src/input/tilt.c | - | s_steer | file_static | keep | - | host published steer angle |
+| src/input/tilt.c | - | s_steer_ok | file_static | keep | - | host published steer valid |
+| src/input/tilt.c | - | s_pub_lock | file_static | keep | - | host lock for the published steer |
+| src/input/tilt.c | - | s_arb | file_static | keep | - | host last-input-wins owner between tilt and the pad |
+| src/input/tilt.c | - | s_last_out | file_static | keep | - | host last axis value for the packet count |
+| src/input/tilt.c | - | s_changes | file_static | keep | - | host tilt change count added to the packet |
+| src/input/tilt.c | - | s_arb_reset | file_static | keep | - | host owner reset request |
+| src/input/tilt.c | - | s_arb_lock | file_static | keep | - | host lock for the arbiter |
+
+### src/input/tilt_sdl.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/tilt_sdl.c | - | s_checked | file_static | keep | - | host sensors asked |
+| src/input/tilt_sdl.c | - | s_accel_id | file_static | keep | - | host accelerometer id |
+| src/input/tilt_sdl.c | - | s_gyro_id | file_static | keep | - | host gyroscope id |
+| src/input/tilt_sdl.c | - | s_accel | file_static | keep | - | host open accelerometer |
+| src/input/tilt_sdl.c | - | s_gyro | file_static | keep | - | host open gyroscope |
+| src/input/tilt_sdl.c | - | s_last_ns | file_static | keep | - | host last sample time |
+| src/input/tilt_sdl.c | - | s_stale | file_static | keep | - | host feed stale flag |
+| src/input/tilt_sdl.c | - | s_trace_ns | file_static | keep | - | host trace clock |
+| src/input/tilt_sdl.c | - | s_away | file_static | keep | - | host app in the background |
+| src/input/tilt_sdl.c | - | s_sens_lock | file_static | keep | - | host sensor open/close lock |
+
+### src/input/touch.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/touch.c | - | s_f | file_static | keep | - | host fingers on the touch controls; a reset releases none the player holds |
+| src/input/touch.c | - | s_cfg | file_static | keep | - | touch.* config, host side |
+| src/input/touch.c | - | s_lay | file_static | keep | - | touch layout from the window safe area |
+| src/input/touch.c | - | s_lay_cfg | file_static | keep | - | config the touch layout was built from |
+| src/input/touch.c | - | s_area | file_static | keep | - | window safe area in points |
+| src/input/touch.c | - | s_density | file_static | keep | - | window pixel density |
+| src/input/touch.c | - | s_lay_ok | file_static | keep | - | touch layout valid flag |
+| src/input/touch.c | - | s_m | file_static | keep | - | touch show/hide state: host pads and keys |
+| src/input/touch.c | - | s_menu_fn | file_static | keep | - | host menu-button callback |
+| src/input/touch.c | - | s_tilt_fn | file_static | keep | - | host tilt_centre button callback |
+| src/input/touch.c | - | s_sticks | file_static | keep | - | host sticks a finger holds, for tilt steering |
+| src/input/touch.c | - | s_live | file_static | keep | - | touch pad shown as slot 0; follows the host, not the guest |
+| src/input/touch.c | - | s_menu_ptr | file_static | keep | - | host fingers drive the menu pointer while the menu is open |
+| src/input/touch.c | - | s_in | file_static | keep | - | last host inputs of the touch show/hide machine |
+| src/input/touch.c | - | s_in_ms | file_static | keep | - | host clock of that step |
+| src/input/touch.c | - | s_screen_seen | file_static | keep | - | a host touch screen answered |
+| src/input/touch.c | - | s_offered | file_static | keep | - | the menu's Touch rows were offered this session |
+| src/input/touch.c | - | s_raw | file_static | keep | - | touch pad state published from host fingers |
+| src/input/touch.c | - | s_packet | file_static | keep | - | touch pad packet counter, host side |
+| src/input/touch.c | - | s_lock | file_static | keep | - | lock over the published touch pad |
+
+### src/input/touch_sdl.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/input/touch_sdl.c | - | s_hint | file_static | keep | - | SDL touch-to-mouse hint turned off |
+| src/input/touch_sdl.c | - | s_screen | file_static | keep | - | a host touch screen was seen |
+| src/input/touch_sdl.c | - | s_screen_checked | file_static | keep | - | host touch screen list read once |
+| src/input/touch_sdl.c | - | s_offer_checked | file_static | keep | - | host touch screen list read once for the menu's rows |
+| src/input/touch_sdl.c | - | s_finger_down | file_static | keep | - | host finger since the last sync |
+| src/input/touch_sdl.c | - | s_mouse_down | file_static | keep | - | touch_test mouse finger held |
+| src/input/touch_sdl.c | - | s_win_w | file_static | keep | - | window width in points |
+| src/input/touch_sdl.c | - | s_win_h | file_static | keep | - | window height in points |
+| src/input/touch_sdl.c | - | s_dev | file_static | keep | - | last host touch device asked about |
+| src/input/touch_sdl.c | - | s_dev_direct | file_static | keep | - | that device is a screen |
+| src/input/touch_sdl.c | - | s_snap | file_static | keep | - | hash of the touch snapshot last drawn |
+
 ### src/input/xinput_device.c
 
 | file | scope | name | kind | class | hook | why |
@@ -2512,8 +3385,40 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/input/xinput_device.c | - | g_wanted | file_static | keep | - | host pad slots stay connected |
 | src/input/xinput_device.c | - | g_ready | once | keep | - | no rerun: SDL gamepad subsystem stays up |
 | src/input/xinput_device.c | - | g_ready_cv | file_static | keep | - | host pad slots stay connected |
+| src/input/xinput_device.c | - | g_open | file_static | keep | - | host pad slots stay connected; counts them for the iOS controller notice |
+| src/input/xinput_device.c | - | g_first_read | once | keep | - | no rerun: the title's first host pad read, for the iOS controller notice |
 | src/input/xinput_device.c | - | g_main_pump | file_static | keep | - | host pad slots stay connected |
 | src/input/xinput_device.c | - | g_packet | file_static | keep | - | host pad slots stay connected |
+| src/input/xinput_device.c | - | g_xi_seen | file_static | keep | - | host pad log state; slots stay connected |
+| src/input/xinput_device.c | - | g_joy | file_static | keep | - | host joysticks listed and open; devices stay connected |
+| src/input/xinput_device.c | - | g_joy_gen | file_static | keep | - | host joystick config generation the last scan saw |
+| src/input/xinput_device.c | - | g_joy_pub | file_static | keep | - | host joystick list for the menu |
+| src/input/xinput_device.c | - | g_joy_npub | file_static | keep | - | host joystick list for the menu |
+| src/input/xinput_device.c | - | g_joy_pub_lock | file_static | keep | - | host joystick list lock |
+
+### src/platform/android_host.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/android_host.c | - | s_env_err | file_static | keep | - | Android entry: the launcher-file error, logged once the log is open |
+| src/platform/android_host.c | - | s_root | file_static | keep | - | Android entry: the external files dir the game files, saves, config and logs live in |
+| src/platform/android_host.c | - | s_app | file_static | keep | - | Android entry: the app files dir the APK assets are copied to (recomp_exe_dir) |
+| src/platform/android_host.c | - | s_xbe | file_static | keep | - | Android entry: the XBE path the first-run dialog waits for |
+| src/platform/android_host.c | - | s_first_note | file_static | keep | - | Android entry: the first-run wait, logged once the log is open |
+| src/platform/android_host.c | - | s_logs | file_static | keep | - | Android entry: the logs dir, the working directory |
+
+### src/platform/host_lifecycle.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/host_lifecycle.c | - | s_mu | file_static | keep | - | iOS lifecycle gate lock, one per process |
+| src/platform/host_lifecycle.c | - | s_cv | file_static | keep | - | iOS lifecycle gate wake, one per process |
+| src/platform/host_lifecycle.c | - | s_hooks | file_static | keep | - | iOS lifecycle hooks registered by host modules (audio, presenter, Metal executor) |
+| src/platform/host_lifecycle.c | - | s_nhooks | file_static | keep | - | iOS lifecycle hooks registered by host modules (audio, presenter, Metal executor) |
+| src/platform/host_lifecycle.c | - | s_suspended | file_static | keep | - | the app is in the background: a host fact a reset does not change |
+| src/platform/host_lifecycle.c | - | s_since_ns | file_static | keep | - | iOS lifecycle: when the app last went to the background |
+| src/platform/host_lifecycle.c | - | s_last_away_ns | file_static | keep | - | iOS lifecycle stats |
+| src/platform/host_lifecycle.c | - | s_resumes | file_static | keep | - | iOS lifecycle stats |
 
 ### src/platform/host_prof.c
 
@@ -2530,6 +3435,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/host_prof.c | - | s_running | file_static | keep | - | host profiler state |
 | src/platform/host_prof.c | - | s_stop | file_static | keep | - | host profiler state |
 | src/platform/host_prof.c | - | s_dumped | file_static | keep | - | host profiler state |
+| src/platform/host_prof.c | - | s_dump_done | file_static | keep | - | host profiler state |
 | src/platform/host_prof.c | - | s_in_round | file_static | keep | - | host profiler state |
 | src/platform/host_prof.c | - | s_all_threads | file_static | keep | - | host profiler state |
 | src/platform/host_prof.c | - | s_th | file_static | keep | - | host profiler state |
@@ -2537,8 +3443,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/host_prof.c | thread_name | get_desc | local_static | constant | - | resolved host function pointer |
 | src/platform/host_prof.c | thread_name | resolved | local_static | constant | - | guard for resolved function pointer |
 | src/platform/host_prof.c | - | s_delay_ms | file_static | keep | - | host profiler state |
-| src/platform/host_prof.c | host_prof_dump | mbase | local_static | keep | - | host profiler state |
-| src/platform/host_prof.c | host_prof_dump | mpath | local_static | keep | - | host profiler state |
+| src/platform/host_prof.c | - | s_dur_ms | file_static | keep | - | host profiler state |
+| src/platform/host_prof.c | dump_report | mbase | local_static | keep | - | host profiler state |
+| src/platform/host_prof.c | dump_report | mpath | local_static | keep | - | host profiler state |
 
 ### src/platform/host_time.c
 
@@ -2559,6 +3466,42 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/host_time.c | - | s_timer_wake_lock | file_static | keep | - | host timer state |
 | src/platform/host_time.c | - | s_timer_wake_cv | file_static | keep | - | host timer state |
 | src/platform/host_time.c | - | s_timer_wake_pending | file_static | keep | - | host timer state |
+| src/platform/host_time.c | - | s_res_once | once | keep | - | no rerun: the 1 ms timer period stays for the process |
+| src/platform/host_time.c | - | s_res_ok | file_static | keep | - | host timer state |
+
+### src/platform/img_dump.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/img_dump.c | - | s_used | file_static | keep | - | the debug dump budget, one per process (a reset does not refill it) |
+| src/platform/img_dump.c | - | s_refused_said | file_static | keep | - | the debug dump budget, one per process (a reset does not refill it) |
+| src/platform/img_dump.c | - | s_cap | file_static | keep | - | the debug dump budget, one per process (a reset does not refill it) |
+| src/platform/img_dump.c | - | s_head | file_static | keep | - | the PNG writer threads and their queue, one per process (what is queued still gets written) |
+| src/platform/img_dump.c | - | s_tail | file_static | keep | - | the PNG writer threads and their queue, one per process (what is queued still gets written) |
+| src/platform/img_dump.c | - | s_queued | file_static | keep | - | the PNG writer threads and their queue, one per process (what is queued still gets written) |
+| src/platform/img_dump.c | - | s_pending | file_static | keep | - | the PNG writer threads and their queue, one per process (what is queued still gets written) |
+| src/platform/img_dump.c | - | s_started | file_static | keep | - | the PNG writer threads and their queue, one per process (what is queued still gets written) |
+| src/platform/img_dump.c | - | s_writers | file_static | keep | - | the PNG writer threads and their queue, one per process (what is queued still gets written) |
+| src/platform/img_dump.c | - | s_exits_taken | file_static | keep | - | the drains registered at the process's exits, once per process |
+| src/platform/img_dump.c | - | s_lock | file_static | keep | - | the PNG writer threads and their queue, one per process (what is queued still gets written) |
+| src/platform/img_dump.c | - | s_work | file_static | keep | - | the PNG writer threads and their queue, one per process (what is queued still gets written) |
+| src/platform/img_dump.c | - | s_room | file_static | keep | - | the PNG writer threads and their queue, one per process (what is queued still gets written) |
+| src/platform/img_dump.c | - | s_old_int | file_static | keep | - | the handlers the drain chains to, saved once per process |
+| src/platform/img_dump.c | - | s_old_term | file_static | keep | - | the handlers the drain chains to, saved once per process |
+
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+
+### src/platform/ios_host.m
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/ios_host.m | - | s_env_err | file_static | keep | - | iOS entry: the launcher-file error, logged once the log is open |
+| src/platform/ios_host.m | - | s_mem_timer | file_static | keep | - | iOS entry: the memory-figures timer, one per process |
+| src/platform/ios_host.m | - | s_fail_msg | file_static | keep | - | iOS entry: the no-window failure screen's text |
+| src/platform/ios_host.m | - | s_xbe | file_static | keep | - | iOS entry: the XBE path the first-run screen waits for |
+| src/platform/ios_host.m | - | s_first_note | file_static | keep | - | iOS entry: the first-run wait, logged once the log is open |
 
 ### src/platform/mem_stats.c
 
@@ -2577,6 +3520,13 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/mem_stats.c | - | s_every_ms | file_static | keep | - | memory stats |
 | src/platform/mem_stats.c | - | s_t0_ns | file_static | keep | - | memory stats |
 | src/platform/mem_stats.c | mem_stats_start_from_env | started | once | keep | - | no rerun: stats thread keeps running |
+
+### src/platform/pb_backend.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/pb_backend.c | - | s_demoted | file_static | keep | - | the run's backend demoted to cpu (no window); a reset keeps the same window |
+| src/platform/pb_backend.c | - | s_missing_said | file_static | keep | - | log-once guard: a named backend this build lacks became cpu |
 
 ### src/platform/recomp_env.c
 
@@ -2602,6 +3552,31 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/recomp_exit_hook.c | - | s_hook | file_static | keep | - | host exit hooks |
 | src/platform/recomp_exit_hook.c | - | s_more | file_static | keep | - | host exit hooks |
 | src/platform/recomp_exit_hook.c | - | s_quit | file_static | keep | - | host exit hooks |
+| src/platform/recomp_exit_hook.c | - | s_prelaunch | file_static | keep | - | launch page hook, run once before the first boot |
+
+### src/platform/recomp_fatal.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/recomp_fatal.c | - | s_reported | file_static | keep | - | crash handler: one report per process |
+| src/platform/recomp_fatal.c | - | s_installed | once | keep | - | no rerun: host crash handlers stay installed |
+| src/platform/recomp_fatal.c | - | s_prev_filter | file_static | keep | - | crash handler: the filter chained to |
+| src/platform/recomp_fatal.c | - | s_on_death | file_static | keep | - | crash handler: last-words callbacks |
+| src/platform/recomp_fatal.c | - | s_died | file_static | keep | - | crash handler: last words run once per process |
+
+### src/platform/recomp_stdio.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/platform/recomp_stdio.c | - | s_marked | file_static | keep | - | host stdio: the buffered streams |
+| src/platform/recomp_stdio.c | - | s_buf | file_static | keep | - | host stdio: their buffers |
+| src/platform/recomp_stdio.c | - | s_nmarked | file_static | keep | - | host stdio: the buffered streams |
+| src/platform/recomp_stdio.c | - | s_any | file_static | keep | - | host stdio: whether the flush a flip has work |
+| src/platform/recomp_stdio.c | - | s_last_ms | file_static | keep | - | host stdio: the backstop's last flush |
+| src/platform/recomp_stdio.c | - | s_flusher | file_static | keep | - | host stdio: the thread inside the flush |
+| src/platform/recomp_stdio.c | - | s_kick | file_static | keep | - | host stdio: the backstop's flush request |
+| src/platform/recomp_stdio.c | - | s_done | file_static | keep | - | host stdio: the backstop's reply |
+| src/platform/recomp_stdio.c | recomp_stdio_buffer | done | local_static | keep | - | no rerun: the streams keep their buffers |
 
 ### src/platform/win32_compat.c
 
@@ -2613,17 +3588,18 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/platform/win32_compat.c | - | t_self_obj | tls | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | t_tid | tls | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | s_next_tid | file_static | keep | - | monotonic host thread ids |
-| src/platform/win32_compat.c | - | s_files_lock | file_static | keep | - | POSIX Win32 emulation, host objects |
-| src/platform/win32_compat.c | - | s_files | file_static | keep | - | host file objects; kernel hook closes guest files |
-| src/platform/win32_compat.c | - | s_files_cap | file_static | keep | - | POSIX Win32 emulation, host objects |
-| src/platform/win32_compat.c | - | s_files_used | file_static | keep | - | POSIX Win32 emulation, host objects |
-| src/platform/win32_compat.c | - | s_files_live | file_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | s_process_mask | file_static | constant | - | host CPU affinity mask |
+| src/platform/win32_compat.c | - | s_filemap_force_mach | file_static | keep | - | test switch for the Darwin Mach mapping path; off in a game |
+| src/platform/win32_compat.c | - | s_filemap_force_ashmem | file_static | keep | - | test switch for the Android ASharedMemory mapping path; off in a game |
 | src/platform/win32_compat.c | - | s_process_heap | file_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | exec_dropped | said | local_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | - | s_views | file_static | keep | - | host mapping views; guest RAM kept in place |
 | src/platform/win32_compat.c | - | s_views_lock | file_static | keep | - | POSIX Win32 emulation, host objects |
 | src/platform/win32_compat.c | anon_map_fd | map_counter | local_static | keep | - | POSIX Win32 emulation, host objects |
+| src/platform/win32_compat.c | - | s_htab | file_static | keep | - | host handle table; kernel hook closes guest files |
+| src/platform/win32_compat.c | - | s_htab_len | file_static | keep | - | POSIX Win32 emulation, host objects |
+| src/platform/win32_compat.c | - | s_htab_lock | file_static | keep | - | POSIX Win32 emulation, host objects |
+| src/platform/win32_compat.c | - | s_open_files | file_static | keep | - | POSIX Win32 emulation, host objects |
 
 ### src/usb/ohci.c
 
@@ -2653,7 +3629,13 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/usb/ohci.c | ohci_do_td | n | local_static | keep | - | env cache or stats |
 | src/usb/ohci.c | ohci_do_td | rumble | local_static | keep | - | env cache |
 | src/usb/ohci.c | ohci_walk_eds | n | local_static | keep | - | env cache or stats |
-| src/usb/ohci.c | ohci_run_periodic_list | stats | local_static | keep | - | env cache or stats |
+| src/usb/ohci.c | - | s_stats | file_static | keep | - | env cache (RECOMP_USB_STATS) |
+| src/usb/ohci.c | - | s_ctrl_t0 | file_static | keep | - | stats: control transfer latency, host ticks only |
+| src/usb/ohci.c | - | s_ctrl_lat_max | file_static | keep | - | stats: control transfer latency |
+| src/usb/ohci.c | - | s_ctrl_lat_last | file_static | keep | - | stats: control transfer latency |
+| src/usb/ohci.c | - | s_wdh_wait | file_static | keep | - | stats: passes waiting on the WDH ack |
+| src/usb/ohci.c | - | s_wdh_wait_max | file_static | keep | - | stats: passes waiting on the WDH ack |
+| src/usb/ohci.c | - | s_holdoff_max | file_static | keep | - | stats: passes held off by guest IRQL |
 | src/usb/ohci.c | ohci_run_periodic_list | last | local_static | keep | - | env cache or stats |
 | src/usb/ohci.c | ohci_run_periodic_list | total | local_static | keep | - | env cache or stats |
 | src/usb/ohci.c | - | s_posting_hc | file_static | reset | usb | controller posting an IRQ |
@@ -2682,7 +3664,6 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/usb/usb_gamepad.c | - | s_script_len | file_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | - | s_anchors | file_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | - | s_anchor_pads | file_static | keep | - | pad automation or host diag |
-| src/usb/usb_gamepad.c | - | s_anchor_lock | file_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | - | s_script_state | file_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | - | s_script_gen | file_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | - | s_flip | file_static | keep | - | pad automation or host diag |
@@ -2693,6 +3674,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/usb/usb_gamepad.c | pad_live_poll | checked | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | consumed | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | last_poll | local_static | keep | - | pad automation or host diag |
+| src/usb/usb_gamepad.c | pad_live_poll | last_flip | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | pending | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | npending | local_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | pad_live_poll | next_free | local_static | keep | - | pad automation or host diag |
@@ -2717,6 +3699,50 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/usb/usb_gamepad.c | - | s_game_flip | file_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | - | s_game_pressed | file_static | keep | - | pad automation or host diag |
 | src/usb/usb_gamepad.c | usb_gamepad_file_open | on | local_static | keep | - | pad automation or host diag |
+
+### src/usb/pad_session.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/usb/pad_session.c | - | s_pad_lock | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_pending | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_active | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_retired | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_hold | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_stop | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_ever | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_live | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_playing | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_play_pads | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_pending_pads | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_serial | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_sig_rec | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_in_signal | file_static | keep | - | pad session: set by the record's signal handler just before the process dies |
+| src/usb/pad_session.c | - | s_synced | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_sync_poll | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_cfg_clock | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_status_seq | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_status_words | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_status_w | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_open_seq | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_open_name | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_old_int | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_old_term | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_sig_installed | once | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_sig_clock | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | padrec_wants_opens | anchor | local_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_last_path | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_last_trust | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_last_allowed | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_last_listed | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_last_n | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_last_flags | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_session.c | - | s_quit_fn | file_static | keep | - | pad session hook (the env chain's pad_quit), set by the env path |
+| src/usb/pad_session.c | - | s_req_fn | file_static | keep | - | pad session hook (requires keys), set by the layer at start |
+| src/usb/pad_session.c | - | s_unmet | file_static | keep | - | pad session: host automation like the env script, survives a reset |
+| src/usb/pad_script.c | - | s_action_fire | file_static | keep | - | pad script hook (fires a !<action>), set by the layer at start |
+| src/usb/pad_session.c | - | s_title_id | file_static | keep | - | pad session: the running title, set before each play |
+| src/usb/pad_session.c | - | s_title | file_static | keep | - | pad session: the running title, set before each play |
 
 ### src/video/fb_present.c
 
@@ -2750,6 +3776,13 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/video/fb_present.c | fb_thread | frames | local_static | keep | - | host window or present stats |
 | src/video/fb_present.c | fb_thread | tc | local_static | keep | - | host window or present stats |
 | src/video/fb_present.c | xbox_FramebufferWindowStart | said | local_static | keep | - | host window or present stats |
+| src/video/fb_present.c | - | s_present_lock | file_static | keep | - | host lock guarding module state |
+
+### src/video/fb_present_gles.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/video/fb_present_gles.c | - | s_g | file_static | keep | - | entry points resolved once, process-wide |
 
 ### src/video/fb_present_metal.m
 
@@ -2765,6 +3798,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/video/fb_present_metal.m | - | s_unified | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_slot | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_slot_cb | file_static | keep | - | Metal present chain and overlay |
+| src/video/fb_present_metal.m | - | s_in_flight | file_static | keep | - | iOS: present passes committed and not completed, the background wait's count |
 | src/video/fb_present_metal.m | - | s_conv | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_conv_cap | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_internal | file_static | keep | - | Metal present chain and overlay |
@@ -2782,6 +3816,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/video/fb_present_metal.m | - | s_chain_sp | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_chain_pgen | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_chain_ov_said | file_static | keep | - | Metal present chain and overlay |
+| src/video/fb_present_metal.m | - | s_menu_until | file_static | keep | - | end of the menu's output hold tail, host clock |
+| src/video/fb_present_metal.m | - | s_menu_held | file_static | keep | - | the last present was held by the menu |
 | src/video/fb_present_metal.m | - | s_chain_lines | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_chain_said | file_static | keep | - | Metal present chain and overlay |
 | src/video/fb_present_metal.m | - | s_chain_src | file_static | keep | - | Metal present chain and overlay |
@@ -2802,6 +3838,10 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/video/fb_present_sdl.c | - | s_wake_pending | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_in_present | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_layer | file_static | keep | - | host present slots and window |
+| src/video/fb_present_sdl.c | - | s_glimg | file_static | keep | - | host present slots and window |
+| src/video/fb_present_sdl.c | - | s_glimg_bad | file_static | keep | - | host present slots and window |
+| src/video/fb_present_sdl.c | - | s_glgen | file_static | keep | - | host present slots and window |
+| src/video/fb_present_sdl.c | xbox_FramebufferWindowImageSlot | said | local_static | keep | - | host window or present stats |
 | src/video/fb_present_sdl.c | - | s_flips | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_copy_ns | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_tex_t0 | file_static | keep | - | host present slots and window |
@@ -2819,6 +3859,18 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/video/fb_present_sdl.c | - | s_ovl_tex | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_ovl_tex_gen | file_static | keep | - | host present slots and window |
 | src/video/fb_present_sdl.c | - | s_ovl_conv | file_static | keep | - | host present slots and window |
+| src/video/fb_present_sdl.c | - | s_swap_win | file_static | keep | - | D3D11 swap window and its sizes (dxvk-native) |
+| src/video/fb_present_sdl.c | - | s_swap_size | file_static | keep | - | D3D11 swap window and its sizes (dxvk-native) |
+| src/video/fb_present_sdl.c | - | s_disp_size | file_static | keep | - | D3D11 swap window and its sizes (dxvk-native) |
+| src/video/fb_present_sdl.c | - | s_swap_req | file_static | keep | - | pending swap-window resize, host |
+| src/video/fb_present_sdl.c | - | s_swap_closing | file_static | keep | - | swap window closing, host (exit handshake) |
+| src/video/fb_present_sdl.c | - | s_swap_busy | file_static | keep | - | backend call in flight, host (exit handshake) |
+| src/video/fb_present_sdl.c | - | s_swap_depth | file_static | keep | - | ack thread's nesting in the work bracket, host (exit handshake) |
+| src/video/fb_present_sdl.c | - | s_swap_parked | file_static | keep | - | ack thread parked for exit, host |
+| src/video/fb_present_sdl.c | - | s_swap_presents | file_static | keep | - | backend presents counted for the stats line, host |
+| src/video/fb_present_sdl.c | touch_compose | t | local_static | keep | - | touch controls draw set, rebuilt from host fingers |
+| src/video/fb_present_sdl.c | touch_sync | atlas | local_static | keep | - | overlay atlas generation the touch controls were drawn for |
+| src/video/fb_present_sdl.c | touch_sync | place | local_static | keep | - | output placement the touch controls were drawn for |
 
 ### src/video/gpu_present.c
 
@@ -2853,6 +3905,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 |---|---|---|---|---|---|---|
 | src/video/video_pump.c | - | s_playing | file_static | reset | video | FMV pump state |
 | src/video/video_pump.c | - | s_path | file_static | reset | video | FMV pump state |
+| src/video/ios_notice.m | xbox_IosWindowFit | refits | local_static | keep | - | iOS window refit count for the log (host window, not the guest) |
 
 ## Enhancements, overlay and mods layer
 
@@ -2865,6 +3918,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_actions.c | - | s_act | file_static | keep | - | action registry: names, defaults, menu overrides |
 | src/enhance/enhance_actions.c | - | s_nact | file_static | keep | - | registered action count |
 | src/enhance/enhance_actions.c | - | s_ntoolkit | file_static | keep | - | count of toolkit-owned actions |
+| src/enhance/enhance_actions.c | - | s_fired_hook | file_static | keep | - | the pad recorder's ear for fired actions, set by the layer at start |
 | src/enhance/enhance_actions.c | - | s_started | once | keep | - | no rerun: actions start arms keys, host-side only |
 | src/enhance/enhance_actions.c | - | s_table | file_static | keep | - | built bindings table, host pad sources |
 | src/enhance/enhance_actions.c | - | s_port | file_static | keep | - | host pad held/consumed bits per port |
@@ -2880,11 +3934,20 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_actions.c | - | s_stats_act | file_static | keep | - | overlay.stats action id |
 | src/enhance/enhance_actions.c | - | s_menu_act | file_static | keep | - | menu.open action id |
 | src/enhance/enhance_actions.c | - | s_menu_hook | file_static | keep | - | menu's post-step hook fn pointer |
+| src/enhance/enhance_actions.c | - | s_menu_keys | file_static | keep | - | the open menu's key test fn pointer |
 | src/enhance/enhance_actions.c | - | s_panel_hook | file_static | keep | - | menu panel stop hook fn pointer |
 | src/enhance/enhance_actions.c | - | s_menu_req | file_static | keep | - | pending menu.open request; menu UI state |
 | src/enhance/enhance_actions.c | - | s_quiet | file_static | keep | - | menu capture quiets action fires |
 | src/enhance/enhance_actions.c | - | s_why | file_static | keep | - | per-thread reason buffer for enhance_action_check |
 | src/enhance/enhance_actions.c | - | s_why_n | file_static | keep | - | size of the per-thread reason buffer |
+| src/enhance/enhance_actions.c | - | s_padrec_act | file_static | keep | - | padrec.* action ids and the request bits the menu takes |
+| src/enhance/enhance_actions.c | - | s_padrec_req | file_static | keep | - | padrec.* action ids and the request bits the menu takes |
+
+### src/enhance/enhance.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance.c | - | s_root | file_static | keep | - | user root set once at init; the pack picker's folder |
 
 ### src/enhance/enhance_cfg.c
 
@@ -2916,12 +3979,27 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_input.c | - | s_menu_hold | file_static | keep | - | menu holds the mouse; UI state |
 | src/enhance/enhance_input.c | - | s_div_lock | file_static | keep | - | host spin lock over capture and divert |
 
+### src/enhance/enhance_joy.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_joy.c | - | s_file | file_static | keep | - | input.joy tables per config file |
+| src/enhance/enhance_joy.c | - | s_nfile | file_static | keep | - | input.joy tables per config file |
+| src/enhance/enhance_joy.c | - | s_cur | file_static | keep | - | input.joy config from the files and the menu |
+| src/enhance/enhance_joy.c | - | s_base | file_static | keep | - | input.joy config as last loaded or saved |
+| src/enhance/enhance_joy.c | - | s_def | file_static | keep | - | input.joy config from the defaults file |
+| src/enhance/enhance_joy.c | - | s_name | file_static | keep | - | joystick names the menu saw, for Save |
+
 ### src/enhance/enhance_menu.c
 
 | file | scope | name | kind | class | hook | why |
 |---|---|---|---|---|---|---|
 | src/enhance/enhance_menu.c | - | s_page_intro | file_static | keep | - | page intro texts |
 | src/enhance/enhance_menu.c | - | s_pack_off | file_static | keep | - | menu's texture-pack off bits |
+| src/enhance/enhance_menu.c | - | s_pack_name | file_static | keep | - | pack picker's listed file names, host files |
+| src/enhance/enhance_menu.c | - | s_pack_choice | file_static | keep | - | pack picker's choice list, host files |
+| src/enhance/enhance_menu.c | - | s_pack_more | file_static | keep | - | pack picker's count of packs past the list cap, host files |
+| src/enhance/enhance_menu.c | - | s_pack_pick | file_static | keep | - | pack picker item, menu settings |
 | src/enhance/enhance_menu.c | - | s_language | file_static | keep | - | language menu item |
 | src/enhance/enhance_menu.c | - | s_language_help | file_static | keep | - | language row help text |
 | src/enhance/enhance_menu.c | - | s_slot | file_static | keep | - | built menu slots |
@@ -2943,20 +4021,54 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_menu.c | - | s_shaders_said | file_static | keep | - | shaders-off said once |
 | src/enhance/enhance_menu.c | - | s_scroll | file_static | keep | - | per-page scroll |
 | src/enhance/enhance_menu.c | - | s_mod_sub | file_static | keep | - | mod listed on Mods page |
-| src/enhance/enhance_menu.c | - | s_confirm | file_static | keep | - | settings Reset row confirm |
+| src/enhance/enhance_menu.c | - | s_joy_key | file_static | keep | - | wheel or joystick whose page Controls shows; UI state |
+| src/enhance/enhance_menu.c | - | s_joy_list_sel | file_static | keep | - | Controls selection to give back from a device page |
+| src/enhance/enhance_menu.c | - | s_joy_list_scroll | file_static | keep | - | Controls scroll to give back from a device page |
+| src/enhance/enhance_menu.c | - | s_jl | file_static | keep | - | host joysticks listed, refreshed at each build |
+| src/enhance/enhance_menu.c | - | s_njl | file_static | keep | - | host joysticks listed, refreshed at each build |
+| src/enhance/enhance_menu.c | - | s_jrow | file_static | keep | - | device keys the wheels group lists |
+| src/enhance/enhance_menu.c | - | s_njrow | file_static | keep | - | device keys the wheels group lists |
+| src/enhance/enhance_menu.c | - | s_jraw | file_static | keep | - | host joysticks last good menu read |
+| src/enhance/enhance_menu.c | - | s_jcap | file_static | keep | - | menu joystick capture detector state |
+| src/enhance/enhance_menu.c | - | s_mods_list_sel | file_static | keep | - | Mods list selection a mod's page returns to |
+| src/enhance/enhance_menu.c | - | s_mods_list_scroll | file_static | keep | - | Mods list scroll a mod's page returns to |
+| src/enhance/enhance_menu.c | - | s_dlg_hint | file_static | keep | - | dialog glyph hint line |
+| src/enhance/enhance_menu.c | - | s_dlg_shown | file_static | keep | - | dialog body as drawn |
+| src/enhance/enhance_menu.c | - | s_rail_cur | file_static | keep | - | rail cursor (previewed section) |
+| src/enhance/enhance_menu.c | - | s_pane_top | file_static | keep | - | detail pane RS scroll |
+| src/enhance/enhance_menu.c | - | s_pane_nl | file_static | keep | - | detail pane's line count at the last draw |
+| src/enhance/enhance_menu.c | - | s_pane_vis | file_static | keep | - | detail pane's shown lines at the last draw |
+| src/enhance/enhance_menu.c | - | s_pane_key | file_static | keep | - | detail pane's subject (its scroll resets on a new one) |
+| src/enhance/enhance_menu.c | - | s_hb_hover | file_static | keep | - | header button under the pointer |
+| src/enhance/enhance_menu.c | - | s_hb_press | file_static | keep | - | header button pressed, acts on release |
+| src/enhance/enhance_menu.c | - | s_sb_grab | file_static | keep | - | scrollbar thumb drag's grab offset |
+| src/enhance/enhance_menu.c | - | s_rail_hover | file_static | keep | - | the rail's focus came from a pointer hover |
+| src/enhance/enhance_menu.c | - | s_s_claim | file_static | keep | - | an S press the menu took (Ctrl+S, the dialog's Save) |
+| src/enhance/enhance_menu.c | - | s_rs_dir | file_static | keep | - | right stick's held scroll direction |
+| src/enhance/enhance_menu.c | - | s_rs_next | file_static | keep | - | right stick's next repeat time |
+| src/enhance/enhance_menu.c | - | s_rfoc | file_static | keep | - | each row's focusability, the last layout's |
+| src/enhance/enhance_menu.c | - | s_lay_in | file_static | keep | - | the last layout's input |
+| src/enhance/enhance_menu.c | - | s_rkind | file_static | keep | - | scratch row kinds |
+| src/enhance/enhance_menu.c | - | s_rlines | file_static | keep | - | scratch paragraph and inline-hint line counts |
+| src/enhance/enhance_menu.c | - | s_rvw | file_static | keep | - | scratch row widths |
+| src/enhance/enhance_menu.c | - | s_rvmax | file_static | keep | - | scratch widest range values |
+| src/enhance/enhance_menu.c | - | s_rlead | file_static | keep | - | scratch label widths (a choice's arrows stop after them while the row holds both) |
+| src/enhance/enhance_menu.c | - | s_rlmin | file_static | keep | - | scratch label minimums (first character and an ellipsis) |
+| src/enhance/enhance_menu.c | - | s_rvmin | file_static | keep | - | scratch value minimums (choice rows only) |
+| src/enhance/enhance_menu.c | - | s_foot | file_static | keep | - | footer hint pairs of the last layout |
 | src/enhance/enhance_menu.c | - | s_dlg | file_static | keep | - | open dialog state |
 | src/enhance/enhance_menu.c | - | s_hints | file_static | keep | - | overlay.menu_hints |
 | src/enhance/enhance_menu.c | - | s_size | file_static | keep | - | overlay.menu_size |
 | src/enhance/enhance_menu.c | - | s_focus | file_static | keep | - | menu focus area |
 | src/enhance/enhance_menu.c | - | s_foot_sel | file_static | keep | - | footer selection |
-| src/enhance/enhance_menu.c | - | s_peek_t | file_static | keep | - | section peek time |
-| src/enhance/enhance_menu.c | - | s_peek_drawn | file_static | keep | - | peek redraw done |
 | src/enhance/enhance_menu.c | - | s_need_draw | file_static | keep | - | redraw request |
 | src/enhance/enhance_menu.c | - | s_status | file_static | keep | - | menu status line text |
 | src/enhance/enhance_menu.c | - | s_status_t | file_static | keep | - | status line time |
 | src/enhance/enhance_menu.c | - | s_now | file_static | keep | - | menu clock, host ms |
 | src/enhance/enhance_menu.c | - | s_row | file_static | keep | - | page rows as drawn |
 | src/enhance/enhance_menu.c | - | s_nrow | file_static | keep | - | row count |
+| src/enhance/enhance_menu.c | - | s_para | file_static | keep | - | paragraph rows' text, rebuilt with the rows |
+| src/enhance/enhance_menu.c | - | s_npara | file_static | keep | - | paragraph text count |
 | src/enhance/enhance_menu.c | - | s_cap | file_static | keep | - | binding capture state |
 | src/enhance/enhance_menu.c | - | s_held | file_static | keep | - | host pad buttons held per port |
 | src/enhance/enhance_menu.c | - | s_prev_held | file_static | keep | - | previous held buttons |
@@ -2970,6 +4082,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_menu.c | - | s_mouse | file_static | keep | - | mouse leads flag |
 | src/enhance/enhance_menu.c | - | s_kbd_seen | file_static | keep | - | physical keyboard seen |
 | src/enhance/enhance_menu.c | - | s_ptr_seq | file_static | keep | - | pointer snapshot sequence |
+| src/enhance/enhance_menu.c | - | s_ptr_placed | file_static | keep | - | host cursor placements seen |
 | src/enhance/enhance_menu.c | - | s_ptr_ax | file_static | keep | - | pointer motion anchor x |
 | src/enhance/enhance_menu.c | - | s_ptr_ay | file_static | keep | - | pointer motion anchor y |
 | src/enhance/enhance_menu.c | - | s_ptr_x | file_static | keep | - | pointer x |
@@ -2978,17 +4091,17 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_menu.c | - | s_drag_row | file_static | keep | - | slider row being dragged |
 | src/enhance/enhance_menu.c | - | s_free_scroll | file_static | keep | - | wheel free scroll |
 | src/enhance/enhance_menu.c | - | s_hover_row | file_static | keep | - | hovered row |
-| src/enhance/enhance_menu.c | - | s_tip_t | file_static | keep | - | tooltip settle time |
-| src/enhance/enhance_menu.c | - | s_tip_sel | file_static | keep | - | tooltip selection |
-| src/enhance/enhance_menu.c | - | s_tip_page | file_static | keep | - | tooltip page |
 | src/enhance/enhance_menu.c | - | s_lay | file_static | keep | - | last draw's layout |
 | src/enhance/enhance_menu.c | - | s_lay_ok | file_static | keep | - | layout valid |
-| src/enhance/enhance_menu.c | - | s_tip_drawn | file_static | keep | - | tooltip drawn flag |
 | src/enhance/enhance_menu.c | - | s_dir_next | file_static | keep | - | nav repeat time |
 | src/enhance/enhance_menu.c | - | s_close_t | file_static | keep | - | menu close time |
 | src/enhance/enhance_menu.c | - | s_draw_t | file_static | keep | - | last draw time |
 | src/enhance/enhance_menu.c | - | s_extra_t | file_static | keep | - | per-source repeat times |
 | src/enhance/enhance_menu.c | - | s_snap_on | file_static | keep | - | snapshot toggle on |
+| src/enhance/enhance_menu.c | - | s_prelaunch | file_static | keep | - | launch page mode, over before the first boot |
+| src/enhance/enhance_menu.c | - | s_pl_saved | file_static | keep | - | launch page saved the config |
+| src/enhance/enhance_menu.c | - | s_pl_started | file_static | keep | - | launch page closed by Start game |
+| src/enhance/enhance_menu.c | - | s_pl_size | file_static | keep | - | menu size kept while the launch page shows expanded |
 | src/enhance/enhance_menu.c | - | s_stats_on | file_static | keep | - | stats toggle on |
 | src/enhance/enhance_menu.c | - | s_draw_w | file_static | keep | - | last draw width |
 | src/enhance/enhance_menu.c | - | s_draw_h | file_static | keep | - | last draw height |
@@ -2996,7 +4109,8 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_menu.c | - | s_rate_t0 | file_static | keep | - | stats rate window start |
 | src/enhance/enhance_menu.c | - | s_rate_c0 | file_static | keep | - | nv2a stat totals at window start |
 | src/enhance/enhance_menu.c | - | s_rate | file_static | keep | - | stats per-second rates |
-| src/enhance/enhance_menu.c | text_rows | l | local_static | keep | - | scratch layout off the stack |
+| src/enhance/enhance_menu.c | base_layout | l | local_static | keep | - | scratch layout off the stack |
+| src/enhance/enhance_menu.c | joy_dev | empty | local_static | keep | - | scratch empty device table |
 | src/enhance/enhance_menu.c | - | s_ptab | file_static | keep | - | present shader params |
 | src/enhance/enhance_menu.c | - | s_pitem | file_static | keep | - | present param menu items |
 | src/enhance/enhance_menu.c | - | s_nptab | file_static | keep | - | present param count |
@@ -3023,6 +4137,14 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_menu.c | - | s_osk_lay | file_static | keep | - | OSK layout |
 | src/enhance/enhance_menu.c | - | s_osk_lay_ok | file_static | keep | - | OSK layout valid |
 | src/enhance/enhance_menu.c | - | s_fb_page | file_static | keep | - | page the file browser serves |
+| src/enhance/enhance_menu.c | - | s_built_page | file_static | keep | - | page the rows were last built for |
+| src/enhance/enhance_menu.c | - | s_built_joy | file_static | keep | - | device page the rows were last built for |
+| src/enhance/enhance_menu.c | - | s_built_mod | file_static | keep | - | mod sub-page the rows were last built for |
+| src/enhance/enhance_menu.c | - | s_built_sh | file_static | keep | - | shader sub-list the rows were last built for |
+| src/enhance/enhance_menu.c | - | s_built_fb | file_static | keep | - | browser page the rows were last built for |
+| src/enhance/enhance_menu.c | - | s_tok_row | file_static | keep | - | owner of the help being drawn |
+| src/enhance/enhance_menu.c | - | s_anchored | file_static | keep | - | last event re-anchored the selection |
+| src/enhance/enhance_menu.c | - | s_top_once | file_static | keep | - | next layout scrolls to the top |
 | src/enhance/enhance_menu.c | - | s_pkey | file_static | keep | - | unsaved pending keys |
 | src/enhance/enhance_menu.c | - | s_pval | file_static | keep | - | unsaved pending values |
 | src/enhance/enhance_menu.c | - | s_pnull | file_static | keep | - | pending key removals |
@@ -3045,8 +4167,47 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_menu.c | - | s_simp | file_static | keep | - | saves import plan |
 | src/enhance/enhance_menu.c | files_import_plan | p | local_static | keep | - | scratch import profile |
 | src/enhance/enhance_menu.c | - | s_lay_pages | file_static | keep | - | per-page layout cache |
-| src/enhance/enhance_menu.c | enhance_menu_draw | kinds | local_static | keep | - | scratch row kinds |
-| src/enhance/enhance_menu.c | enhance_menu_draw | vw | local_static | keep | - | scratch row widths |
+| src/enhance/enhance_menu.c | content_move | at | local_static | keep | - | scratch trial layout for a move |
+| src/enhance/enhance_menu.c | content_page | at | local_static | keep | - | scratch paged layout for LT/RT |
+| src/enhance/enhance_menu.c | saves_signing_load | said | local_static | keep | - | the missing saves-signing.toml logged once per process |
+| src/enhance/enhance_menu.c | - | s_ao | file_static | keep | - | the AO menu items; note and help set from render.ao_suited |
+| src/enhance/enhance_menu.c | - | s_prf | file_static | keep | - | Recordings page state (file list, start point text) |
+| src/enhance/enhance_menu.c | - | s_nprf | file_static | keep | - | Recordings page state (file list, start point text) |
+| src/enhance/enhance_menu.c | - | s_prf_serial | file_static | keep | - | Recordings page state (file list, start point text) |
+| src/enhance/enhance_menu.c | - | s_prf_state | file_static | keep | - | Recordings page state (file list, start point text) |
+| src/enhance/enhance_menu.c | - | s_rec_start | file_static | keep | - | Recordings page state (file list, start point text) |
+| src/enhance/enhance_menu.c | - | s_pr_sub | file_static | keep | - | open recording page (its file name) |
+| src/enhance/enhance_menu.c | - | s_pr_info | file_static | keep | - | open recording page (its header, read on open) |
+| src/enhance/enhance_menu.c | - | s_pr_info_rc | file_static | keep | - | open recording page (its header, read on open) |
+| src/enhance/enhance_menu.c | - | s_pr_info_why | file_static | keep | - | open recording page (its header, read on open) |
+| src/enhance/enhance_menu.c | - | s_pr_del | file_static | keep | - | open recording page (delete confirm) |
+| src/enhance/enhance_menu.c | - | s_pr_back_sel | file_static | keep | - | open recording page (list row to return to) |
+| src/enhance/enhance_menu.c | - | s_pimp | file_static | keep | - | recording import preview (text and header) |
+| src/enhance/enhance_menu.c | - | s_rimp | file_static | keep | - | bug-report import (its manifest; the saves ride in s_simp) |
+| src/enhance/enhance_menu.c | - | s_pr_info_acts | file_static | keep | - | open recording page (its !<action> names, read on open) |
+| src/enhance/enhance_menu.c | - | s_pr_setup | file_static | keep | - | Recordings page setup pick (a copy, survives a relist) |
+| src/enhance/enhance_menu.c | - | s_pr_setup_on | file_static | keep | - | Recordings page setup pick (a copy, survives a relist) |
+| src/enhance/enhance_menu.c | - | s_pr_confirm | file_static | keep | - | Recordings page action confirm (the play waiting on it) |
+| src/enhance/enhance_menu.c | - | s_pr_acts | file_static | keep | - | Recordings page action confirm (the play waiting on it) |
+| src/enhance/enhance_menu.c | - | s_pr_unmet | file_static | keep | - | Recordings page requires key a refused play needed |
+| src/enhance/enhance_menu.c | - | s_pr_note | file_static | keep | - | Recordings page bug-report note |
+| src/enhance/enhance_menu.c | - | k_items | file_static | keep | - | menu item table; the scale slider top is set from the GPU limit |
+
+### src/enhance/enhance_padrec.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_padrec.c | - | s_on_close | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_hud | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_last | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_seen_serial | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_seen_state | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_state_t | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_drawn_t | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_shown | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_shown_top | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_stop_gen | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
+| src/enhance/enhance_padrec.c | - | s_seen_gen | file_static | keep | - | pad recording keys, last file and strip state (host UI) |
 
 ### src/enhance/enhance_mod_status.c
 
@@ -3073,6 +4234,12 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 |---|---|---|---|---|---|---|
 | src/enhance/enhance_osk.c | enhance_osk_key | one | local_static | constant | - | lazily built one-char key labels from fixed rows |
 
+### src/enhance/enhance_theme.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_theme.c | enhance_theme_preset | s_pair | local_static | constant | - | the built-in preset string, built-in data |
+
 ### src/enhance/enhance_text.c
 
 | file | scope | name | kind | class | hook | why |
@@ -3080,6 +4247,27 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/enhance_text.c | key_namer | s_hkl | local_static | keep | - | host keyboard layout the names were built for |
 | src/enhance/enhance_text.c | key_namer | s_name | local_static | keep | - | host key name cache, keyed by layout |
 | src/enhance/enhance_text.c | key_namer | s_have | local_static | keep | - | host key name cache valid bits |
+
+### src/enhance/enhance_prelaunch.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_prelaunch.c | - | s_wanted | file_static | keep | - | prelaunch.show decided at start |
+| src/enhance/enhance_prelaunch.c | - | s_lang | file_static | keep | - | system.language as the start read it |
+
+### src/enhance/enhance_tilt.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_tilt.c | - | s_cfg | file_static | keep | - | tilt.* config from the files and the menu |
+| src/enhance/enhance_tilt.c | - | s_have | file_static | keep | - | tilt config built |
+
+### src/enhance/enhance_touch.c
+
+| file | scope | name | kind | class | hook | why |
+|---|---|---|---|---|---|---|
+| src/enhance/enhance_touch.c | - | s_cfg | file_static | keep | - | touch.* config in force, menu-edited |
+| src/enhance/enhance_touch.c | - | s_have | file_static | keep | - | touch config built flag |
 
 ### src/enhance/hud_anchor.c
 
@@ -3095,6 +4283,15 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/hud_anchor.c | - | s_sites | file_static | constant | - | HUD sites by fixed return VA |
 | src/enhance/hud_anchor.c | - | s_nsites | file_static | constant | - | HUD site count |
 | src/enhance/hud_anchor.c | - | s_nwrappers | file_static | constant | - | HUD wrapper count |
+| src/enhance/hud_anchor.c | - | s_projs | file_static | constant | - | HUD [[projection]] rows by fixed fn VA; last_dx is trace state |
+| src/enhance/hud_anchor.c | - | s_nprojs | file_static | constant | - | HUD projection row count |
+| src/enhance/hud_anchor.c | - | s_splits | file_static | constant | - | HUD [[split]] rows by fixed fn VA and mesh bounds |
+| src/enhance/hud_anchor.c | - | s_nsplits | file_static | constant | - | HUD split row count |
+| src/enhance/hud_anchor.c | - | s_live | file_static | reset | enhance | split meshes in guest buffers with their stock x; stale after a reset reloads guest memory |
+| src/enhance/hud_anchor.c | - | s_live_lock | file_static | keep | - | spin lock over s_live and s_miss; must be free across reset |
+| src/enhance/hud_anchor.c | - | s_miss | file_static | reset | enhance | split miss cache keyed on guest buffer VA |
+| src/enhance/hud_anchor.c | - | s_nmiss | file_static | reset | enhance | split miss cache entries in use |
+| src/enhance/hud_anchor.c | - | s_live_full | file_static | reset | enhance | full-table trace line, rearmed when the splits are put back (split_restore_all) |
 | src/enhance/hud_anchor.c | - | s_table | file_static | keep | - | a HUD table is registered; mod registration stays |
 | src/enhance/hud_anchor.c | - | s_on | file_static | reset | enhance | HUD active flag from the guest canvas |
 | src/enhance/hud_anchor.c | - | s_mod | file_static | reset | enhance | HUD mod part active, from guest canvas pad |
@@ -3120,6 +4317,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/hud_anchor.c | - | t_nchain | file_static | reset | enhance | per-thread wrapper chain depth |
 | src/enhance/hud_anchor.c | - | t_save | file_static | reset | enhance | per-thread RESTORE saves: guest esp, VA, old x/u |
 | src/enhance/hud_anchor.c | - | t_nsave | file_static | reset | enhance | per-thread RESTORE save depth |
+| src/enhance/hud_anchor.c | - | t_proj | file_static | reset | enhance | per-thread open projection calls: guest esp, row, matrix VA |
+| src/enhance/hud_anchor.c | - | t_nproj | file_static | reset | enhance | per-thread open projection call depth |
+| src/enhance/hud_anchor.c | - | t_proj_last | file_static | reset | enhance | per-thread last shifted matrix per row and its guest VA (no second shift) |
 | src/enhance/hud_anchor.c | trace_on | on | local_static | keep | - | cached RENV_HUD_TRACE |
 | src/enhance/hud_anchor.c | - | s_seen | file_static | keep | - | trace say-once set |
 
@@ -3172,6 +4372,10 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/mod.c | - | s_on_enable | file_static | keep | - | mods' on_enable callbacks |
 | src/enhance/mod.c | - | s_on_enable_user | file_static | keep | - | on_enable user pointers, host |
 | src/enhance/mod.c | - | s_key | file_static | keep | - | mods.<name> config keys |
+| src/enhance/mod.c | - | s_origins | file_static | keep | - | the title's third-party flags per table entry (v14), as the table |
+| src/enhance/mod.c | - | s_third | file_static | keep | - | third-party package per mod, set at init |
+| src/enhance/mod.c | xbox_mod_register_merged | t | local_static | keep | - | the merged table it registers, as the table |
+| src/enhance/mod.c | xbox_mod_register_merged | third | local_static | keep | - | the merged table's origins, as the origins |
 | src/enhance/mod.c | - | s_mod | file_static | keep | - | descriptor runtime: settings, controls, bindings |
 | src/enhance/mod.c | - | s_menu_on | file_static | keep | - | menu.enabled at init |
 | src/enhance/mod.c | - | s_rw | file_static | keep | - | pending config alias rewrites |
@@ -3206,7 +4410,17 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/mod.c | - | s_rec | file_static | reset | mods | port 0 pad record for a capturing mod |
 | src/enhance/mod.c | - | s_rec_busy | file_static | keep | - | record writer busy flag, host poll thread |
 | src/enhance/mod.c | - | s_cap_epoch | file_static | keep | - | monotonic capture epoch; bump invalidates s_rec |
+| src/enhance/mod.c | - | s_watch | file_static | reset | mods | mods watching port 0 (mod API 11) |
+| src/enhance/mod.c | - | s_watch_epoch | file_static | keep | - | monotonic watch epoch; bump invalidates s_rec |
 | src/enhance/mod.c | - | s_code_lock | file_static | keep | - | host spin lock over controls' parsed sources |
+| src/enhance/mod.c | - | s_cap_lost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |
+| src/enhance/mod.c | - | s_images | file_static | keep | - | mods' host-image providers (mod API 13), host fn pointers and decode buffers; their want follows the mods' state |
+| src/enhance/mod.c | - | s_nimages | file_static | keep | - | mods' host-image provider count |
+| src/enhance/mod.c | - | s_image_slot1 | file_static | keep | - | nv2a_host_image slots the providers hold (+ 1, 0 for none), kept for a re-init |
+| src/enhance/mod.c | - | s_files | file_static | keep | - | mods' file-read filters (mod API 13), host fn pointers |
+| src/enhance/mod.c | - | s_nfiles | file_static | keep | - | mods' file-read filter count |
+| src/enhance/mod.c | - | s_lost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |
+| src/enhance/mod.c | - | s_nlost | file_static | keep | - | mods' capture-lost handlers (mod API 9) |
 
 ### src/enhance/mod_describe.c
 
@@ -3236,9 +4450,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/shader_param_kinds.c | - | s_builtin_path | file_static | constant | - | built-in kinds file path |
 | src/enhance/shader_param_kinds.c | - | s_prof | file_static | keep | - | profile's param kinds, keyed by path and mtime |
 | src/enhance/shader_param_kinds.c | - | s_prof_path | file_static | keep | - | profile kinds cache path |
-| src/enhance/shader_param_kinds.c | - | s_prof_mtime | file_static | keep | - | profile kinds cache mtime |
-| src/enhance/shader_param_kinds.c | - | s_prof_nsec | file_static | keep | - | profile kinds cache mtime nsec |
-| src/enhance/shader_param_kinds.c | - | s_prof_size | file_static | keep | - | profile kinds cache size |
+| src/enhance/shader_param_kinds.c | - | s_prof_stamp | file_static | keep | - | profile kinds cache file stamp (mtime, nsec, size) |
 
 ### src/enhance/shader_profile_edit.c
 
@@ -3258,6 +4470,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/shader_profile_edit.c | - | s_missing | file_static | keep | - | stages whose shader file is missing |
 | src/enhance/shader_profile_edit.c | - | s_names | file_static | keep | - | per-stage param names |
 | src/enhance/shader_profile_edit.c | - | s_nnames | file_static | keep | - | per-stage param counts |
+| src/enhance/shader_profile_edit.c | - | s_info_later | file_static | keep | - | stage names wait for librashader |
 | src/enhance/shader_profile_edit.c | - | s_list | file_static | keep | - | profile list from disk |
 | src/enhance/shader_profile_edit.c | - | s_p | file_static | keep | - | profile being edited |
 | src/enhance/shader_profile_edit.c | - | s_fp | file_static | keep | - | profile as on disk |
@@ -3285,6 +4498,9 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 | src/enhance/shader_profile_req.c | - | s_start_gen | file_static | keep | - | present chain generation at start |
 | src/enhance/shader_profile_req.c | - | s_start_loaded | file_static | keep | - | start profile loaded flag |
 | src/enhance/shader_profile_req.c | - | s_start_waiting | file_static | keep | - | start request waits for first present |
+| src/enhance/shader_profile_req.c | - | s_later | file_static | keep | - | menu profile waiting for the present thread |
+| src/enhance/shader_profile_req.c | - | s_later_flags | file_static | keep | - | menu deferred request flags |
+| src/enhance/shader_profile_req.c | - | s_later_gen | file_static | keep | - | present chain generation at the menu's deferred request |
 | src/enhance/shader_profile_req.c | - | s_stale | file_static | keep | - | stale profile names reported |
 | src/enhance/shader_profile_req.c | - | s_nstale | file_static | keep | - | stale name count |
 | src/enhance/shader_profile_req.c | request_locked | names | local_static | keep | - | scratch param name pointers |
@@ -3321,7 +4537,7 @@ Band 9 re-runs these after the memory clear (band 7) and the XBE reload (band 8)
 - src/kernel/nv2a_backend_common.c: nv2a_cap_reset() NULLs s_cap_k, which is set once at init (xbox_memory_layout.c); the reset must keep it. The batch_filter_ask memo is keyed by (prog_dwords, start), not content, and is a local static: expose a clear.
 - src/kernel/nv2a_dbg_draw.c: the flip thread reads the lists; hide them (nv2a_dbg_hide), never reset the triple-buffer indices.
 - src/kernel/nv2a_pb_scan.c: only the walker carry-over (s_left, s_subch, s_method, s_noninc, s_in_call) resets; survey and stats stay.
-- src/kernel/nv2a_pb_exec.c: the `inited` one-shot mixes guest defaults (s_gpu min/max, s_vsh.inl w=1) with backend registration; split it and rerun only the defaults. s_flip_hold reset must keep `.edge`, because the cached `mode` never re-arms it.
+- src/kernel/nv2a_pb_exec.c: the `s_exec_inited` one-shot mixes guest defaults (s_gpu min/max, s_vsh.inl w=1) with backend registration; split it and rerun only the defaults. s_flip_hold reset must keep `.edge`, because the cached `mode` never re-arms it.
 - src/kernel/nv2a_pb_exec.c: s_gpu mixes registers with counters (flips, draws); zeroing them wraps the delta locals (pacing prev, last_draws, FLIP_LOG prevs). Bump s_tex_gen, s_vsh_cgen and s_scanout_gen, never zero them; s_ff_serial must not reset. s_tc and s_surf_wr_seq reset together.
 - src/nv2a/*: nv2a_hook_init is called only from the README, so this library looks unused by our games; classes given for completeness.
 - Overlay, present chain, stats, tex_dump and tex_pack are host-only (UI, content-keyed caches, debug catalogs); all keep.
@@ -3381,8 +4597,8 @@ What `reset_statics.py` does not list, by design:
   macro at `src/nv2a/qemu_shim.h:281`. The scanner skips preprocessor
   lines. Each expansion is a log guard, class keep.
 - Two statics with the same name in one function share one row, since the
-  key has no line number. In `nv2a_pb_exec_method` this covers two `shown`
-  and two `prev_tris`; in `nv2a_pb_exec_report`, several `done`; in
+  key has no line number. In `nv2a_pb_exec_method` this covers two
+  `prev_tris`; in `nv2a_pb_exec_report`, several `done`; in
   `mcpx_apu_dsp_ack_poll` (`src/apu/apu_dsp.c`), the scalar and array
   `shown`. All are log guards or trace state, so the one class fits each.
 - Fields inside a static table, such as `struct hud_group.ref` and

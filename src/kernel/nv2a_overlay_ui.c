@@ -14,6 +14,7 @@
 #include "nv2a_stats.h"
 #include "kernel_pacing.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,20 +28,63 @@ uint64_t nv2a_ovl_now_ns(void);            /* nv2a_overlay.c */
 #define RGBA(rgb, a) { (unsigned char)((rgb) >> 16), (unsigned char)((rgb) >> 8), \
                        (unsigned char)(rgb), (unsigned char)(a) }
 
-const struct nv2a_ovl_theme nv2a_ovl_theme_default = {
-    .bg = RGBA(0x101418, 219),         /* 0.86 */
-    .bg_row = RGBA(0x1A2027, 230),     /* 0.9 */
-    .bg_hover = RGBA(0x2A3440, 255),
-    .accent = RGBA(0x4FB3FF, 255),
-    .text = RGBA(0xE8EDF2, 255),
-    .text_dim = RGBA(0x9AA7B4, 255),
-    .warn = RGBA(0xFFB84F, 255),
-    .bad = RGBA(0xFF6B6B, 255),
-    .good = RGBA(0x7BD88F, 255),
+/* D8's stock look. Two values differ from the design's table, each held
+ * to a guard of that table by the overlay ctest (test_contrast): line is
+ * #627180, not #5C6B7A, which over a white frame seen through the panel
+ * was 2.78:1, under its 3:1; good is #4AA761, #7BD88F darkened along its
+ * own hue, which stood 0.025 from warn and 0.071 from bad in OKLab
+ * lightness, under the 0.08 that keeps the three apart without hue. */
+static const struct nv2a_ovl_theme s_stock = {
+    .surface = RGBA(0x101418, OVL_SURFACE_ALPHA_MIN),
+    .surface_2 = RGBA(0x1A2027, 230),
+    .hover = RGBA(0x2A3440, OVL_ALPHA_OPAQUE),
+    .rule = RGBA(0x2E3843, OVL_ALPHA_OPAQUE),
+    .line = RGBA(0x627180, OVL_ALPHA_OPAQUE),
+    .sel_fill = RGBA(0x243A4E, OVL_ALPHA_OPAQUE),
+    .focus_ring = RGBA(0x4FB3FF, OVL_ALPHA_OPAQUE),
+    .accent = RGBA(0x4FB3FF, OVL_ALPHA_OPAQUE),
+    .accent_wash = RGBA(0x4FB3FF, OVL_ALPHA_WASH),
+    .accent_soft = RGBA(0x4FB3FF, OVL_ALPHA_SOFT),
+    .on_accent = RGBA(0x0B1620, OVL_ALPHA_OPAQUE),
+    .text = RGBA(0xE8EDF2, OVL_ALPHA_OPAQUE),
+    .text_dim = RGBA(0xA3AFBB, OVL_ALPHA_OPAQUE),
+    .header_text = RGBA(0x4FB3FF, OVL_ALPHA_OPAQUE),
+    .warn = RGBA(0xFFB84F, OVL_ALPHA_OPAQUE),
+    .bad = RGBA(0xFF7A7A, OVL_ALPHA_OPAQUE),
+    .good = RGBA(0x4AA761, OVL_ALPHA_OPAQUE),
+    .scrim = RGBA(0x101418, OVL_ALPHA_SCRIM),
+    .backdrop = RGBA(0x101418, OVL_ALPHA_BACKDROP),
+    .popup = RGBA(0x101418, OVL_ALPHA_OPAQUE),
+    .keycap_ink = RGBA(0x101418, OVL_ALPHA_OPAQUE),
     .radius = 10, .pad = 16, .gap = 8, .row_h = 44,
-    .font_title = 30, .font_body = 22, .font_small = 17,
+    /* Ems (D2): the boxes the old pixel sizes 30, 22 and 17 named. */
+    .font_title = 24, .font_body = 18, .font_small = 14, .font_caption = 12,
     .shadow_alpha = 0.35f, .shadow = 12,
+    .header_case = OVL_CASE_UPPER,
 };
+
+/* The game theme in force, or NULL for stock (nv2a_overlay_set_theme). */
+static struct nv2a_ovl_theme *s_theme;
+
+const struct nv2a_ovl_theme *nv2a_ovl_theme(void)
+{
+    const struct nv2a_ovl_theme *t = __atomic_load_n(&s_theme, __ATOMIC_ACQUIRE);
+    return t ? t : &s_stock;
+}
+
+const struct nv2a_ovl_theme *nv2a_ovl_theme_stock(void) { return &s_stock; }
+
+void nv2a_overlay_set_theme(const struct nv2a_ovl_theme *t)
+{
+    struct nv2a_ovl_theme *c = NULL;
+    if (t) {
+        c = malloc(sizeof *c);
+        if (!c)
+            return;
+        *c = *t;
+    }
+    __atomic_store_n(&s_theme, c, __ATOMIC_RELEASE);
+}
 
 static float s_ui_mul = 1.0f;
 
@@ -130,6 +174,31 @@ int nv2a_overlay_is_deck_board(const char *vendor, const char *product)
 {
     return vendor && product && board_is(vendor, "Valve") &&
            (board_is(product, "Jupiter") || board_is(product, "Galileo"));
+}
+
+/* hint is one of words, in any case. */
+static int word_in(const char *hint, const char *const *words)
+{
+    for (; *words; words++) {
+        const char *a = hint, *b = *words;
+        while (*a && *b && tolower((unsigned char)*a) == *b)
+            a++, b++;
+        if (!*a && !*b)
+            return 1;
+    }
+    return 0;
+}
+
+int nv2a_overlay_steam_hint_wanted(int deck, const char *game_id, const char *app_id,
+                                   const char *hint)
+{
+    static const char *const no[] = { "0", "off", "false", "no", NULL };
+    static const char *const yes[] = { "1", "on", "true", "yes", NULL };
+    if (hint && word_in(hint, no))
+        return 0;
+    if (hint && word_in(hint, yes))
+        return 1;
+    return deck && !(game_id && *game_id) && !(app_id && *app_id);
 }
 
 static void probe_once(void)
@@ -460,9 +529,10 @@ static int conv_text(struct conv *c, const mu_TextCommand *t)
 {
     const char *s = t->str, *end = s + strlen(t->str);
     float x = (float)t->pos.x;
-    /* The baseline on a whole pixel keeps every glyph's rows on the
-     * atlas's rows at the baked size. */
-    float y = floorf((float)t->pos.y + nv2a_ovl_font_ascent(t->font) + 0.5f);
+    /* pos is the line's top; the baseline comes from the face's metrics
+     * in the font's line box (D2), on a whole pixel, which keeps every
+     * glyph's rows on the atlas's rows at the baked size. */
+    float y = (float)nv2a_ovl_text_baseline(t->font, t->pos.y, nv2a_ovl_text_height(t->font));
     uint32_t rgba = premul(t->color);
     set_tex(c, 0);
     while (s < end) {
@@ -653,8 +723,8 @@ static void draw_frame(mu_Context *ctx, mu_Rect rect, int colorid)
 {
     /* microui's own frames (buttons, the textbox) in the theme: rows. */
     (void)colorid;
-    nv2a_ovl_ui_rrect(ctx, rect, nv2a_ovl_theme_default.radius / 2, 1.0f,
-                      nv2a_ovl_theme_default.bg_row);
+    nv2a_ovl_ui_rrect(ctx, rect, nv2a_ovl_theme()->radius / 2, 1.0f,
+                      nv2a_ovl_theme()->surface_2);
 }
 
 mu_Context *nv2a_ovl_ui_new(void)
@@ -682,16 +752,16 @@ static int run(mu_Context *ctx, mu_Font f, const char *s, int len, int x, int y,
 void nv2a_ovl_compose_stats(mu_Context *ctx, uint32_t out_w, uint32_t out_h,
                             const char *line, int spike)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = nv2a_ovl_ui_scale(out_h);
-    mu_Font f = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(s, t->font_small), 1);
+    mu_Font f = nv2a_ovl_role_font(OVL_ROLE_SMALL, s, 1);
     int pad = nv2a_ovl_px(s, t->pad), tw = nv2a_ovl_text_width(f, line, -1);
     int th = nv2a_ovl_text_height(f), hp = pad * 3 / 4, vp = pad / 3;
     mu_Rect r = mu_rect((int)out_w - pad - tw - 2 * hp, pad, tw + 2 * hp, th + 2 * vp);
     const char *mx = strstr(line, "(max "), *mend = mx ? strchr(mx, ')') : NULL;
     int x = r.x + hp, y = r.y + vp;
 
-    nv2a_ovl_ui_rrect(ctx, r, nv2a_ovl_px(s, t->radius) / 2 + 2, 1.0f, t->bg);
+    nv2a_ovl_ui_rrect(ctx, r, nv2a_ovl_px(s, t->radius) / 2 + 2, 1.0f, t->surface);
     /* The max turns warn on a spike, the rest stays text. */
     if (spike && mx && mend) {
         x = run(ctx, f, line, (int)(mx - line), x, y, t->text);
@@ -705,9 +775,9 @@ void nv2a_ovl_compose_stats(mu_Context *ctx, uint32_t out_w, uint32_t out_h,
 void nv2a_ovl_compose_toasts(mu_Context *ctx, uint32_t out_w, uint32_t out_h,
                              const char *const *lines, int n)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = nv2a_ovl_ui_scale(out_h);
-    mu_Font f = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 0);
+    mu_Font f = nv2a_ovl_role_font(OVL_ROLE_BODY, s, 0);
     int pad = nv2a_ovl_px(s, t->pad), gap = nv2a_ovl_px(s, t->gap);
     int th = nv2a_ovl_text_height(f), h = th + pad, y = (int)out_h - 2 * pad;
     int i;
@@ -716,7 +786,7 @@ void nv2a_ovl_compose_toasts(mu_Context *ctx, uint32_t out_w, uint32_t out_h,
         int tw = nv2a_ovl_text_width(f, lines[i], -1), w = tw + 2 * pad;
         mu_Rect r = mu_rect(((int)out_w - w) / 2, y - h, w, h);
         nv2a_ovl_ui_shadow(ctx, r, h / 2, nv2a_ovl_px(s, t->shadow) / 2, t->shadow_alpha);
-        nv2a_ovl_ui_rrect(ctx, r, h / 2, 1.0f, t->bg);
+        nv2a_ovl_ui_rrect(ctx, r, h / 2, 1.0f, t->surface);
         mu_draw_text(ctx, f, lines[i], -1, mu_vec2(r.x + pad, r.y + (h - th) / 2), t->text);
         y -= h + gap;
     }

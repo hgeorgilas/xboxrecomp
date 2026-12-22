@@ -26,8 +26,8 @@
 #define NPROG 400
 #define NCOMB 400
 #define NCASE (2 * NPROG + NCOMB)
-#define EXPECTED_HASH 0x18fe4c08u      /* all cases, one FNV-1a */
-#define EXPECTED_CHARS 7517712u        /* re-recorded: the vertex zw output */
+#define EXPECTED_HASH 0x4c638bacu      /* all cases, one FNV-1a */
+#define EXPECTED_CHARS 7792984u        /* re-recorded: NV2A MUL/MAD zero rule, colour NaN -> 1 */
 
 #include "expected.h"   /* s_expect[NCASE], or HLSL_NO_EXPECT */
 #include "dot_cases.h"  /* k_dot_cases, also compiled by d3dcompile_smoke */
@@ -331,9 +331,15 @@ static int tex_mag_check(void)
         return 1;
     if (!strstr(text, "RWBuffer<uint> mag_buf : register(u7);")
             || !strstr(text, "cbuffer TexMag : register(b3) { uint mag_draw; };")
-            || !strstr(text, "mag_lod[0] = tex0.CalculateLevelOfDetailUnclamped(samp0, uv * tex_scale[0].xy);")
-            || !strstr(text, "(uint(i.pos.x) & 7u) == 0u && (uint(i.pos.y) & 7u) == 0u")
-            || !strstr(text, "InterlockedMax(mag_buf[mag_draw * 4u + slot], v, was);")) {
+            || !strstr(text, "mag_uv[0] = uv * tex_scale[0].xy;")
+            || !strstr(text, "mag_lod[0] = tex0.CalculateLevelOfDetailUnclamped(samp0, mag_uv[0]);")
+            || !strstr(text, "(uint(i.pos.x) & 6u) == 0u && (uint(i.pos.y) & 6u) == 0u")
+            || !strstr(text, "InterlockedMax(mag_buf[mag_draw * 20u + slot], v, was);")
+            /* the repeat span: NV2A_TEX_MAG_SLOTS, _SPAN_ONE and _SPAN_BIAS */
+            || !strstr(text, "uint o = mag_draw * 20u + 4u + stage * 4u, was;")
+            || !strstr(text, "uint2 q = uint2(int2(floor(t * 64.0)) + 16777216);")
+            || !strstr(text, "InterlockedMax(mag_buf[o + 1u], 33554432u - q.x, was);")
+            || !strstr(text, "        mag_span(0u, mag_uv[0]);\n")) {
         printf("FAIL: the tex_mag variant's text\n");
         bad = 1;
     }
@@ -398,6 +404,50 @@ static int wdepth_check(void)
             || !strstr(text, "    o.oZW = pw;\n")
             || !strstr(text, "if (spec_ctl.w != 0u) o.oPos.z = 0.5 * o.oPos.w;")) {
         printf("FAIL: the vertex epilogue's oZW and W mode\n");
+        bad = 1;
+    }
+    return bad;
+}
+
+/* hex_tile (textures.detile): the helper beside mag_span, the stage's
+ * coordinate and derivatives before the branch, the uniform branch on
+ * tex_detile, the stock sample in its else; under snap_2d after the .z < 0
+ * SampleGrad. Without the flag none of it, so the hashed cases above stay
+ * the stock text. */
+static int hex_check(void)
+{
+    static const uint32_t zero[8];
+    static char text[256 * 1024];
+    NV2ACombinerState st;
+    int bad = 0;
+
+    memset(&st, 0, sizeof st);
+    d3d8_combiners_from_regs(zero, zero, zero, zero, 1u, 0u, 0u, 1u, &st);
+    st.hex_tile = 1;
+    if (d3d8_combiners_generate_hlsl(&st, text, (int)sizeof text) <= 0)
+        return 1;
+    if (!strstr(text, "cbuffer TexDetile : register(b4) { uint4 tex_detile; };")
+            || !strstr(text, "float4 nv2a_hex(Texture2D tx, SamplerState sm, float2 t, float2 dx, float2 dy) {")
+            || !strstr(text, "tx.SampleGrad(sm, t + nv2a_hex_off(ib + int2(si, si)), dx, dy);")
+            || !strstr(text, "uint n = (q.x ^ q.y) * 1597334673u;")
+            || !strstr(text, "float2 hex_dx = ddx(hex_t), hex_dy = ddy(hex_t);")
+            || !strstr(text, "        if (tex_detile[0] != 0u) x8 = nv2a_hex(tex0, samp0, hex_t, hex_dx, hex_dy);\n        else\n        x8 = tex0.Sample(samp0, uv * tex_scale[0].xy);")) {
+        printf("FAIL: the hex_tile variant's text\n");
+        bad = 1;
+    }
+    st.rect_snap = 1;
+    st.snap_2d = 1;
+    if (d3d8_combiners_generate_hlsl(&st, text, (int)sizeof text) <= 0)
+        return 1;
+    if (!strstr(text, "        else if (tex_detile[0] != 0u) x8 = nv2a_hex(tex0, samp0, hex_t, hex_dx, hex_dy);\n        else x8 = tex0.Sample(samp0, uv);")) {
+        printf("FAIL: the hex_tile variant's snap_2d branch\n");
+        bad = 1;
+    }
+    st.hex_tile = 0;
+    if (d3d8_combiners_generate_hlsl(&st, text, (int)sizeof text) <= 0)
+        return 1;
+    if (strstr(text, "hex") || strstr(text, "detile")) {
+        printf("FAIL: hex_tile text without the flag\n");
         bad = 1;
     }
     return bad;
@@ -473,6 +523,8 @@ int main(void)
     if (dot_check())
         return 1;
     if (tex_mag_check())
+        return 1;
+    if (hex_check())
         return 1;
     if (wdepth_check())
         return 1;

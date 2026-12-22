@@ -153,6 +153,94 @@ int main(void)
     CHECK_F("oT0.x", o.o[NV2A_VSH_O_T0][0], 0.125f);
     CHECK_F("oT0.y", o.o[NV2A_VSH_O_T0][1], 0.875f);
 
+    /* The oPos slice (nv2a_vsh_slice_pos, nv2a_vsh_pos_prog): the oD0 and
+     * oT0 moves go, the transform and the epilogue stay, and oPos comes out
+     * bit for bit. The cache hands the same slice back for the same words,
+     * a new one when a word changes, live or dead, and holds no result, so
+     * new constants reach oPos at once. */
+    {
+        static uint32_t sl[NV2A_VSH_SLOTS][4];
+        const uint32_t (*p1)[4], (*p2)[4];
+        uint32_t st, n_sl = nv2a_vsh_slice_pos((const uint32_t (*)[4])prog, 0, sl);
+        uint64_t hits, misses;
+        Nv2aVshOut so;
+
+        if (n_sl != 6) { printf("FAIL: slice kept %u, want 6\n", n_sl); failures++; }
+        nv2a_vsh_run((const uint32_t (*)[4])sl, 0, cst, 0, (const float (*)[4])in, &so);
+        if (!so.ok || memcmp(so.o[NV2A_VSH_O_POS], o.o[NV2A_VSH_O_POS], 16)) {
+            printf("FAIL: slice oPos differs\n"); failures++;
+        }
+        nv2a_vsh_slice_clear();
+        hits = nv2a_vsh_slice_hits;
+        misses = nv2a_vsh_slice_misses;
+        st = 0;
+        p1 = nv2a_vsh_pos_prog((const uint32_t (*)[4])prog, &st);
+        if (st != 0 || p1 == (const uint32_t (*)[4])prog || memcmp(p1, sl, (size_t)n_sl * 16u)) {
+            printf("FAIL: pos_prog is not the slice\n"); failures++;
+        }
+        st = 0;
+        p2 = nv2a_vsh_pos_prog((const uint32_t (*)[4])prog, &st);
+        if (p2 != p1 || nv2a_vsh_slice_hits != hits + 1 || nv2a_vsh_slice_misses != misses + 1) {
+            printf("FAIL: pos_prog did not hit\n"); failures++;
+        }
+        /* new constants, same slice: the run sees them */
+        cst[96][0] = 4;
+        nv2a_vsh_run((const uint32_t (*)[4])prog, 0, cst, 0, (const float (*)[4])in, &o);
+        st = 0;
+        p2 = nv2a_vsh_pos_prog((const uint32_t (*)[4])prog, &st);
+        nv2a_vsh_run(p2, st, cst, 0, (const float (*)[4])in, &so);
+        if (memcmp(so.o[NV2A_VSH_O_POS], o.o[NV2A_VSH_O_POS], 16)) {
+            printf("FAIL: slice missed new constants\n"); failures++;
+        }
+        CHECK_F("oPos.x c96=4", so.o[NV2A_VSH_O_POS][0], 4.0f / 4 * 320 + 320);
+        cst[96][0] = 2;
+        /* a dead word changes (oD0 from v4): a miss, the same answer */
+        misses = nv2a_vsh_slice_misses;
+        put(prog[4], 1, 9, 4, 4);
+        st = 0;
+        p2 = nv2a_vsh_pos_prog((const uint32_t (*)[4])prog, &st);
+        if (nv2a_vsh_slice_misses != misses + 1) {
+            printf("FAIL: dead word change kept the slice\n"); failures++;
+        }
+        put(prog[4], 1, 9, 4, 3);
+        /* a live word changes (the x row from c[100]): a miss, the new answer */
+        misses = nv2a_vsh_slice_misses;
+        put(prog[0], 1, 13, 8, 100);
+        cst[100][0] = 1;
+        nv2a_vsh_run((const uint32_t (*)[4])prog, 0, cst, 0, (const float (*)[4])in, &o);
+        st = 0;
+        p2 = nv2a_vsh_pos_prog((const uint32_t (*)[4])prog, &st);
+        nv2a_vsh_run(p2, st, cst, 0, (const float (*)[4])in, &so);
+        if (nv2a_vsh_slice_misses != misses + 1
+            || memcmp(so.o[NV2A_VSH_O_POS], o.o[NV2A_VSH_O_POS], 16)) {
+            printf("FAIL: live word change\n"); failures++;
+        }
+        CHECK_F("oPos.x c100", so.o[NV2A_VSH_O_POS][0], 1.0f / 4 * 320 + 320);
+        put(prog[0], 1, 13, 8, 96);
+        cst[100][0] = 0;
+        /* the same words from another start slot: the same slice */
+        {
+            static uint32_t moved[NV2A_VSH_SLOTS][4];
+            memcpy(moved[3], prog[0], (size_t)n * 16u);
+            st = 3;
+            p2 = nv2a_vsh_pos_prog((const uint32_t (*)[4])moved, &st);
+            nv2a_vsh_run(p2, st, cst, 0, (const float (*)[4])in, &so);
+            nv2a_vsh_run((const uint32_t (*)[4])prog, 0, cst, 0, (const float (*)[4])in, &o);
+            if (st != 0 || memcmp(so.o[NV2A_VSH_O_POS], o.o[NV2A_VSH_O_POS], 16)) {
+                printf("FAIL: moved program\n"); failures++;
+            }
+        }
+        /* no FINAL: the program itself, start kept */
+        {
+            static uint32_t nofinal[NV2A_VSH_SLOTS][4];
+            st = 2;
+            if (nv2a_vsh_pos_prog((const uint32_t (*)[4])nofinal, &st)
+                    != (const uint32_t (*)[4])nofinal || st != 2) {
+                printf("FAIL: no-FINAL program sliced\n"); failures++;
+            }
+        }
+    }
+
     /* ARL + relative constant read, negate and swizzle. */
     memset(prog, 0, sizeof prog);
     n = 0;
@@ -173,6 +261,86 @@ int main(void)
     CHECK_F("rel x", o.o[NV2A_VSH_O_T0 + 1][0], -4);
     CHECK_F("rel y", o.o[NV2A_VSH_O_T0 + 1][1], -3);
     CHECK_F("rel w", o.o[NV2A_VSH_O_T0 + 1][3], -1);
+    /* No oPos write: the slice is the FINAL instruction alone (the arl
+     * goes), and oPos stays (0, 0, 0, 1) either way. */
+    {
+        static uint32_t sl[NV2A_VSH_SLOTS][4];
+        Nv2aVshOut so;
+        uint32_t n_sl = nv2a_vsh_slice_pos((const uint32_t (*)[4])prog, 0, sl);
+        nv2a_vsh_run((const uint32_t (*)[4])sl, 0, cst, 0, (const float (*)[4])in, &so);
+        if (n_sl != 1 || memcmp(sl[0], prog[1], 16) || !so.ok
+            || memcmp(so.o[NV2A_VSH_O_POS], o.o[NV2A_VSH_O_POS], 16)) {
+            printf("FAIL: slice of a program without oPos (%u kept)\n", n_sl);
+            failures++;
+        }
+    }
+
+    /* x * 0 is 0 even for x = inf, in MUL and MAD (xemu's _MUL): an unused
+     * point light's attenuation RCPs a zero dot to inf, then multiplies by
+     * a zero colour. IEEE's NaN there lit faces black in patches.
+     *   rcp R1.x, c[100].x (0) ; mul oT0, R1.x, c[101] (0) ;
+     *   mad oD0, R1.x, c[101], v4 (one constant per instruction) */
+    n = 0;
+    memset(prog, 0, sizeof prog);
+    src(prog[n], 2, C, 100, SWZ_X, 0);
+    ilu(prog[n], 2 /*rcp*/, 1, 0x8);
+    n++;
+    src(prog[n], 0, R, 1, SWZ_X, 0);
+    src(prog[n], 1, C, 101, SWZ_XYZW, 0);
+    mac(prog[n], 2 /*mul*/, 0, 0, 9 /*oT0*/, 0xF);
+    n++;
+    src(prog[n], 0, R, 1, SWZ_X, 0);
+    src(prog[n], 1, C, 101, SWZ_XYZW, 0);
+    src(prog[n], 2, V, 4, SWZ_XYZW, 0);
+    mac(prog[n], 4 /*mad*/, 0, 0, 3 /*oD0*/, 0xF);
+    n++;
+    /* NaN * 0 and -0 operands also give +0 (xemu tests sign(NaNToOne(x)),
+     * so NaN is nonzero but its partner's zero still wins), and MAD's zero
+     * case is 0 + c, so c = -0 gives +0:
+     *   mov R2, v6 ; mul oT1, v5, c[102] ; mad oD1, v5, c[102], R2
+     * (one input register per instruction, so v6 goes through R2) */
+    src(prog[n], 0, V, 6, SWZ_XYZW, 0);
+    mac(prog[n], 1 /*mov*/, 2, 0xF, 0, 0);
+    n++;
+    src(prog[n], 0, V, 5, SWZ_XYZW, 0);
+    src(prog[n], 1, C, 102, SWZ_XYZW, 0);
+    mac(prog[n], 2 /*mul*/, 0, 0, 10 /*oT1*/, 0xF);
+    n++;
+    src(prog[n], 0, V, 5, SWZ_XYZW, 0);
+    src(prog[n], 1, C, 102, SWZ_XYZW, 0);
+    src(prog[n], 2, R, 2, SWZ_XYZW, 0);
+    mac(prog[n], 4 /*mad*/, 0, 0, 4 /*oD1*/, 0xF);
+    put(prog[n], 3, 0, 1, 1);
+    n++;
+    memset(cst, 0, sizeof cst);
+    cst[101][3] = 2.0f;                         /* w: inf * 2 stays inf */
+    in[4][0] = 0.25f; in[4][1] = 0.5f; in[4][2] = 0.75f; in[4][3] = 1.0f;
+    in[5][0] = NAN;   in[5][1] = -0.0f;     in[5][2] = INFINITY; in[5][3] = 2.0f;
+    cst[102][0] = 0.0f; cst[102][1] = INFINITY; cst[102][2] = -0.0f; cst[102][3] = 3.0f;
+    in[6][0] = -0.0f; in[6][1] = -0.0f; in[6][2] = 1.0f; in[6][3] = 1.0f;
+    nv2a_vsh_run((const uint32_t (*)[4])prog, 0, cst, 0, (const float (*)[4])in, &o);
+    for (i = 0; i < n; i++)
+        printf("  %2d: %s\n", i, nv2a_vsh_disasm(prog[i], buf, sizeof buf));
+    CHECK_F("inf*0 mul x", o.o[NV2A_VSH_O_T0][0], 0.0f);
+    CHECK_F("inf*0 mul z", o.o[NV2A_VSH_O_T0][2], 0.0f);
+    if (!isinf(o.o[NV2A_VSH_O_T0][3])) {
+        printf("FAIL: inf*2 mul w (got %g)\n", o.o[NV2A_VSH_O_T0][3]); failures++;
+    }
+    CHECK_F("inf*0 mad x", o.o[NV2A_VSH_O_D0][0], 0.25f);
+    CHECK_F("inf*0 mad z", o.o[NV2A_VSH_O_D0][2], 0.75f);
+    for (i = 0; i < 3; i++) {
+        static const char *const nm[3] = { "nan*0", "-0*inf", "inf*-0" };
+        float m = o.o[NV2A_VSH_O_T0 + 1][i], d = o.o[NV2A_VSH_O_D1][i];
+        if (m != 0.0f || signbit(m)) {
+            printf("FAIL: %s mul (got %g, want +0)\n", nm[i], m); failures++;
+        }
+        if (i < 2 && (d != 0.0f || signbit(d))) {
+            printf("FAIL: %s mad + -0 (got %g, want +0)\n", nm[i], d); failures++;
+        }
+    }
+    CHECK_F("2*3 mul w", o.o[NV2A_VSH_O_T0 + 1][3], 6.0f);
+    CHECK_F("inf*-0 mad z", o.o[NV2A_VSH_O_D1][2], 1.0f);
+    CHECK_F("2*3 mad w", o.o[NV2A_VSH_O_D1][3], 7.0f);
 
     if (failures) { printf("%d failure(s)\n", failures); return 1; }
     printf("nv2a_vsh: all passed\n");

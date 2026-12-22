@@ -24,6 +24,15 @@ if(APPLE)
     enable_language(OBJC)
 endif()
 
+# The mobile hosts (iOS and iPadOS, Android): no OpenGL desktop layer, no
+# pkg-config, no OpenSSL, and an app entry of the toolkit's own instead of
+# the title's main. One name, so each exclusion says what it means.
+if(IOS OR ANDROID)
+    set(XBOXRECOMP_MOBILE ON)
+else()
+    set(XBOXRECOMP_MOBILE OFF)
+endif()
+
 # Common definitions for all targets
 add_compile_definitions(
     WIN32_LEAN_AND_MEAN
@@ -57,18 +66,24 @@ if(XBOXRECOMP_ENHANCE)
     target_compile_definitions(recomp_env PUBLIC RECOMP_ENV_HAVE_ENHANCE_KEYS XBOXRECOMP_ENHANCE)
     add_subdirectory(src/enhance)
 endif()
+# xboxrecomp_mods(<target>): a game's mod packages and their generated
+# table (drop-in mods D5). Defined either way; with XBOXRECOMP_ENHANCE off
+# it adds nothing, so a game calls it unconditionally.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/xboxrecomp_mods.cmake)
 # present.shader's presets and librashader, staged beside every executable
 # that links xbox_enhance when the top-level CMakeLists ends. Nothing without
 # XBOXRECOMP_ENHANCE. xboxrecomp_present_shaders(<target>) stays defined for
 # the games that call it and for an executable that does not link the layer.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/librashader.cmake)
 # The staged Windows library must load on a stock Windows (an objdump reads
-# its import table). Other hosts check the same pinned zip on request: it is
-# a 12 MB download no macOS or Linux game needs.
+# its import table), and the dxvk-native Linux one in the Steam runtime (its
+# NEEDED and glibc versions). Other hosts check the same pinned zips on
+# request: they are downloads no macOS game needs.
 option(XBOXRECOMP_LIBRASHADER_TEST_WIN64
-    "Check the x86-64 Windows librashader.dll's imports from a non-Windows build" OFF)
+    "Check the x86-64 Windows and Linux librashader libraries from any build" OFF)
 if(CMAKE_OBJDUMP AND XBOXRECOMP_LIBRASHADER AND
-   ((WIN32 AND XBOXRECOMP_ENHANCE) OR (NOT WIN32 AND XBOXRECOMP_LIBRASHADER_TEST_WIN64)))
+   ((WIN32 AND XBOXRECOMP_ENHANCE) OR XBOXRECOMP_DXVK_NATIVE
+    OR XBOXRECOMP_LIBRASHADER_TEST_WIN64))
     add_subdirectory(tests/librashader_imports)
 endif()
 
@@ -105,11 +120,68 @@ if(XBOXRECOMP_APU_DSP)
     endif()
 endif()
 
+# Linux: the D3D11 backend over dxvk-native (openspec linux-native-vulkan,
+# phase 2). ON builds nv2a_pb_d3d11.c against DXVK's headers and libraries
+# (cmake/dxvk_native.cmake, pinned), d3d11_host_sdl.c as its host and
+# vkd3d-shader as its HLSL compiler, and makes d3d11 the default
+# RECOMP_PB_BACKEND. OFF (the default) leaves the Linux build as it was:
+# the CPU rasteriser and OpenGL.
+option(XBOXRECOMP_DXVK_NATIVE
+    "Linux: build the D3D11 backend over dxvk-native and vkd3d-shader" OFF)
+if(XBOXRECOMP_DXVK_NATIVE)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/dxvk_native.cmake)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/vkd3d_shader.cmake)
+    xboxrecomp_dxvk_native(XBOXRECOMP_DXVK_NATIVE_ROOT)
+    target_compile_definitions(recomp_env PUBLIC XBOXRECOMP_DXVK_NATIVE)
+endif()
+
+# POSIX: the OpenGL ES 3 backend (openspec gles-backend), RECOMP_PB_BACKEND=gles.
+# ON builds src/d3d/nv2a_pb_gles.c and its EGL host over the vendored glad
+# loaders (third_party/glad): EGL and GLES are dlopen()ed at run time, so
+# nothing links them and a host without them (the Mac) builds and stays on
+# the CPU rasteriser. OFF (the default) builds as before; Android, where
+# it is the GPU path (gles-backend D3, P3), defaults ON.
+if(ANDROID)
+    set(_xbr_gles_default ON)
+else()
+    set(_xbr_gles_default OFF)
+endif()
+option(XBOXRECOMP_PB_GLES "POSIX: build the OpenGL ES 3 backend (RECOMP_PB_BACKEND=gles)"
+    ${_xbr_gles_default})
+if(XBOXRECOMP_PB_GLES)
+    if(WIN32)
+        message(FATAL_ERROR "XBOXRECOMP_PB_GLES is for POSIX hosts")
+    endif()
+    target_compile_definitions(recomp_env PUBLIC XBOXRECOMP_PB_GLES)
+endif()
+
+# iOS and iPadOS: xboxrecomp_ios_app(), which makes a title's executable the
+# app and gives it the toolkit's entry (src/platform/ios_host.m).
+if(IOS)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ios_app.cmake)
+endif()
+# Android: xboxrecomp_android_app(), which makes a title's target the
+# APK's libmain.so and gives it the toolkit's entry
+# (src/platform/android_host.c), and the APK steps (no Gradle).
+if(ANDROID)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_app.cmake)
+endif()
+
 # Core: Xbox kernel replacement (memory layout, file I/O, threading, sync)
 add_subdirectory(src/kernel)
 
-# Graphics: D3D8 → D3D11 compatibility layer
-add_subdirectory(src/d3d)
+# Graphics: bundled D3D8 compatibility layer. Embedding projects that use the
+# pushbuffer executor directly may omit it, or define their own xbox_d3d8
+# target before adding xboxrecomp.
+option(XBOXRECOMP_BUILD_D3D8 "Build the bundled xbox_d3d8 compatibility layer" ON)
+if(NOT TARGET xbox_d3d8)
+    if(XBOXRECOMP_BUILD_D3D8)
+        add_subdirectory(src/d3d)
+    elseif(WIN32)
+        message(FATAL_ERROR
+            "XBOXRECOMP_BUILD_D3D8=OFF on Windows requires a replacement xbox_d3d8 target")
+    endif()
+endif()
 
 # Audio: DirectSound → software mixer compatibility
 add_subdirectory(src/audio)
@@ -133,9 +205,11 @@ add_subdirectory(src/video)
 # ── Umbrella target ───────────────────────────────────────────
 
 # Convenience target that links all runtime libraries
-set(XBOXRECOMP_LIBS
-    xbox_kernel
-    xbox_d3d8
+set(XBOXRECOMP_LIBS xbox_kernel)
+if(TARGET xbox_d3d8)
+    list(APPEND XBOXRECOMP_LIBS xbox_d3d8)
+endif()
+list(APPEND XBOXRECOMP_LIBS
     xbox_dsound
     xbox_input
     xbox_usb
@@ -156,3 +230,24 @@ if(UNIX AND NOT APPLE)
 else()
     target_link_libraries(xboxrecomp INTERFACE ${XBOXRECOMP_LIBS})
 endif()
+
+# ── C regression tests ────────────────────────────────────────
+#
+# The tests under tests/ are self-contained CMake projects that can also be
+# built alone; listing them here puts them under the root build's ctest, so
+# one `cmake --build && ctest` covers them alongside whatever else a
+# workspace builds. The Python side (lifter unit tests, conformance) stays
+# with pytest -- see CONTRIBUTING.md.
+# Off when a game pulls the toolkit in with add_subdirectory.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_xbr_tests_default ON)
+else()
+    set(_xbr_tests_default OFF)
+endif()
+option(XBOXRECOMP_BUILD_TESTS "Build the C regression tests" ${_xbr_tests_default})
+if(XBOXRECOMP_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests/mmx_helpers)
+    add_subdirectory(tests/xmm_helpers)
+endif()
+

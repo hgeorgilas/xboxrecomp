@@ -85,10 +85,23 @@ int nv2a_overlay_arm(uint32_t layers, uint32_t out_h)
 void nv2a_overlay_set_stats(int on) { (void)on; }
 float nv2a_overlay_set_ui_scale(float mul) { return mul; }
 void enhance_display_start(void) {}
+/* The outside-Steam warning reads the host environment. */
+void enhance_display_steam_hint(void);
+void enhance_display_steam_hint(void) {}
 int nv2a_overlay_stats(void) { return 0; }
 void nv2a_overlay_toast(const char *fmt, ...) { (void)fmt; }
 void enhance_menu_start(void);
 void enhance_menu_start(void) {}
+/* The touch controls (enhance_touch.c) are not under test here. */
+void enhance_touch_start(void);
+void enhance_touch_start(void) {}
+void enhance_tilt_start(void);
+void enhance_tilt_start(void) {}
+/* Nor are wheels and joysticks (enhance_joy.c). */
+void enhance_joy_start(void);
+void enhance_joy_start(void) {}
+void enhance_prelaunch_start(void);
+void enhance_prelaunch_start(void) {}
 struct enhance_item;
 const struct enhance_item *enhance_menu_toolkit_item(const char *key);
 const struct enhance_item *enhance_menu_toolkit_item(const char *key) { (void)key; return 0; }
@@ -122,8 +135,10 @@ static DWORD f_get_raw(DWORD p, InputRaw *raw, DWORD *packet, int extras)
     return ERROR_DEVICE_NOT_CONNECTED;
 }
 static DWORD f_set(DWORD p, const XBOX_VIBRATION *v) { (void)p; (void)v; return ERROR_SUCCESS; }
-static const xbox_input_backend k_fake = { NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL };
-const xbox_input_backend xbox_input_host_backend = { NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL };
+static const xbox_input_backend k_fake = { NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL,
+    NULL, NULL, NULL };   /* no joysticks */
+const xbox_input_backend xbox_input_host_backend = { NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL,
+    NULL, NULL, NULL };   /* no joysticks */
 
 
 /* ---- files and stderr -------------------------------------------------- */
@@ -215,7 +230,7 @@ static void frames(int n)
 #define VA_HOOKED 0x00010000u       /* DEMO_MOD_HOOK_VA in CMakeLists.txt */
 
 /* The guest registers, as xbox_memory_layout.c defines them. */
-RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp, g_esp;
 RECOMP_TLS double g_fp_stack[8];
 RECOMP_TLS int g_fp_top;
 

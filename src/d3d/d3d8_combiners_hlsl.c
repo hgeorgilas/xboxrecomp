@@ -3,6 +3,7 @@
  */
 
 #include "d3d8_hlsl.h"
+#include "nv2a_hex_tile.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -40,6 +41,11 @@ static void input_src(const NV2ACombinerInput *in, int alpha_portion,
     else
         snprintf(out, n, "x%d.%s", reg, in->alpha_rep ? "aaa" : "rgb");
 }
+
+/* The register a bump or dot stage reads its input stage's texel from: for
+ * a stage with signed channels the stock bytes (xr), not their signed
+ * remap, since those stages take the bytes as signed themselves. */
+#define IN_REG(state, in) (nv2a_signed_on((state), (in)) ? "xr" : "x")
 
 /* The texture shader's dot-product family, as xemu's psh.c: the input
  * texel as a vector by SET_DOT_RGBMAPPING (1 is D3D's (x - 128) / 127, 2
@@ -96,8 +102,8 @@ static int emit_dot_stage(const NV2ACombinerState *state, int i, int m,
     int in = state->tex_input[i];
     if (m != NV2A_TEXMODE_BRDF && m != NV2A_TEXMODE_DPNDNT_AR && m != NV2A_TEXMODE_DPNDNT_GB
             && m != NV2A_TEXMODE_DOT_RFLCT_SPEC_CONST)
-        EMIT("    dp%d = dot(i.tc%d.xyz, nv2a_dotmap(x%d, %d));\n",
-             i, i, 8 + in, state->dot_map[i]);
+        EMIT("    dp%d = dot(i.tc%d.xyz, nv2a_dotmap(%s%d, %d));\n",
+             i, i, IN_REG(state, in), 8 + in, state->dot_map[i]);
     if (!nv2a_texmode_samples(m)) {
         EMIT("    x%d = 0;\n", 8 + i);
         return off;
@@ -111,8 +117,8 @@ static int emit_dot_stage(const NV2ACombinerState *state, int i, int m,
     case NV2A_TEXMODE_DOT_RFLCT_DIFF:
         /* the normal's third component is stage 3's dot, by its own input
          * and mapping */
-        EMIT("        float3 nrm = float3(dp1, dp2, dot(i.tc3.xyz, nv2a_dotmap(x%d, %d)));\n",
-             8 + state->tex_input[3], state->dot_map[3]);
+        EMIT("        float3 nrm = float3(dp1, dp2, dot(i.tc3.xyz, nv2a_dotmap(%s%d, %d)));\n",
+             IN_REG(state, state->tex_input[3]), 8 + state->tex_input[3], state->dot_map[3]);
         off = emit_dot_cube(state, i, "nrm", buf, bufsize, off);
         break;
     case NV2A_TEXMODE_DOT_RFLCT_SPEC:
@@ -132,7 +138,8 @@ static int emit_dot_stage(const NV2ACombinerState *state, int i, int m,
     case NV2A_TEXMODE_DPNDNT_AR:
     case NV2A_TEXMODE_DPNDNT_GB: {
         char uv[16];
-        snprintf(uv, sizeof uv, "x%d.%s", 8 + in, m == NV2A_TEXMODE_DPNDNT_AR ? "ar" : "gb");
+        snprintf(uv, sizeof uv, "%s%d.%s", IN_REG(state, in), 8 + in,
+                 m == NV2A_TEXMODE_DPNDNT_AR ? "ar" : "gb");
         off = emit_dot_2d(state, i, uv, buf, bufsize, off);
         break;
     }
@@ -178,6 +185,7 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
     char src[32];
     int off = 0;
     int i, s, k;
+    unsigned spans = 0;   /* tex_mag: the stages whose repeat span is taken */
 
     /* ---- Textures ---- */
     for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
@@ -186,6 +194,13 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                 || m == NV2A_TEXMODE_CLIPPLANE
                 || (NV2A_TEXMODE_DOT_ON(state, i) && !nv2a_texmode_samples(m)))
             continue;
+        if (nv2a_depth_stage(state, i)) {
+            /* A shadow map: the depth buffer's float view, read through a
+             * comparison sampler (the backend's, SET_SHADOW_DEPTH_FUNC). */
+            EMIT("Texture2D<float> tex%d : register(t%d);\n", i, i);
+            EMIT("SamplerComparisonState samp%d : register(s%d);\n", i, i);
+            continue;
+        }
         EMIT("%s tex%d : register(t%d);\n",
              m == NV2A_TEXMODE_3D ? "Texture3D" :
              nv2a_texmode_cube_decl(m, state->bump_on && state->tex_cube[i])
@@ -223,6 +238,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
     if (state->w_depth)
         EMIT("%s", D3D8_HLSL_WDEPTH);
     EMIT("%s", s_rc_helpers);
+    if (state->csc)
+        EMIT("%s", D3D8_HLSL_CSC);
     if (state->tex_mag)
         EMIT("cbuffer TexMag : register(b3) { uint mag_draw; };\n"
              "RWBuffer<uint> mag_buf : register(u7);\n"
@@ -230,8 +247,24 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
              "    float m = 32.0 - lod;\n"
              "    uint v = 0u, was;\n"
              "    if (m > 0.0 && m < 64.0) v = uint(m * 1024.0);\n"
-             "    InterlockedMax(mag_buf[mag_draw * 4u + slot], v, was);\n"
+             "    InterlockedMax(mag_buf[mag_draw * 20u + slot], v, was);\n"
+             "}\n"
+             /* The repeat span (nv2a_tex_dump.h: NV2A_TEX_SPAN_ONE 64,
+              * NV2A_TEX_SPAN_BIAS 2^24, after the draw's 4 LOD slots):
+              * the lowest step as a max of 2 * BIAS - q, so every slot is a
+              * max and a cleared one is no sample. A far or NaN coordinate
+              * fails the test and is not taken. */
+             "void mag_span(uint stage, float2 t) {\n"
+             "    if (!(abs(t.x) < 262144.0 && abs(t.y) < 262144.0)) return;\n"
+             "    uint2 q = uint2(int2(floor(t * 64.0)) + 16777216);\n"
+             "    uint o = mag_draw * 20u + 4u + stage * 4u, was;\n"
+             "    InterlockedMax(mag_buf[o], q.x + 1u, was);\n"
+             "    InterlockedMax(mag_buf[o + 1u], 33554432u - q.x, was);\n"
+             "    InterlockedMax(mag_buf[o + 2u], q.y + 1u, was);\n"
+             "    InterlockedMax(mag_buf[o + 3u], 33554432u - q.y, was);\n"
              "}\n");
+    if (state->hex_tile)
+        EMIT("%s", D3D8_HLSL_HEX);
     if (state->rect_snap)
         EMIT("%s", D3D8_HLSL_SNAP_UV);
     if (state->rect_snap && state->snap_2d)
@@ -256,7 +289,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
     for (k = 0; k < 16; k++)
         EMIT("    float4 x%d = 0;\n", k);
     if (state->tex_mag)
-        EMIT("    float mag_lod[4] = { 64.0, 64.0, 64.0, 64.0 };\n");
+        EMIT("    float mag_lod[4] = { 64.0, 64.0, 64.0, 64.0 };\n"
+             "    float2 mag_uv[4] = { (float2)0, (float2)0, (float2)0, (float2)0 };\n");
     if (state->fog_input)
         EMIT("    x3 = float4(fog_color.rgb, saturate(i.fog));\n");
     else
@@ -301,7 +335,7 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
              * linear-format texture). */
             int in = state->tex_input[i];
             EMIT("    {\n");
-            EMIT("        float2 ds = round(x%d.bg * 255.0);\n", 8 + in);
+            EMIT("        float2 ds = round(%s%d.bg * 255.0);\n", IN_REG(state, in), 8 + in);
             EMIT("        ds = (ds >= 128.0 ? ds - 256.0 : ds) / 128.0;\n");
             EMIT("        ds = float2(dot(ds, bump[%d].xw), dot(ds, bump[%d].yz));\n", i, i);
             if (state->rt_offset)
@@ -313,10 +347,39 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
             if (m == NV2A_TEXMODE_BUMPENVMAP_LUM)
                 /* luminance: the input's unsigned red; it scales the whole
                  * texel, alpha too, as xemu's t = t * lum */
-                EMIT("        x%d *= x%d.r * bumpls[%d].x + bumpls[%d].y;\n",
-                     8 + i, 8 + in, i, i);
+                EMIT("        x%d *= %s%d.r * bumpls[%d].x + bumpls[%d].y;\n",
+                     8 + i, IN_REG(state, in), 8 + in, i, i);
+            EMIT("    }\n");
+        } else if (nv2a_depth_stage(state, i)) {
+            /* A shadow-map read, as xemu's psh_append_shadowmap: PROJECT3D
+             * clamps the stage's z / w to [0, max_depth] (0xFFFF or
+             * 0xFFFFFF, the map's depth units) and tests the texel scaled
+             * by max_depth against it; a 2D stage tests the texel against
+             * 0. The buffer holds z / zmax, so the same test is made over
+             * [0, 1] with the reference divided by the range; the
+             * sampler's function already has the sides swapped
+             * (nv2a_shadow_func_host). 1 where the compare passes, 0
+             * elsewhere, in every channel. */
+            EMIT("    {\n");
+            EMIT("        float4 tc = i.tc%d;\n", i);
+            EMIT("        float2 uv = tc.xy;\n");
+            EMIT("        float ref = 0.0;\n");
+            EMIT("        if (tex_mode[%d] == 2u) { if (tc.w != 0.0) { uv /= tc.w;"
+                 " ref = tc.z / tc.w; } }\n", i);
+            EMIT("        else if (tc.w != 0.0 && tc.w != 1.0) uv /= tc.w;\n");
+            EMIT("        ref = saturate(ref * (1.0 / %s));\n",
+                 state->tex_depth[i] == 24 ? "16777215.0" : "65535.0");
+            if (state->rt_offset)
+                EMIT("        uv = uv * tex_scale[%d].xy + float2(tex_scale[%d].w, 0.0);\n",
+                     i, i);
+            else
+                EMIT("        uv *= tex_scale[%d].xy;\n", i);
+            EMIT("        x%d = tex%d.SampleCmpLevelZero(samp%d, uv, ref).xxxx;\n", 8 + i, i, i);
             EMIT("    }\n");
         } else {
+            /* textures.detile: only a stage declared Texture2D. */
+            int hex = state->hex_tile
+                      && !nv2a_texmode_cube_decl(m, state->bump_on && state->tex_cube[i]);
             EMIT("    {\n");
             EMIT("        float2 uv = i.tc%d.xy;\n", i);
             if (m == NV2A_TEXMODE_2D)
@@ -327,9 +390,21 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                 EMIT("        if (tex_mode[%d] == 1u && i.tc%d.w != 0.0 && i.tc%d.w != 1.0)"
                      " uv /= i.tc%d.w;\n", i, i, i, i);
             /* Before the snap, whose derivatives spike at its steps. */
-            if (state->tex_mag)
-                EMIT("        mag_lod[%d] = tex%d.CalculateLevelOfDetailUnclamped(samp%d,"
-                     " uv * tex_scale[%d].xy);\n", i, i, i, i);
+            if (state->tex_mag) {
+                /* The normalised coordinate the sampler wraps: a linear
+                 * texture's is in texels until tex_scale. */
+                EMIT("        mag_uv[%d] = uv * tex_scale[%d].xy;\n"
+                     "        mag_lod[%d] = tex%d.CalculateLevelOfDetailUnclamped(samp%d,"
+                     " mag_uv[%d]);\n", i, i, i, i, i, i);
+                spans |= 1u << i;
+            }
+            /* The coordinate nv2a_hex samples and its derivatives, here in
+             * uniform flow. The CPU sets tex_detile only where no snap or
+             * offset applies (tex_scale .z and .w 0), so it is the one the
+             * stock sample reads. */
+            if (hex)
+                EMIT("        float2 hex_t = uv * tex_scale[%d].xy;\n"
+                     "        float2 hex_dx = ddx(hex_t), hex_dy = ddy(hex_t);\n", i);
             if (state->rect_snap && state->snap_2d) {
                 /* A 2D-snapped stage (.z < 0) samples with the 1x
                  * gradients, so its mip level and min/mag choice are the
@@ -342,12 +417,21 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
                          i, i);
                 else
                     EMIT("        uv *= tex_scale[%d].xy;\n", i);
-                EMIT("        if (tex_scale[%d].z < 0.0) x%d = tex%d.SampleGrad(samp%d, uv, g.xy, g.zw);\n"
-                     "        else x%d = tex%d.Sample(samp%d, uv);\n",
-                     i, 8 + i, i, i, 8 + i, i, i);
+                EMIT("        if (tex_scale[%d].z < 0.0) x%d = tex%d.SampleGrad(samp%d, uv, g.xy, g.zw);\n",
+                     i, 8 + i, i, i);
+                if (hex)
+                    EMIT("        else if (tex_detile[%d] != 0u)"
+                         " x%d = nv2a_hex(tex%d, samp%d, hex_t, hex_dx, hex_dy);\n",
+                         i, 8 + i, i, i);
+                EMIT("        else x%d = tex%d.Sample(samp%d, uv);\n", 8 + i, i, i);
             } else {
                 if (state->rect_snap)
                     EMIT("        uv = nv2a_snap_uv(uv, i.pos.xy, tex_scale[%d]);\n", i);
+                /* A uniform branch, as the snap's on tex_scale.z. */
+                if (hex)
+                    EMIT("        if (tex_detile[%d] != 0u)"
+                         " x%d = nv2a_hex(tex%d, samp%d, hex_t, hex_dx, hex_dy);\n"
+                         "        else\n", i, 8 + i, i, i);
                 if (state->rt_offset)
                     /* hor+: tex_scale.w moves a centred batch's read into the
                      * guest columns of a padded render target (0 elsewhere). */
@@ -364,13 +448,41 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
         if (!NV2A_TEXMODE_DOT_ON(state, i) || nv2a_texmode_samples(m))
             EMIT("    if (alpha_only[%d] == 2u) x%d.a = 1.0;\n"
                  "    else if (alpha_only[%d] != 0u) x%d.rgb = 1.0;\n", i, 8 + i, i, 8 + i);
+        /* SET_TEXTURE_FILTER's signed channels: the bytes are two's
+         * complement, read 2 s / 255 (nv2a_signed_remap). */
+        if (nv2a_signed_on(state, i)) {
+            char sw[5];
+            nv2a_signed_swizzle(state->tex_signed[i], sw);
+            EMIT("    float4 xr%d = x%d;\n", 8 + i, 8 + i);
+            if (state->tex_signed[i] & NV2A_TEX_SIGNED_BIASED) {
+                /* biased up (b ^ 0x80): s = 255 u - 128, linear in u, so a
+                 * filtered texel reads the filtered signed value; xr gets
+                 * the stock byte back, two's complement */
+                EMIT("    xr%d.%s = x%d.%s + (128.0 / 255.0)"
+                     " - step(127.5 / 255.0, x%d.%s) * (256.0 / 255.0);\n",
+                     8 + i, sw, 8 + i, sw, 8 + i, sw);
+                EMIT("    x%d.%s = x%d.%s * 2.0 - (256.0 / 255.0);\n", 8 + i, sw, 8 + i, sw);
+            } else {
+                EMIT("    x%d.%s = x%d.%s * 2.0 - step(127.5 / 255.0, x%d.%s)"
+                     " * (512.0 / 255.0);\n", 8 + i, sw, 8 + i, sw, 8 + i, sw);
+            }
+        }
     }
-    /* Before anything can discard, one pixel in 64 of a screen tile. */
-    if (state->tex_mag)
-        EMIT("    if ((uint(i.pos.x) & 7u) == 0u && (uint(i.pos.y) & 7u) == 0u) {\n"
+    /* Before anything can discard: one 2x2 quad in each 8x8 screen tile.
+     * The compiler may sink mag_lod's LOD into this branch, and an LOD (its
+     * derivatives) taken where only one pixel of a quad runs reads the
+     * others' stale lanes: zero gradients (LOD -32, no figure), or a figure
+     * off by the render scale times the texture's width. The quad's four
+     * pixels take the branch together, so their derivatives hold. */
+    if (state->tex_mag) {
+        EMIT("    if ((uint(i.pos.x) & 6u) == 0u && (uint(i.pos.y) & 6u) == 0u) {\n"
              "        mag_put(0u, mag_lod[0]); mag_put(1u, mag_lod[1]);\n"
-             "        mag_put(2u, mag_lod[2]); mag_put(3u, mag_lod[3]);\n"
-             "    }\n");
+             "        mag_put(2u, mag_lod[2]); mag_put(3u, mag_lod[3]);\n");
+        for (i = 0; i < NV2A_MAX_TEXTURES; i++)
+            if (spans & 1u << i)
+                EMIT("        mag_span(%du, mag_uv[%d]);\n", i, i);
+        EMIT("    }\n");
+    }
     EMIT("    x12.a = x8.a;\n");
 
     /* ---- General combiner stages ---- */
@@ -448,6 +560,8 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
              ((int)state->final_input[6].mapping & 1) ? "1.0 - " : "", src);
     }
     EMIT("        res = float4(saturate(A * B + (1.0 - A) * C + D), G);\n");
+    if (state->csc)
+        EMIT("        res.rgb = nv2a_csc(res.rgb);\n");
     EMIT("    }\n");
 
     /* ---- CLIPPLANE stages: the coordinate's four plane distances ---- */

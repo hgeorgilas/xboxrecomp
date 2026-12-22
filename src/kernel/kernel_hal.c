@@ -359,6 +359,7 @@ static void (*s_irq_release_hook)(void);   /* tests: the lower's window */
 static int s_irq_mode;          /* irq_safe_points, under the gate */
 static int s_irq_force;
 static int s_dpc_on;            /* dpc_on_raise, under the gate */
+static int s_dpc_wake;          /* dpc_wake: KeInsertQueueDpc wakes the timer thread without the gate */
 /* A thread that runs guest code (guest-main, a spawned worker): the only
  * kind that drains queued DPCs at its raise and release (dpc_run_here). */
 static XBOX_THREAD_LOCAL int t_guest_thread;
@@ -396,6 +397,7 @@ static void irq_config(void)
     s_dpc_on = s_gate_on
                && (recomp_env(RENV_DPC_ON_RAISE)
                    ? (int)recomp_env_int(RENV_DPC_ON_RAISE, 1) != 0 : 1);
+    s_dpc_wake = recomp_env_on(RENV_DPC_WAKE);
     if (s_gate_on) {
         fprintf(stderr, "  [IRQ] one-CPU DISPATCH gate on (RECOMP_DISPATCH_GATE),"
                 " DPCs on raise %s\n", s_dpc_on ? "on" : "off");
@@ -447,6 +449,12 @@ int xbox_DpcOnRaise(void)
 {
     irq_config_once();
     return s_dpc_on;
+}
+
+int xbox_DpcWakeOn(void)
+{
+    irq_config_once();
+    return s_dpc_wake;
 }
 
 void xbox_DpcMarkGuestThread(void)
@@ -1193,6 +1201,8 @@ VOID __stdcall xbox_KeBugCheck(ULONG BugCheckCode)
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
     xbox_kernel_summary_report("bugcheck");
+    fflush(stdout);   /* nor the CRT's flush of buffered streams */
+    fflush(stderr);
     ExitProcess(BugCheckCode);
 }
 
@@ -1216,6 +1226,8 @@ VOID __stdcall xbox_KeBugCheckEx(
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
     xbox_kernel_summary_report("bugcheck");
+    fflush(stdout);   /* nor the CRT's flush of buffered streams */
+    fflush(stderr);
     ExitProcess(BugCheckCode);
 }
 
@@ -1264,6 +1276,8 @@ VOID __stdcall xbox_HalReturnToFirmware(ULONG Routine)
     /* stderr too: the kernel log file is rewritten on every run, so a title
      * that ends itself otherwise leaves no trace in the run's own log. */
     fprintf(stderr, "[EXIT] HalReturnToFirmware routine=%u\n", (unsigned)Routine);
+    fflush(stdout);   /* ExitProcess skips the CRT's flush */
+    fflush(stderr);
     ExitProcess(0);
 }
 
@@ -1271,6 +1285,8 @@ VOID __stdcall xbox_HalInitiateShutdown(void)
 {
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_HAL, "HalInitiateShutdown (exiting)");
     fprintf(stderr, "[EXIT] HalInitiateShutdown\n");
+    fflush(stdout);   /* ExitProcess skips the CRT's flush */
+    fflush(stderr);
     ExitProcess(0);
 }
 

@@ -27,12 +27,35 @@
 #include "xbox_memory_layout.h"
 #include "recomp_env.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#if defined(__APPLE__) || defined(__ANDROID__)
+#include "platform/win32_compat.h"
+#endif
+
+/* The hosts that hold the whole window with a second RAM backing to force:
+ * Darwin's Mach memory entry (iOS refuses shm_open), Android's
+ * ASharedMemory (a vendor policy may refuse memfd_create). */
+#if defined(__APPLE__) || defined(__ANDROID__)
+#define T_WINDOW_CASES 1
+#if defined(__APPLE__)
+#define T_FORCE_ALT(on) w32_filemap_force_mach(on)
+#define T_BACKING(alt)  ((alt) ? "Mach memory entry" : "shm_open")
+#define T_HOST          "darwin"
+#define T_ALT_TAG(alt)  ((alt) ? "mach" : "shm")
+#else
+#define T_FORCE_ALT(on) w32_filemap_force_ashmem(on)
+#define T_BACKING(alt)  ((alt) ? "ASharedMemory" : "memfd")
+#define T_HOST          "android"
+#define T_ALT_TAG(alt)  ((alt) ? "ashmem" : "memfd")
+#endif
+#endif
 
 
 /* Supplied by recompiled game code in a real build. The memory model links
@@ -44,8 +67,17 @@ recomp_func_t recomp_lookup_manual(unsigned int va) { (void)va; return 0; }
 
 static int failures = 0;
 
+#if T_WINDOW_CASES
+static void err_drain(void);
+#endif
+
 static void check(int ok, const char *what, const char *detail)
 {
+#if T_WINDOW_CASES
+    /* What init said before this verdict, ahead of it in a merged log. */
+    fflush(stderr);
+    err_drain();
+#endif
     printf("  %-44s %s%s%s\n", what, ok ? "PASS" : "FAIL",
            detail && !ok ? " -- " : "", detail && !ok ? detail : "");
     if (!ok) failures++;
@@ -89,6 +121,256 @@ static int read_byte_in_child(const unsigned char *addr, unsigned char *out)
         return 1;
     }
     return 0;
+}
+
+#if T_WINDOW_CASES
+/* Darwin holds the whole 4 GB guest window (ipados-port D1), with views from
+ * shm_open or, as on iOS where the sandbox refuses it, Mach memory entries
+ * (D2). The layout says which in one stderr line, so these cases read it. */
+
+static char s_log[16384];
+
+/* stderr goes to one unlinked temp file for the whole run (err_capture_start,
+ * before the first init), and a case's log is the bytes written between
+ * log_begin and log_end. Everything is copied on to the real stderr as it
+ * arrives (err_drain), so a failing run still shows what init said.
+ *
+ * Swapping fd 2 per case with dup2 lost the log when several copies of the
+ * test ran at once. Init starts the NV2A ack thread, whose first
+ * act is an fprintf(stderr); on a loaded host it runs late, sometimes during
+ * the dup2. Darwin's dup2 closes the old file before it installs the new one,
+ * and a write on fd 2 in that gap fails with EBADF. That sets stderr's error
+ * flag, and from then on Darwin's libc drops every formatted write to stderr
+ * (fprintf returns -1 and writes nothing until clearerr) while constant
+ * strings, which the compiler turns into fwrite, still get through. Every
+ * later case then captured just "xbox_MemoryLayoutInit: complete": no
+ * "held window" line and no "guest window held at" address, while the window
+ * itself was held. No dup2 happens here once a thread can exist. */
+static int s_real_err = -1;     /* the original stderr */
+static off_t s_err_shown;       /* bytes of the temp file already copied */
+
+static void err_capture_start(void)
+{
+    /* TMPDIR first: Android has no /tmp, and without the capture every
+     * case that reads the log fails while init itself worked. */
+    const char *base = getenv("TMPDIR");
+    char path[512];
+    snprintf(path, sizeof path, "%s/memory_layout_posix.XXXXXX",
+             base && *base ? base : "/tmp");
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        fprintf(stderr, "err_capture_start: mkstemp %s: %s (the log checks "
+                "below cannot pass)\n", path, strerror(errno));
+        return;
+    }
+    unlink(path);
+    fflush(stderr);
+    s_real_err = dup(2);
+    dup2(fd, 2);
+    close(fd);
+}
+
+/* Copy what reached the temp file since the last call to the real stderr.
+ * pread leaves fd 2's offset, which the writers advance, alone. */
+static void err_drain(void)
+{
+    char buf[4096];
+    ssize_t got;
+    if (s_real_err < 0) return;
+    while ((got = pread(2, buf, sizeof buf, s_err_shown)) > 0) {
+        if (write(s_real_err, buf, (size_t)got) != got) break;
+        s_err_shown += got;
+    }
+}
+
+static off_t log_begin(void)
+{
+    fflush(stderr);
+    err_drain();
+    return s_real_err < 0 ? -1 : lseek(2, 0, SEEK_CUR);
+}
+
+static void log_end(off_t start)
+{
+    s_log[0] = 0;
+    if (start < 0) return;
+    fflush(stderr);
+    off_t len = lseek(2, 0, SEEK_CUR) - start;
+    ssize_t got = pread(2, s_log, sizeof s_log - 1, start);
+    s_log[got > 0 ? got : 0] = 0;
+    err_drain();
+    if (len >= (off_t)sizeof s_log)
+        fprintf(stderr, "[log truncated at %zu bytes]\n", sizeof s_log - 1);
+}
+
+/* Guest VAs the layout maps, from xbox_memory_layout.c and kernel.h. */
+#define T_CONTIG_BASE 0x80000000u
+#define T_CONTIG_SIZE (64u << 20)
+#define T_NV2A_BASE   0xFD000000u
+#define T_FLASH_END   (0xFF000000u + (1u << 20))
+
+/* The skip rule of the mirror loop: a mirror that would cover the contiguous
+ * window or the device apertures is not mapped. */
+static int mirror_skipped(uint64_t lo, uint64_t hi)
+{
+    return (lo < (uint64_t)T_CONTIG_BASE + T_CONTIG_SIZE && T_CONTIG_BASE < hi)
+        || (lo < (uint64_t)T_FLASH_END && T_NV2A_BASE < hi);
+}
+
+static void window_cases(const unsigned char *xbe, size_t n, size_t map, int alt)
+{
+    char tag[48], what[128], d[160];
+    snprintf(tag, sizeof tag, "%s %zu MB %s:", T_HOST, (map ? map : 64u << 20) >> 20,
+             T_ALT_TAG(alt));
+    T_FORCE_ALT(alt);
+    xbox_SetMapSize(map);
+
+    off_t saved = log_begin();
+    BOOL ok = xbox_MemoryLayoutInit(xbe, n);
+    log_end(saved);
+    snprintf(what, sizeof what, "%s init succeeds", tag);
+    check(ok, what, NULL);
+    if (!ok) { T_FORCE_ALT(0); xbox_SetMapSize(0); return; }
+
+    {
+        char line[64];
+        snprintf(line, sizeof line, "RAM backing: %s\n", T_BACKING(alt));
+        snprintf(what, sizeof what, "%s the log names the RAM backing", tag);
+        check(strstr(s_log, line) != NULL, what, line);
+    }
+
+    unsigned char *b = (unsigned char *)xbox_GetMemoryBase();
+    size_t size = xbox_GetMappedSize();
+
+    snprintf(what, sizeof what, "%s the log names the held 4 GB window", tag);
+    check(strstr(s_log, "guest window reservation: held window") != NULL
+              && strstr(s_log, "4096 MB held") != NULL,
+          what, "no 'held window ... 4096 MB held' line");
+
+    /* Held: a reservation inside the window but outside every view is
+     * refused, because the span still owns it. */
+    {
+        void *probe = VirtualAlloc(b + 0xEC000000u, 0x10000, MEM_RESERVE,
+                                   PAGE_READWRITE);
+        snprintf(what, sizeof what, "%s an unused VA in the window is held", tag);
+        check(probe == NULL, what, "guest 0xEC000000 was free to anyone");
+        if (probe) VirtualFree(probe, 0, MEM_RELEASE);
+    }
+
+    /* The mirrors: every one the skip rule keeps aliases RAM, and the count
+     * matches the layout's own line. */
+    {
+        const size_t probe = 0x70000;
+        int want = 0, aliased = 0, wrong = 0;
+        b[probe] = 0x3C;
+        for (int m = 1; m <= XBOX_NUM_MIRRORS; m++) {
+            uint64_t lo = (uint64_t)m * size, hi = lo + size;
+            int skip = mirror_skipped(lo, hi);
+            unsigned char got = 0;
+            int alias = read_byte_in_child(b + lo + probe, &got) && got == 0x3C;
+            if (!skip) want++;
+            if (alias) aliased++;
+            if (alias == skip) wrong++;
+        }
+        snprintf(d, sizeof d, "%d aliased, %d expected, %d off the skip list",
+                 aliased, want, wrong);
+        snprintf(what, sizeof what, "%s mirrors follow the skip list", tag);
+        check(wrong == 0 && aliased == want, what, d);
+        char line[64];
+        snprintf(line, sizeof line, "RAM mirror: %d/%d views mapped", want,
+                 XBOX_NUM_MIRRORS);
+        snprintf(what, sizeof what, "%s the log reports %d/%d mirrors", tag,
+                 want, XBOX_NUM_MIRRORS);
+        check(strstr(s_log, line) != NULL, what, line);
+    }
+
+    /* The fixed windows at base + VA, and the tiled aperture still a view of
+     * the contiguous window on either backing. */
+    {
+        const struct { uint32_t va; const char *what; } win[] = {
+            { T_CONTIG_BASE, "contiguous window" },
+            { 0xF0000000u,   "tiled aperture" },
+            { T_NV2A_BASE,   "NV2A aperture" },
+            { 0xFE800000u,   "MCPX aperture" },
+            { 0xFF000000u,   "flash aperture" },
+        };
+        for (size_t i = 0; i < sizeof win / sizeof win[0]; i++) {
+            unsigned char got = 0;
+            snprintf(what, sizeof what, "%s the %s is at base + VA", tag,
+                     win[i].what);
+            check(read_byte_in_child(b + win[i].va, &got), what, "not mapped");
+        }
+        unsigned char got = 0;
+        b[T_CONTIG_BASE + 0x1000] = 0xC3;
+        snprintf(what, sizeof what, "%s the tiled aperture aliases contiguous", tag);
+        check(read_byte_in_child(b + 0xF0000000u + 0x1000, &got) && got == 0xC3,
+              what, "a write at 0x80001000 is not seen at 0xF0001000");
+    }
+    xbox_MemoryLayoutShutdown();
+
+    /* A second init after shutdown gets the window back. */
+    saved = log_begin();
+    ok = xbox_MemoryLayoutInit(xbe, n);
+    log_end(saved);
+    snprintf(what, sizeof what, "%s init after shutdown holds the window", tag);
+    check(ok && strstr(s_log, "held window") != NULL, what, NULL);
+    if (ok) xbox_MemoryLayoutShutdown();
+
+    /* An early window, reserved before init, is the one init uses. */
+    saved = log_begin();
+    BOOL early = xbox_MemoryReserveWindowEarly();
+    ok = early && xbox_MemoryLayoutInit(xbe, n);
+    log_end(saved);
+    void *held = NULL;
+    const char *at = strstr(s_log, "guest window held at ");
+    if (at) sscanf(at + strlen("guest window held at "), "%p", &held);
+    snprintf(what, sizeof what, "%s an early window is adopted", tag);
+    snprintf(d, sizeof d, "early %p, base %p", held,
+             ok ? xbox_GetMemoryBase() : NULL);
+    check(ok && strstr(s_log, "early window adopted") != NULL
+              && held && held == xbox_GetMemoryBase(),
+          what, d);
+    if (ok) xbox_MemoryLayoutShutdown();
+
+    /* An early window that init never adopts (init failed or never ran) is
+     * released at shutdown, not held for the rest of the process. msync on
+     * a range with no mapping fails with ENOMEM; on a held one it succeeds,
+     * whatever the protection. */
+    saved = log_begin();
+    early = xbox_MemoryReserveWindowEarly();
+    log_end(saved);
+    held = NULL;
+    at = strstr(s_log, "guest window held at ");
+    if (at) sscanf(at + strlen("guest window held at "), "%p", &held);
+    long pg = sysconf(_SC_PAGESIZE);
+    int was_held = held && msync(held, (size_t)pg, MS_ASYNC) == 0;
+    int last_held = held && msync((char *)held + ((size_t)1 << 32) - (size_t)pg,
+                                  (size_t)pg, MS_ASYNC) == 0;
+    xbox_MemoryLayoutShutdown();
+    errno = 0;
+    int first_gone = held && msync(held, (size_t)pg, MS_ASYNC) != 0 && errno == ENOMEM;
+    errno = 0;
+    int last_gone = held && msync((char *)held + ((size_t)1 << 32) - (size_t)pg,
+                                  (size_t)pg, MS_ASYNC) != 0 && errno == ENOMEM;
+    snprintf(what, sizeof what, "%s an unadopted early window is released", tag);
+    snprintf(d, sizeof d, "early %d at %p, held %d/%d, gone %d/%d", early, held,
+             was_held, last_held, first_gone, last_gone);
+    check(early && was_held && last_held && first_gone && last_gone, what, d);
+
+    T_FORCE_ALT(0);
+    xbox_SetMapSize(0);
+}
+#endif
+
+/* Descriptors open in this process. */
+static int open_fds(void)
+{
+    int n = 0;
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 4096) max = 4096;
+    for (int fd = 0; fd < max; fd++)
+        if (fcntl(fd, F_GETFD) != -1) n++;
+    return n;
 }
 
 /* The model parses section layout from an XBE header; the synthetic one from
@@ -150,6 +432,19 @@ int main(int argc, char **argv)
     long host_page = sysconf(_SC_PAGESIZE);
     printf("host page size %ld, %d mirrors expected\n\n",
            host_page, XBOX_NUM_MIRRORS);
+
+    /* The page sizes the layout runs on: 4 KB everywhere, and on Android
+     * nothing else (16 KB-page devices are refused, with one line). */
+    check(xbox_MemoryPageSizeOk(4096, 1) && !xbox_MemoryPageSizeOk(16384, 1)
+              && !xbox_MemoryPageSizeOk(65536, 1),
+          "Android runs on 4 KB pages only", NULL);
+    check(xbox_MemoryPageSizeOk(4096, 0) && xbox_MemoryPageSizeOk(16384, 0),
+          "other hosts are not refused by page size", NULL);
+
+#if T_WINDOW_CASES
+    /* Before the first init, so before any thread the layout starts. */
+    err_capture_start();
+#endif
 
     /* 1. The model must come up at all. */
     BOOL ok = xbox_MemoryLayoutInit(xbe, n);
@@ -422,6 +717,46 @@ int main(int argc, char **argv)
         xbox_SetSectionPaging(0);
         xbox_SetMapSize(0);
     }
+
+    /*
+     * 9. Shutdown closes what init opened.
+     *
+     * The RAM and the contiguous window are file mappings, an shm_open or
+     * memfd descriptor each on POSIX. Shutdown closed the contiguous one on
+     * Windows only, so every init/shutdown cycle here left a 64 MB object
+     * and its descriptor behind.
+     */
+    {
+        int before = open_fds(), cycles = 0;
+        for (int i = 0; i < 3; i++) {
+            if (!xbox_MemoryLayoutInit(xbe, n)) break;
+            xbox_MemoryLayoutShutdown();
+            cycles++;
+        }
+        int after = open_fds();
+        char d[96];
+        snprintf(d, sizeof d, "%d descriptors before, %d after %d cycles",
+                 before, after, cycles);
+        check(cycles == 3 && after == before,
+              "init and shutdown leave no descriptor open", d);
+    }
+
+#if T_WINDOW_CASES
+    /* 10. Darwin and Android: the whole window, held, on both backings and
+     * both maps. */
+    for (int alt = 0; alt <= 1; alt++) {
+        window_cases(xbe, n, 0, alt);
+        window_cases(xbe, n, (size_t)128 << 20, alt);
+    }
+
+    /* The capture itself: a write that failed on stderr sets its error flag,
+     * and Darwin's fprintf then writes nothing more, which is how the
+     * captured logs above went empty. */
+    check(!ferror(stderr), "stderr still writes at the end of the run",
+          "a failed write left stderr's error flag set");
+    fflush(stderr);
+    err_drain();
+#endif
 
     printf("\n%d failure(s)\n", failures);
     free(xbe);

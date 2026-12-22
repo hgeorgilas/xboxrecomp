@@ -32,6 +32,7 @@ int nv2a_opts_at_parse(const char *p, struct nv2a_opts_at *out)
 
         memset(&e, 0, sizeof e);
         e.pacing = -1;
+        e.ao = -1;
         colon = memchr(p, ':', len);
         eq = colon ? memchr(colon, '=', len - (size_t)(colon - p)) : NULL;
         if (!colon || !eq || n_out == NV2A_OPTS_AT_MAX)
@@ -73,6 +74,11 @@ int nv2a_opts_at_parse(const char *p, struct nv2a_opts_at *out)
                 } else if (OPTS_AT_KEY("snap_2d")) {
                     e.o.snap_2d = n != 0;
                     e.mask = NV2A_OPT_SNAP2D;
+                } else if (OPTS_AT_KEY("detile")) {
+                    e.o.detile = n != 0;
+                    e.mask = NV2A_OPT_DETILE;
+                } else if (OPTS_AT_KEY("ao")) {
+                    e.ao = n != 0;
                 } else {
                     ok = 0;
                 }

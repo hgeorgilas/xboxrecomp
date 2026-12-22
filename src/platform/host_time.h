@@ -77,14 +77,41 @@ void xbox_HostWakerWake(XboxHostWaker *w);
  * native Windows host and on POSIX. Looked up once. */
 int xbox_HostUnderWine(void);
 
+/* Ask for a 1 ms timer period for the rest of the process, and keep it while
+ * the window is hidden. Every timed wait on native Windows (Sleep,
+ * SleepConditionVariableCS, a WaitFor* timeout) ends on the system clock
+ * interrupt, and since Windows 10 2004 the period is per process: one that
+ * never asks waits in 15.6 ms steps whatever other programs ask for. The
+ * APU frame thread's pacing wait (one 5.3 ms EP period, 6 ms in whole ms)
+ * then lasts 15.6 ms, three periods play for each one rendered, and the
+ * XAudio2 queue at the 512 x 4 default runs dry. It applies to every thread
+ * from its next wait. xbox_kernel_init makes the first call, whatever the
+ * vblank mode; further calls do nothing. Returns 1 when the period was
+ * granted (always on POSIX, where nothing is asked: waits are honoured),
+ * 0 when timeBeginPeriod failed or is missing. Wine honours the requested
+ * time either way. */
+int xbox_HostTimerResolutionInit(void);
+
 typedef enum {
     XBOX_NAP_AUTO,      /* the rule at xbox_HostNapNs, resolved once */
     XBOX_NAP_TIMER,     /* the thread's high-resolution waitable timer
                          * (POSIX: nanosleep) */
     XBOX_NAP_DELAY,     /* NtDelayExecution (POSIX: nanosleep) */
     XBOX_NAP_SPIN,      /* busy-wait on the clock with a pause instruction */
-    XBOX_NAP_HYBRID     /* SPIN for a hot nap, TIMER for a cold one */
+    XBOX_NAP_HYBRID,    /* SPIN for a hot nap, TIMER for a cold one */
+    XBOX_NAP_YIELD,     /* give the core away (SwitchToThread, sched_yield)
+                         * until the deadline: runnable throughout */
+    XBOX_NAP_SPINDELAY  /* SPIN for a hot nap, DELAY for a cold one
+                         * (native Windows: TIMER, as HYBRID) */
 } XboxNapMode;
+
+#define XBOX_NAP_SPINDELAY_DEFAULT_US 500u
+
+/* A `kick_nap` value (docs/env.md): hybrid, timer, delay, spin, yield or
+ * spindelay[:US], US 1-1000000. 1 with *mode set; 0 when unknown (or NULL);
+ * -1 for spindelay with a bad US, *mode set. *spin_us is spindelay's spin,
+ * XBOX_NAP_SPINDELAY_DEFAULT_US unless US was given and valid. */
+int xbox_HostNapModeParse(const char *s, XboxNapMode *mode, unsigned *spin_us);
 
 /* Set once before the napping threads start (an A/B switch). */
 void xbox_HostNapModeSet(XboxNapMode mode);
@@ -112,9 +139,23 @@ int xbox_HostNapHasTimer(void);
  * NtDelayExecution. POSIX nanosleep is honoured (~80 us). AUTO is HYBRID on
  * native Windows and DELAY under Wine and on POSIX.
  *
+ * YIELD and SPINDELAY are opt-in A/B arms for the clock a sleeping thread
+ * gets: a frequency governor that sees the walker asleep for
+ * most of a frame (schedutil on SteamOS and Bazzite) clocks its core down,
+ * and the walk that follows runs at the floor. YIELD keeps the thread
+ * runnable without holding the core from other threads; SPINDELAY spins
+ * only while the caller says it is hot and sleeps beyond, as DELAY (native
+ * Windows: TIMER, as HYBRID's cold nap).
+ *
  * 0 returns at once. The caller re-reads its clock, as with
  * xbox_HostSleepNs. */
 void xbox_HostNapNs(uint64_t ns, int hot);
+
+/* A nap that never spins or yields, whatever the mode: the mode's cold nap,
+ * or for SPIN and YIELD the host default's. For a poller whose latency does
+ * not matter (the flip log's kick observer), so an A/B arm's spin costs only
+ * the thread it is meant for. */
+void xbox_HostNapColdNs(uint64_t ns);
 
 #ifdef __cplusplus
 }

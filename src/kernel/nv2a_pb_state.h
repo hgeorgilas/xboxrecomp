@@ -199,6 +199,10 @@ struct nv2a_pb_vsh {
                                          * stage 2 in 4-6, stage 3 in 8-10 */
     uint32_t clip_plane_mode;           /* SET_SHADER_CLIP_PLANE_MODE: per stage
                                          * and component, kill at >= 0 (1) or < 0 */
+    /* SET_SHADOW_DEPTH_FUNC and SET_SHADOW_ZSLOPE_THRESHOLD: how a stage
+     * over a depth texture compares (nv2a_tex_depth_bits); the threshold
+     * is kept, not applied (xemu applies none). */
+    uint32_t shadow_func, shadow_zslope;
     int      rc_set, shader_set, fog_enable, atest_enable;
     uint32_t atest_func, atest_ref;
     int      poly_offset;
@@ -212,8 +216,9 @@ struct nv2a_pb_vsh {
     float    clip_min, clip_max;
     int      clip_set;
     uint32_t zminmax_ctl;
-    /* SET_CONTROL0: bit 16 Z_PERSPECTIVE_ENABLE (w-buffered depth), bit 12
-     * Z_FORMAT float, bit 0 STENCIL_WRITE_ENABLE. */
+    /* SET_CONTROL0: bits 31:28 COLOR_SPACE_CONVERT (nv2a_csc_mode), bit 16
+     * Z_PERSPECTIVE_ENABLE (w-buffered depth), bit 12 Z_FORMAT float, bit 0
+     * STENCIL_WRITE_ENABLE. */
     uint32_t control0;
     /* Fog and specular, as xemu's vsh.c turns them into vtxFog and vtxD1.
      * fog_mode and fog_gen are the raw SET_FOG_MODE / SET_FOG_GEN_MODE
@@ -240,6 +245,9 @@ struct nv2a_pb_vsh {
     uint32_t mode_sets, ff_matrix_dwords, vp_dwords;
     uint32_t batches_prog, batches_fixed, verts_run, verts_bad;
     uint32_t batches_ff, ff_too_long, ff_programs;
+    /* Program batches with SET_LIGHTING_ENABLE on; those whose colours the
+     * lit tail replaced, and those it could not (lit_begin). */
+    uint32_t batches_prog_lit, batches_lit, lit_refused;
     uint32_t tris, tris_culled, tris_clipped, tris_textured;
     uint64_t z_rejected, a_rejected;
     uint32_t clears_seen, zclears, batches_3d, dumps_3d;
@@ -307,7 +315,7 @@ uint32_t nv2a_pb_flips(void);
 /* RECOMP_FB_DUMP_AT: whether `flip` is listed. The executor dumps listed
  * flips for the CPU path and backends that write back; a backend that
  * presents from its own surfaces (D3D11) asks this at each present and dumps
- * the frame itself, as <prefix>flip_NNNNN.bmp. */
+ * the frame itself, as <prefix>flip_NNNNN.png. */
 int nv2a_pb_dump_at_listed(uint32_t flip);
 
 /* One batch, at SET_BEGIN_END(0).
@@ -415,11 +423,12 @@ struct nv2a_pb_backend {
     /* merge_placed (optional; NULL: no merging under Hor+ or snap_2d):
      * whether the batch about to end, drawn with the current state, would
      * be placed the same from any vertices (nv2a_merge_placed). `program`
-     * is 1 for a title program batch (transform mode PROGRAM). A
-     * fixed-function batch asks with 0, even one that will draw through
-     * its synthesised program: ff_begin runs at the draw, after END, so
-     * fixed-function batches never merge under Hor+ or snap_2d. Walker
-     * thread, at the batch's END. */
+     * is 1 when the batch draws through a vertex program: a title program
+     * (transform mode PROGRAM), or a fixed-function batch's synthesised
+     * one, which the walker puts in place for the call (as ff_begin does
+     * at the draw) so the state the hook reads is the draw's. 0 is a
+     * pass-through batch, or fixed-function with no composite matrix sent
+     * or with pb_ff=0. Walker thread, at the batch's END. */
     int  (*merge_placed)(int program);
     /* on_blit (optional; NULL: nv2a_pb_blit_guest): a 2D-engine blit, in
      * pushbuffer order with the draws. A backend that renders into its own
@@ -428,6 +437,14 @@ struct nv2a_pb_backend {
      * a target holding the copy; otherwise it calls nv2a_pb_blit_guest.
      * The backend owns the whole blit: the executor writes nothing. */
     void (*on_blit)(const struct nv2a_pb_blit *b);
+    /* on_report_pending (optional; NULL: a run-ahead checkpoint settles as
+     * the walk end does): the reports taken are submitted to the GPU,
+     * without waiting, and the number still pending comes back. A
+     * checkpoint that gets nonzero holds the ack (and GET at the oldest
+     * owed report) for later, so the GPU's latency overlaps the rest of
+     * the walk and the title still reads no report before it is written.
+     * The walker's thread. */
+    int  (*on_report_pending)(void);
 };
 
 /* Route the executor's events to `backend`. NULL restores the CPU rasteriser.

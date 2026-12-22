@@ -542,6 +542,21 @@ void xbox_kernel_bridge_init(void);
  * exit paths and the watchdog's hang report print it. */
 void xbox_kernel_summary_report(const char *why);
 
+/* RECOMP_TRACE=suspend[=va] (kernel_suspend_trace.c): the thread suspend and
+ * resume bridges note each call (kind 0 suspend, 1 resume; target is the
+ * guest's handle or thread object), and a host thread prints a [SUSPEND]
+ * line once a second, with the guest dword at va. Off, Note returns on one
+ * cached word. Format writes one line and starts the next second's ranges;
+ * Start (from the bridge init) starts the reporter once. */
+int      xbox_SuspendTraceOn(void);
+uint32_t xbox_SuspendTraceVa(void);
+void     xbox_SuspendTraceNote(int kind, uint32_t target, NTSTATUS status,
+                               uint32_t prev);
+/* A full line: 64 targets at about 150 characters each. */
+#define XBOX_SUSPEND_TRACE_LINE 10240
+size_t   xbox_SuspendTraceFormat(char *buf, size_t n, uint32_t t_s);
+void     xbox_SuspendTraceStart(void);
+
 /**
  * Per-title kernel ordinal remap.
  *
@@ -815,6 +830,14 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
 NTSTATUS xbox_FsVolumeInformation(PXBOX_IO_STATUS_BLOCK IoStatusBlock,
     PVOID FsInformation, ULONG Length, ULONG SerialNumber, const char *Label);
 
+/* The XBE header's init flags (offset 0x124). Their top two bits are the
+ * utility drive's cluster size, which a cache partition then reports.
+ * xbox_MemoryLayoutInit calls it; without the call it is 16 KB. */
+void xbox_file_set_init_flags(uint32_t init_flags);
+/* Sectors per cluster of a cache partition (the utility drive), from those
+ * flags; the RAM cache answers its volume query with it too. */
+ULONG xbox_utility_sectors_per_cluster(void);
+
 /* NtSetInformationFile(FileRenameInformation), with the guest's
  * FILE_RENAME_INFORMATION already unpacked: its FileName is a guest pointer,
  * so only the bridge can read it. NewName->RootDirectory is a host HANDLE or
@@ -879,6 +902,14 @@ int      xbox_GuestPriorityPolicy(long mode, int host_strict, int one_core,
                                   int guest_lock);
 int      xbox_GuestPriorityOn(void);
 void     xbox_GuestPriorityReloadConfig(void);
+/* A point where a guest thread another thread suspended stops until it is
+ * resumed (kernel_thread.c). Native Windows and Wine stop a suspended thread
+ * wherever it is, so this does nothing there; the POSIX shim can only count
+ * another thread's suspend, and the thread parks here instead. Call it only
+ * where the thread holds no lock, guest or host: a title's idle spin. Under
+ * the guest CPU lock (RECOMP_GUEST_LOCK) it does nothing, since the thread
+ * holds the guest CPU there. Returns 1 when it parked. */
+int      xbox_GuestSuspendPoint(void);
 NTSTATUS __stdcall xbox_KeAlertThread(PVOID Thread, KPROCESSOR_MODE AlertMode);
 NTSTATUS __stdcall xbox_NtYieldExecution(void);
 NTSTATUS __stdcall xbox_NtDuplicateObject(HANDLE SourceHandle, PHANDLE TargetHandle, ULONG Options);
@@ -969,6 +1000,13 @@ int      xbox_GuestSchedSuspend(uint32_t obj, int delta, ULONG *prev);
  * and read how often the valve fired in the run. */
 void     xbox_GuestSchedTestWindows(uint64_t soft_ns, uint64_t valve_ns);
 long     xbox_GuestSchedValves(void);
+/* The run's wakes of guest CPU waiters (one per hand-off): signals
+ * sent, wakes that found the CPU not the waiter's, and priority changes or
+ * suspends that changed no turn and woke nobody. For the ctests. */
+void     xbox_GuestCpuWakeStats(long *sent, long *vain, long *kept);
+/* The ctests: a waiter's own look at a free CPU every ms (0 = the 2 ms
+ * default); a long one makes a lost wake a hang. */
+void     xbox_GuestCpuTestPoll(DWORD ms);
 
 /* The deterministic guest scheduler (kernel_guest_det.c): with the virtual
  * clock (RECOMP_DEBUG=deterministic) and the guest CPU lock on, the guest
@@ -1164,6 +1202,7 @@ int     xbox_DpcDrainTimer(int *ran);
 void    xbox_DpcMarkGuestThread(void);  /* this thread runs guest code */
 int     xbox_DpcIsGuestThread(void);    /* 1 after xbox_DpcMarkGuestThread here */
 int     xbox_DpcOnRaise(void);  /* gate on and RECOMP_DPC_ON_RAISE not 0 */
+int     xbox_DpcWakeOn(void);   /* RECOMP_DPC_WAKE=1: a queued DPC wakes the timer thread without the gate */
 
 typedef struct {
     long posted[XBOX_IRQ_LINES];       /* posts that found the gate held */
@@ -1445,11 +1484,13 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_PARENTAL_CONTROL       XC_P_CONTROL_GAMES
 #define XC_PARENTAL_PASSWORD      XC_P_CONTROL_PASSWORD
 
-/* Video standard flags in XC_VIDEO */
-#define XC_VIDEO_FLAGS_WIDESCREEN   0x01
-#define XC_VIDEO_FLAGS_HDTV         0x02
-#define XC_VIDEO_FLAGS_PAL_I        0x04
-#define XC_VIDEO_FLAGS_LETTERBOX    0x10
+/* Video flags in XC_VIDEO: raw EEPROM bits in the high half-word (XAPI reads raw >> 16 & 0x5F). */
+#define XC_VIDEO_FLAGS_WIDESCREEN   0x00010000
+#define XC_VIDEO_FLAGS_HDTV_720p    0x00020000
+#define XC_VIDEO_FLAGS_HDTV_1080i   0x00040000
+#define XC_VIDEO_FLAGS_HDTV_480p    0x00080000
+#define XC_VIDEO_FLAGS_LETTERBOX    0x00100000
+#define XC_VIDEO_FLAGS_60Hz         0x00400000
 
 /* Unknown ordinals - stub */
 VOID    __stdcall xbox_Unknown_8(void);

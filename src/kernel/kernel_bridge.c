@@ -37,6 +37,7 @@
 #include "platform/host_time.h"
 #include "platform/host_prof.h"
 #include "platform/mem_stats.h"
+#include "platform/thread_place.h"
 #include "recomp_exit_hook.h"
 #include "guest_vmem.h"
 #include "xbe_sections.h"
@@ -46,6 +47,9 @@
 #include "recomp_icall_feedback.h"
 #include "kernel_user_apc.h"
 #include "usb_gamepad.h"   /* usb_gamepad_file_open: pad anchors */
+#if defined(__ANDROID__)
+#include "host_lifecycle.h" /* the timer waits while the app is away */
+#endif
 #include <stdio.h>
 #ifndef _WIN32
 #include <pthread.h>
@@ -563,6 +567,107 @@ static void thread_set_os_name(const char *name)
 #endif
 }
 
+/* RECOMP_DEBUG=host_cpus=<hex mask>: the whole process on those logical
+ * CPUs, so a run on a big PC has the core count of a smaller target (the
+ * Steam Deck: 4 cores, 8 threads, 0xFF where Windows numbers SMT siblings
+ * side by side). SetProcessAffinityMask re-masks every thread the process
+ * already has and the ones it starts later; it runs at process-main, before
+ * any guest pin, so RECOMP_GUEST_CPUS then picks within it. Windows only: elsewhere the
+ * host's own tools (taskset) do this from outside. */
+static void host_cpus_from_env(void)
+{
+    const char *v = recomp_env(RENV_HOST_CPUS);
+    if (!v || !*v)
+        return;
+#ifdef _WIN32
+    {
+        unsigned long long m = strtoull(v, NULL, 16);
+        DWORD_PTR proc = 0, sys = 0;
+        GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+        if (!m)
+            fprintf(stderr, "  [KERNEL] host_cpus=%s: an empty mask; unchanged\n", v);
+        else if ((m & sys) == m
+                && SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)m))
+            fprintf(stderr, "  [KERNEL] host_cpus: process on cpu mask %#llx"
+                            " (system %#llx)\n", m, (unsigned long long)sys);
+        else
+            fprintf(stderr, "  [KERNEL] host_cpus=%s: not a subset of the system's"
+                            " cpus (%#llx); unchanged\n", v, (unsigned long long)sys);
+    }
+#else
+    fprintf(stderr, "  [KERNEL] host_cpus=%s: Windows only; use taskset on this host\n", v);
+#endif
+    fflush(stderr);
+}
+
+/* Host thread placement by role on hosts whose cores differ (phones: two
+ * or so big cores beside small ones, by sysfs cpu_capacity). Left to
+ * itself the scheduler gave BLiNX 1's guest workers (one of them a busy
+ * `while (!flag) count++` loop, at the title's own +2 priority) and the
+ * window loop the big cores, and the walker ran on the small ones; with the
+ * guest workers on the small cores the Mali phone's demo went from 28.9 to
+ * 30.0 flips/s, the game's cap (gles-backend P4 continued). Forcing the
+ * walker or guest-main onto the big cores did worse (27.3, 27.0): the
+ * scheduler places them well once the workers are out of the way.
+ *
+ * Under the guest CPU lock the guest threads run one at a time, and every
+ * hand-off between them is a host wake: on the little cores Auto
+ * Modellista's CRI ADX workers spent 70-80% of their time in the kernel and
+ * the intro ran at 16-25 flips/s. So with the lock on, the guest
+ * threads go to the first big core, and the APU frame thread, about 75% of
+ * a big core there, to the second (THREAD_PLACE_LOCKED). On a SoC with one
+ * prime core the APU frame thread stays unplaced (thread_place.h).
+ *
+ * RECOMP_DEBUG=thread_place=<role>:big|bigN|little[+<role>:...] sets it
+ * (roles as logged here: guest-main, guest-worker, apu-frame, nv2a-ack,
+ * sdl-main, ...; bigN: the n-th big core, in cpu order, and the role
+ * unplaced when there are fewer); =none places nothing. Default on
+ * Android: THREAD_PLACE_LOCKED with RECOMP_GUEST_LOCK=1,
+ * guest-worker:little without; nothing elsewhere. */
+#define THREAD_PLACE_LOCKED "guest-main:big0+guest-worker:big0+apu-frame:big1"
+
+static void thread_place(const char *role, uint32_t routine)
+{
+#if defined(__linux__)
+    const char *e = recomp_env(RENV_THREAD_PLACE);
+    uintptr_t set;
+    int big, got;
+
+#if defined(__ANDROID__)
+    if (!e) {
+        /* Read at each placement, not cached: a game may set the lock in
+         * its main, after the host's first threads are placed. */
+        const char *lock = recomp_env(RENV_GUEST_LOCK);
+        e = lock && *lock == '1' ? THREAD_PLACE_LOCKED : "guest-worker:little";
+    }
+#endif
+    if (!e)
+        return;
+    /* The host's main logs guest-main before the title's entry point
+     * (routine 0) and then starts host threads: placed then, a thread it
+     * starts with pthread_create would inherit the place. */
+    if (!routine && !strcmp(role, "guest-main"))
+        return;
+    got = thread_place_pick(e, role, (uintptr_t)xbox_host_cpus_by_capacity(1),
+                            (uintptr_t)xbox_host_cpus_by_capacity(0), &set, &big);
+    if (got == THREAD_PLACE_NONE)
+        return;
+    if (got == THREAD_PLACE_NO_CORES)
+        fprintf(stderr, "[THREAD] thread_place %s: no %s cores here\n", role,
+                big ? "big" : "little");
+    else if (got == THREAD_PLACE_NO_NTH)
+        fprintf(stderr, "[THREAD] thread_place %s: fewer big cores here; unplaced\n", role);
+    else if (!SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)set))
+        fprintf(stderr, "[THREAD] thread_place %s: refused\n", role);
+    else
+        fprintf(stderr, "[THREAD] thread_place %s: cpus 0x%lX (%s)\n", role,
+                (unsigned long)set, big ? "big" : "little");
+#else
+    (void)role;
+    (void)routine;
+#endif
+}
+
 void xbox_log_thread_role(const char *role, uint32_t routine)
 {
     static DWORD main_tid;   /* the thread that logged process-main */
@@ -575,15 +680,24 @@ void xbox_log_thread_role(const char *role, uint32_t routine)
         snprintf(os, sizeof os, "%.15s", role);
     if (!strcmp(role, "process-main")) {
         main_tid = GetCurrentThreadId();
+        host_cpus_from_env();
         /* RECOMP_TRACE=prof: the earliest point every host passes once. */
         host_prof_start_from_env();
         /* The [MEM] exit line, from here so a bench's SIGINT finds it. */
         mem_stats_start_from_env();
     }
     /* Not the initial thread: on Linux (Wine included) its name is the
-     * process comm, so renaming it to guest-main breaks pgrep and ps. */
-    if (GetCurrentThreadId() != main_tid)
+     * process comm, so renaming it to guest-main breaks pgrep and ps. On
+     * Windows the APU frame thread keeps the name its creator gave it,
+     * mcpx.apu_thread, which is how the audio spec finds it under Wine;
+     * elsewhere it has none of its own (it inherits its creator's). */
+    if (GetCurrentThreadId() != main_tid
+#ifdef _WIN32
+        && strcmp(role, "apu-frame")
+#endif
+    )
         thread_set_os_name(os);
+    thread_place(role, routine);
     if (routine)
         fprintf(stderr, "[THREAD] tid=%lu role=%s routine=0x%08X\n",
                 (unsigned long)GetCurrentThreadId(), role, routine);
@@ -1382,6 +1496,17 @@ static void bridge_NtClose(void)
     g_eax = 0; /* STATUS_SUCCESS */
 }
 
+/* A new contiguous block gets the protection asked for. A title may make its
+ * own blocks read-only (MmSetAddressProtect), free them, and get the same
+ * pages back: MechAssault crashed zeroing a fresh buffer whose pages it had
+ * marked PAGE_READONLY before freeing them. The allocator makes the pages
+ * writable before it zeroes them; this applies the requested protection. */
+static void contig_protect(uint32_t xbox_va, uint32_t size, uint32_t prot)
+{
+    if (xbox_va && size)
+        xbox_MmSetAddressProtect(XBOX_TO_NATIVE(xbox_va), size, prot);
+}
+
 /* ── MmAllocateContiguousMemory (ordinal 165) ─────────────
  * PVOID MmAllocateContiguousMemory(ULONG NumberOfBytes)
  */
@@ -1394,6 +1519,8 @@ static void bridge_MmAllocateContiguousMemory(void)
      * is how a driver converts between the address it holds and the one it
      * hands the hardware. See xbox_ContiguousAlloc. */
     uint32_t xbox_va = xbox_ContiguousAlloc(size, 4096);
+
+    contig_protect(xbox_va, size, 0x04);   /* PAGE_READWRITE */
 
     if (KERNEL_LOG_ON_HALF()) {
         fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemory: size=%u → Xbox VA 0x%08X\n",
@@ -1460,8 +1587,6 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
     uint32_t prot = STACK_ARG(4);
     uint32_t xbox_va;
 
-    (void)prot;
-
     /*
      * A caller that constrains the range to exactly one allocation's worth is
      * demanding a specific physical address, not expressing a preference.
@@ -1473,12 +1598,14 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
      */
     if (low && high >= low && (high - low + 1) <= size + 0x1000) {
         xbox_va = XBOX_PHYSICAL_MIRROR_BASE + low;
+        contig_protect(xbox_va, size, 0x04);   /* writable for the zeroing */
 
         /* The console hands out zeroed pages here, and titles rely on it:
          * pool headers and free-list roots are assumed clear, so whatever the
          * backing view happened to contain shows up later as structures that
          * are "allocated" but full of garbage. */
         memset((void *)((uintptr_t)xbox_va + g_xbox_mem_offset), 0, size);
+        contig_protect(xbox_va, size, prot);
         /* Keep the arena from handing the same pages to someone else. */
         xbox_ContiguousClaim(xbox_va, size);
 
@@ -1500,6 +1627,7 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
         return;
     }
     xbox_va = xbox_ContiguousAllocEx(size, align, low, high);
+    contig_protect(xbox_va, size, prot);
 
     /* A refusal is the title's problem only if it says who asked: the guest
      * return address and the stack above it (the XDK wrapper's callers). */
@@ -1544,6 +1672,30 @@ static void bridge_MmFreeContiguousMemory(void)
  * NTSTATUS NtAllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits,
  *     PULONG AllocationSize, ULONG AllocationType, ULONG Protect)
  */
+/* RECOMP_NT_VA_ALIGN: the alignment of a kernel-chosen NtAllocateVirtualMemory
+ * address, a power of two from 4096 to 65536 (the default, the console's).
+ * JSRF needs 4096: it makes about 190 page-sized requests while loading a
+ * stage, each one cost a 64 KB stride of the heap, and the gaps left no free
+ * run for Dogenzaka's 3 MB CarObj01.dat buffer (17.9 MB free, the largest run
+ * 3008 KB), so the game stopped on "Now Loading". Read once. */
+static uint32_t nt_va_align(void)
+{
+    static uint32_t align;
+    if (!align) {
+        const char *v = recomp_env(RENV_NT_VA_ALIGN);
+        unsigned long a = v && *v ? strtoul(v, NULL, 0) : 0;
+        if (a >= 4096 && a <= 0x10000 && !(a & (a - 1))) {
+            align = (uint32_t)a;
+        } else {
+            if (v && *v)
+                fprintf(stderr, "  [KERNEL] RECOMP_NT_VA_ALIGN=%s ignored: a power"
+                                " of two from 4096 to 65536\n", v);
+            align = 0x10000u;
+        }
+    }
+    return align;
+}
+
 static void bridge_NtAllocateVirtualMemory(void)
 {
     uint32_t base_ptr = STACK_ARG(0);  /* PVOID* in Xbox VA */
@@ -1676,7 +1828,15 @@ static void bridge_NtAllocateVirtualMemory(void)
      * two. This clamp is enough for a title that reserves generously and
      * commits little, and it fails loudly and later rather than silently and
      * at startup if one does not. */
-    uint32_t xbox_va = xbox_HeapAlloc(size, 4096);
+    /* A kernel-chosen address is 64 KB-aligned, as on the console. Unreal
+     * Engine 2's FMallocXbox indexes its pools by address bits 16-23; a pool
+     * on a 4 KB boundary straddles two slots and frees hit the wrong pool.
+     * The console aligns only the address space and backs each page on its
+     * own; here the address is the heap, so a small request also costs the
+     * gap in front of it. RECOMP_NT_VA_ALIGN lets a title that makes many
+     * small requests ask for page alignment (see nt_va_align). */
+    uint32_t va_align = base_hint ? 4096u : nt_va_align();
+    uint32_t xbox_va = xbox_HeapAlloc(size, va_align);
     if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)) {
         /* A pure reservation too big for the heap. Take it from the mapped
          * space above RAM, where it costs no heap and the pages are distinct.
@@ -1689,7 +1849,7 @@ static void bridge_NtAllocateVirtualMemory(void)
          * live heap. Granting the full range is both more honest and less
          * damaging. Returns 0 unless the title asked for a mapping larger than
          * RAM, so nothing changes for titles that did not. */
-        xbox_va = xbox_ReserveAlloc(size, 4096);
+        xbox_va = xbox_ReserveAlloc(size, va_align);
         if (xbox_va) {
             fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: reserve of %u"
                             " granted at 0x%08X above RAM\n", size, xbox_va);
@@ -1700,7 +1860,7 @@ static void bridge_NtAllocateVirtualMemory(void)
         uint32_t want = size;
         while (want > 0x10000 && !xbox_va) {
             want = (want / 2 + 0xFFFu) & ~0xFFFu;
-            xbox_va = xbox_HeapAlloc(want, 4096);
+            xbox_va = xbox_HeapAlloc(want, va_align);
         }
         if (xbox_va) {
             fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: reserve of %u "
@@ -3209,9 +3369,19 @@ int xbox_DpcQueue(uint32_t dpc, uint32_t arg1, uint32_t arg2)
     BRIDGE_MEM8(dpc + 2) = 1;
     g_dpc_tail = next;
     LeaveCriticalSection(&g_dpc_lock);
-    /* The timer thread may be asleep to its next vblank edge, 10 ms away:
-     * a DPC that no guest thread picks up at a raise would wait it out. */
-    if (xbox_DpcOnRaise())
+    /* With the gate (and DPCs on raise), the timer thread is woken so a DPC
+     * that no guest thread picks up at a raise does not wait out its sleep
+     * to the next vblank edge, up to 16.7 ms on the paced loop. Without the
+     * gate the wake is opt-in (RECOMP_DPC_WAKE=1): kernel_drain_dpcs takes
+     * no lock then, so an immediate wake runs the DPC on this thread beside
+     * a title thread still at DISPATCH, the interleave the console's one
+     * CPU never has (Breakdown's pad died on exactly that race, with the
+     * wake and without the gate). The gate is the guarantee, and
+     * the games that time a control transfer out set it. The switch stays
+     * for the A/B on the paced titles without the gate: XAPI's 50 ms
+     * control-transfer timeout counts the edges each done queue waits for
+     * before the driver acknowledges it. */
+    if (xbox_DpcOnRaise() || xbox_DpcWakeOn())
         xbox_HostTimerWake();
     return 1;
 }
@@ -3525,23 +3695,25 @@ static void kernel_vblank_arm(int raised)
 }
 
 
-/* RECOMP_VBLANK: unset, empty or 0, no vblanks. 0 is off as for every
- * other switch, so an A/B run's RECOMP_VBLANK=0 does not quietly get the
- * schedule a game's defaults ask for. Set, the tick v0.14.0 had: a vblank
+/* RECOMP_VBLANK: unset, empty or 0, no vblanks: 0 is off as it is for
+ * RECOMP_FLIP_PACING and RECOMP_DISPATCH_GATE, so an A/B run's
+ * RECOMP_VBLANK=0 does not quietly get the 60 Hz schedule a title's other
+ * switches ask for. Any other value, the tick v0.14.0 had: a vblank
  * at most every 16 ms on GetTickCount64, checked on the timer thread's
  * 10 ms Sleep (about 50 Hz), raised with no regard for the enable registers
  * and acked by the nv2a-ack thread's passes. RECOMP_VBLANK=paced, or the
  * one-CPU gate on top of any RECOMP_VBLANK, selects the 60 Hz schedule
  * below instead: the absolute schedule on the performance counter, the
- * vblank-ack thread, PCRTC_INTR_EN_0 and PMC_INTR_EN_0 honoured, and
- * timeBeginPeriod(1) on Windows. The gate needs it (its DPCs come late,
+ * vblank-ack thread, and PCRTC_INTR_EN_0 and PMC_INTR_EN_0 honoured (the
+ * 1 ms timer period both modes run on is xbox_kernel_init's, through
+ * xbox_HostTimerResolutionInit). The gate needs it (its DPCs come late,
  * and the tick's acks were lost behind them), and so does the flip hold
  * (RECOMP_FLIP_PACING), which holds flips to this count and would pace at
  * the tick's 50 Hz; a title that sets none of them gets the tick as
  * before. */
 int xbox_VblankMode(const char *env, int paced_wanted)
 {
-    if (!env || !*env || *env == '0')
+    if (!env || !*env || !strcmp(env, "0"))
         return XBOX_VBLANK_OFF;
     if (paced_wanted || !strcmp(env, "paced"))
         return XBOX_VBLANK_PACED;
@@ -3920,6 +4092,9 @@ static long kernel_vblank_tick(void)
         count = 0;
         if (xbox_ProfOn())
             xbox_ProfCount(XBOX_PROF_SCHED_RESTART, now - due);
+        if (xbox_PacingTraceOn())
+            fprintf(stderr, "[PACING] vblank schedule restarted %lld ms behind"
+                    " (SCHED_RESTART)\n", now - due);
     }
     count++;
     wait = (long)(t0 + (long long)(count * 1000ull / 60ull) - now);
@@ -3958,6 +4133,12 @@ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
     }
     if (late && xbox_ProfOn())
         xbox_ProfCount(XBOX_PROF_SCHED_RESTART, (long long)(late / 1000000u));
+    /* One line per restart: a debugger stop, a stalled host, an iOS app
+     * back from the background (host_lifecycle.h) shows one, never a
+     * burst of vblanks. */
+    if (late && xbox_PacingTraceOn())
+        fprintf(stderr, "[PACING] vblank schedule restarted %llu ms behind"
+                " (SCHED_RESTART)\n", (unsigned long long)(late / 1000000u));
     kernel_vblank_behind(late ? late
                               : now_ns - xbox_VblankScheduleLastDue(&sched));
     kernel_vblank_count(kernel_clock_ms());
@@ -4401,6 +4582,12 @@ static void kernel_timer_loop_ms(void)
     for (;;) {
         long long now, next_due;
         int ran;
+#if defined(__ANDROID__)
+        /* Android does not freeze an app that leaves the screen, as iOS
+         * does: the vblanks stop here while it is away (host_lifecycle.h),
+         * and the schedule restarts once on return (the 100 ms rule). */
+        xbox_HostGate();
+#endif
 
         /* Until the next vblank, at most the 10 ms timer tick. */
         if (xbox_ProfOn()) {
@@ -4444,6 +4631,12 @@ static void kernel_timer_loop_ns(void)
         uint64_t now, vbl_next, target;
         long long now_ms, timer_due;
         int raised, ran, busy, fired, gr;
+#if defined(__ANDROID__)
+        /* Android does not freeze an app that leaves the screen, as iOS
+         * does: the vblanks stop here while it is away (host_lifecycle.h),
+         * and the schedule restarts once on return (the 100 ms rule). */
+        xbox_HostGate();
+#endif
 
         /* Wakeable: KeInsertQueueDpc ends it, so a DPC that no guest thread
          * drains at a raise runs now rather than at the next edge. */
@@ -4576,7 +4769,12 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         for (;;) {
             long long timer_due;
             int ran;
-
+#if defined(__ANDROID__)
+            /* Android does not freeze an app that leaves the screen, as iOS
+             * does: the vblanks stop here while it is away (host_lifecycle.h),
+             * and the schedule restarts once on return (the 100 ms rule). */
+            xbox_HostGate();
+#endif
             Sleep(10);
             kernel_vblank_tick_legacy();  /* the GPU's frame clock */
             kernel_drain_dpcs(&ran);
@@ -4585,46 +4783,13 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         }
     }
 
-#ifdef _WIN32
-    /* Sleep(1) is 15.6 ms on native Windows without this, which would make
-     * the vblank_clock=ms schedule run at 32 Hz; the nanosecond loop sleeps
-     * on a high-resolution waitable timer, and also wants it for the
-     * fallback. Wine needs nothing. */
-    {
-        typedef unsigned (WINAPI *tbp_fn)(unsigned);
-        HMODULE winmm = LoadLibraryA("winmm.dll");
-        tbp_fn tbp = winmm ? (tbp_fn)(void *)GetProcAddress(winmm,
-                                                           "timeBeginPeriod")
-                           : NULL;
-        if (tbp)
-            tbp(1);
-    }
-    /* Windows 11 may ignore that request while the window is occluded,
-     * minimised or otherwise not visible, which would put Sleep(1) and the
-     * ms vblank schedule back on the 15.6 ms tick whenever the game loses
-     * focus. Opting out of that throttling makes the system keep honouring
-     * the request. Windows 10 and Wine refuse or lack the class: ignored. */
-    {
-#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
-#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
-#endif
-        typedef struct {
-            ULONG Version, ControlMask, StateMask;
-        } power_throttling_state;
-        typedef BOOL (WINAPI *spi_fn)(HANDLE, int, LPVOID, DWORD);
-        HMODULE k32 = GetModuleHandleA("kernel32.dll");
-        spi_fn spi = k32 ? (spi_fn)(void *)GetProcAddress(k32,
-                                                         "SetProcessInformation")
-                         : NULL;
-        power_throttling_state st;
-        st.Version = 1;               /* PROCESS_POWER_THROTTLING_CURRENT_VERSION */
-        st.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-        st.StateMask = 0;
-        if (spi)
-            spi(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st,
-                sizeof st);
-    }
-#endif
+    /* Sleep(1) is 15.6 ms on native Windows without a 1 ms timer period,
+     * which would make the vblank_clock=ms schedule run at 32 Hz; the
+     * nanosecond loop sleeps on a high-resolution waitable timer, and also
+     * wants it for the fallback. xbox_kernel_init has asked for it already,
+     * for every vblank mode; this repeats the ask (a no-op) so the schedule
+     * never depends on the order of the two. */
+    xbox_HostTimerResolutionInit();
 
     if (kernel_vblank_clock_ms())
         kernel_timer_loop_ms();
@@ -6050,6 +6215,27 @@ static void bridge_NtDeviceIoControlFile(void)
             return;
         }
 
+        /* Any other command sent as IOCTL_SCSI_PASS_THROUGH_DIRECT (READ DVD
+         * STRUCTURE, INQUIRY, ...) is answered the same way: the drive reports
+         * GOOD and the DataBuffer holds defined bytes, not what the title's
+         * heap happened to contain. There is no disc to describe, so the
+         * contents are zero. */
+        if (ioctl == 0x4D014u && in_va && in_len >= 44) {
+            uint32_t data_va  = BRIDGE_MEM32(in_va + 20);
+            uint32_t data_len = BRIDGE_MEM32(in_va + 12);
+            uint32_t i;
+
+            fprintf(stderr, "  [FILE] DVD SCSI command 0x%02X, %u bytes "
+                            "-> zeroed\n", BRIDGE_MEM8(in_va + 28), data_len);
+            if (data_va)
+                for (i = 0; i < data_len; i++)
+                    BRIDGE_MEM8(data_va + i) = 0;
+            BRIDGE_MEM8(in_va + 2) = 0;              /* ScsiStatus = GOOD */
+            bridge_write_iostatus(ios_va, 0, in_len);
+            g_eax = 0;
+            return;
+        }
+
         fprintf(stderr, "  [FILE] DVD device IOCTL 0x%X (in=%u out=%u) "
                         "-> STATUS_SUCCESS\n", ioctl, in_len, out_len);
         if (out_va && out_len) {
@@ -6592,6 +6778,26 @@ static void bridge_sched_resume_unknown(uint32_t arg, int self)
             " object or handle: the host resumes it (first only)\n", arg);
 }
 
+/* RECOMP_TRACE=suspend (kernel_suspend_trace.c): the host path's previous
+ * count, which the call writes to the guest only when it asked for it.
+ * Read through a local only with the trace on, so stock passes the guest's
+ * pointer as before. */
+static NTSTATUS bridge_host_suspend(int kind, uint32_t arg, uint32_t count_va)
+{
+    HANDLE h = bridge_resolve_handle(arg);
+    PULONG out = count_va ? (PULONG)XBOX_TO_NATIVE(count_va) : NULL;
+    ULONG prev = 0;
+    NTSTATUS st;
+
+    if (!xbox_SuspendTraceOn())
+        return kind ? xbox_NtResumeThread(h, out) : xbox_NtSuspendThread(h, out);
+    st = kind ? xbox_NtResumeThread(h, &prev) : xbox_NtSuspendThread(h, &prev);
+    if (st == STATUS_SUCCESS && out)
+        *out = prev;
+    xbox_SuspendTraceNote(kind, arg, st, prev);
+    return st;
+}
+
 static void bridge_NtSuspendThread(void)
 {
     uint32_t count_va = STACK_ARG(1);
@@ -6603,18 +6809,26 @@ static void bridge_NtSuspendThread(void)
             || thobj_gate_count(thobj_target(STACK_ARG(0)), 1, &prev)) {
         if (count_va)
             BRIDGE_MEM32(count_va) = prev;
+        xbox_SuspendTraceNote(0, STACK_ARG(0), STATUS_SUCCESS, prev);
         g_eax = 0;
         return;
     }
-    if (bridge_sched_self_suspend(self, &prev)) {
-        if (count_va)
-            BRIDGE_MEM32(count_va) = prev;
-        g_eax = 0;
+    if (self) {
+        /* Noted before the park, since a self-suspend returns only once
+         * resumed; a running thread's previous count is 0. */
+        xbox_SuspendTraceNote(0, 0xFFFFFFFEu, STATUS_SUCCESS, 0);
+        if (!bridge_sched_self_suspend(self, &prev))
+            g_eax = (uint32_t)xbox_NtSuspendThread(
+                bridge_resolve_handle(STACK_ARG(0)),
+                count_va ? (PULONG)XBOX_TO_NATIVE(count_va) : NULL);
+        else {
+            if (count_va)
+                BRIDGE_MEM32(count_va) = prev;
+            g_eax = 0;
+        }
         return;
     }
-    g_eax = (uint32_t)xbox_NtSuspendThread(
-        bridge_resolve_handle(STACK_ARG(0)),
-        count_va ? (PULONG)XBOX_TO_NATIVE(count_va) : NULL);
+    g_eax = (uint32_t)bridge_host_suspend(0, STACK_ARG(0), count_va);
 }
 
 /* ── NtResumeThread (ordinal 224, 2 args) */
@@ -6628,14 +6842,13 @@ static void bridge_NtResumeThread(void)
             || thobj_gate_count(thobj_target(STACK_ARG(0)), -1, &prev)) {
         if (STACK_ARG(1))
             BRIDGE_MEM32(STACK_ARG(1)) = prev;
+        xbox_SuspendTraceNote(1, STACK_ARG(0), STATUS_SUCCESS, prev);
         g_eax = 0;
         return;
     }
     if (!obj)
         bridge_sched_resume_unknown(STACK_ARG(0), self);
-    g_eax = (uint32_t)xbox_NtResumeThread(
-        bridge_resolve_handle(STACK_ARG(0)),
-        (PULONG)XBOX_TO_NATIVE(STACK_ARG(1)));
+    g_eax = (uint32_t)bridge_host_suspend(1, STACK_ARG(0), STACK_ARG(1));
 }
 
 /* ── ObfDereferenceObject (ordinal 250, fastcall: object in ecx)
@@ -9510,6 +9723,7 @@ static void bridge_KeResumeThread(void)
 
     if ((obj && xbox_GuestSchedSuspend(obj, -1, &prev))
             || thobj_gate_count(thobj_target(STACK_ARG(0)), -1, &prev)) {
+        xbox_SuspendTraceNote(1, STACK_ARG(0), STATUS_SUCCESS, prev);
         g_eax = prev;
         return;
     }
@@ -9523,6 +9737,10 @@ static void bridge_KeResumeThread(void)
         g_eax = (uint32_t)ResumeThread(hThread);
     else
         g_eax = 0;
+    if (hThread)
+        xbox_SuspendTraceNote(1, STACK_ARG(0),
+                              g_eax == 0xFFFFFFFFu ? STATUS_UNSUCCESSFUL
+                                                   : STATUS_SUCCESS, g_eax);
 }
 
 /* --- KeSuspendThread (ordinal 152, 1 arg = 4 bytes) --- */
@@ -9535,9 +9753,12 @@ static void bridge_KeSuspendThread(void)
 
     if ((obj && xbox_GuestSchedSuspend(obj, 1, &prev))
             || thobj_gate_count(thobj_target(STACK_ARG(0)), 1, &prev)) {
+        xbox_SuspendTraceNote(0, STACK_ARG(0), STATUS_SUCCESS, prev);
         g_eax = prev;
         return;
     }
+    if (self)
+        xbox_SuspendTraceNote(0, 0xFFFFFFFEu, STATUS_SUCCESS, 0);
     if (bridge_sched_self_suspend(self, &prev)) {
         g_eax = prev;
         return;
@@ -9550,6 +9771,10 @@ static void bridge_KeSuspendThread(void)
         g_eax = (uint32_t)SuspendThread(hThread);
     else
         g_eax = 0;
+    if (hThread && !self)
+        xbox_SuspendTraceNote(0, STACK_ARG(0),
+                              g_eax == 0xFFFFFFFFu ? STATUS_UNSUCCESSFUL
+                                                   : STATUS_SUCCESS, g_eax);
 }
 
 /* --- KeAlertResumeThread (ordinal 92, 1 arg = 4 bytes) --- */
@@ -9923,16 +10148,22 @@ static void bridge_NtCreateIoCompletion(void)
 /* --- NtCreateTimer (ordinal 194, 3 args = 12 bytes)
  * NTSTATUS NtCreateTimer(PHANDLE TimerHandle, POBJECT_ATTRIBUTES
  *                        ObjectAttributes, TIMER_TYPE TimerType);
- * Creates a manual-reset waitable timer and hands its token out through the
- * handle table, matching the NtCreateEvent/NtCreateMutant pattern. */
+ * Creates a waitable timer of the asked type and hands its token out through
+ * the handle table, matching the NtCreateEvent/NtCreateMutant pattern. */
 static void bridge_NtCreateTimer(void)
 {
     HANDLE h;
 
     (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
 
-    h = CreateWaitableTimerW(NULL, TRUE, NULL);
+    if (STACK_ARG(0) && !bridge_buf_ok(STACK_ARG(0), 4, "NtCreateTimer")) {
+        g_eax = 0xC0000005u;                /* STATUS_ACCESS_VIOLATION */
+        return;
+    }
+    /* TimerType 0 = NotificationTimer (stays signalled), 1 =
+     * SynchronizationTimer (released waiter resets it): XAPI's
+     * CreateWaitableTimer(bManualReset = FALSE) asks for the second. */
+    h = CreateWaitableTimerW(NULL, STACK_ARG(2) == 0, NULL);
     if (!h) {
         fprintf(stderr, "  [KERNEL] NtCreateTimer: CreateWaitableTimerW failed (error %u)\n",
                 GetLastError());
@@ -10092,17 +10323,43 @@ static void bridge_NtSetIoCompletion(void)
 }
 
 /* --- NtSetTimerEx (ordinal 229, 8 args = 32 bytes) --- */
+/* NTSTATUS NtSetTimerEx(HANDLE TimerHandle, PLARGE_INTEGER DueTime,
+ *                       PTIMER_APC_ROUTINE TimerApcRoutine, KPROCESSOR_MODE
+ *                       ApcMode, PVOID TimerContext, BOOLEAN WakeTimer,
+ *                       LONG Period, PBOOLEAN PreviousState);
+ * XAPI's SetWaitableTimer. It used to succeed without arming anything, so a
+ * title clocked by a waitable timer never ticked: SSX On Tour's 60 Hz frame
+ * clock thread (guest 0x00222E71) waits on one and re-arms it each time,
+ * and the "Saving..." screen waits on that clock for its 3 s minimum, so
+ * every save hung. A timer APC is not delivered (none seen yet). */
 static void bridge_NtSetTimerEx(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    (void)STACK_ARG(5);
-    (void)STACK_ARG(6);
-    (void)STACK_ARG(7);
-    g_eax = 0;
+    HANDLE   h       = bridge_resolve_handle(STACK_ARG(0));
+    uint32_t due_va  = STACK_ARG(1);
+    uint32_t apc     = STACK_ARG(2);
+    LONG     period  = (LONG)STACK_ARG(6);
+    uint32_t prev_va = STACK_ARG(7);
+    LARGE_INTEGER due;
+
+    if (!h) {
+        g_eax = 0xC0000008u;                /* STATUS_INVALID_HANDLE */
+        return;
+    }
+    if (!bridge_buf_ok(due_va, 8, "NtSetTimerEx")
+            || (prev_va && !bridge_buf_ok(prev_va, 1, "NtSetTimerEx"))) {
+        g_eax = 0xC0000005u;                /* STATUS_ACCESS_VIOLATION */
+        return;
+    }
+    due.QuadPart = (LONGLONG)((uint64_t)BRIDGE_MEM32(due_va)
+                              | ((uint64_t)BRIDGE_MEM32(due_va + 4) << 32));
+    if (apc) {
+        static int warned;
+        if (!warned++)
+            fprintf(stderr, "  [KERNEL] NtSetTimerEx: timer APC 0x%08X not delivered\n", apc);
+    }
+    if (prev_va)                    /* the prior state is not tracked: "was not signalled" */
+        BRIDGE_MEM8(prev_va) = 0;
+    g_eax = SetWaitableTimer(h, &due, period, NULL, NULL, FALSE) ? 0 : 0xC000000Du;
 }
 
 /* --- NtSignalAndWaitForSingleObjectEx (ordinal 230, 5 args = 20 bytes) --- */
@@ -12159,6 +12416,7 @@ void xbox_kernel_bridge_init(void)
      * other thread. */
     xbox_DpcMarkGuestThread();
     guest_cpu_join();
+    xbox_SuspendTraceStart();
     fprintf(stderr, "  Kernel thunk bridge: resolving %d entries at 0x%08X\n",
             g_thunk_table_count, g_thunk_table_base);
 
@@ -12235,8 +12493,15 @@ void xbox_kernel_bridge_init(void)
      * Halo that hung main() in a file-enumeration loop before it reached any
      * initialisation.
      *
-     * Only entries still carrying the ordinal marker are touched, so scanning
-     * back over unrelated .rdata is harmless.
+     * A preceding run ends in its own NULL terminator, so the word just below
+     * the base must be NULL or there is no run to find. The scan then stops at
+     * the first word that is neither a NULL separator nor a marker with an
+     * ordinal the kernel exports. The table often opens its section, so the
+     * words below it belong to whatever precedes: on BLiNX 1 and Spartan the
+     * tail of the XPP code section, whose bytes (C3 5B C9 C3, ret / pop ebx /
+     * leave / ret) carry the high bit. Taking those for ordinals parked two
+     * garbage thunks above the run and overwrote the title's own bytes with
+     * synthetic VAs.
      */
     {
         const int LOOKBEHIND = 16;   /* entries, i.e. 64 bytes */
@@ -12246,13 +12511,19 @@ void xbox_kernel_bridge_init(void)
         VirtualProtect((LPVOID)((uintptr_t)low + g_xbox_mem_offset),
                        LOOKBEHIND * 4, PAGE_READWRITE, &scan_protect);
 
-        for (i = 1; i <= LOOKBEHIND; i++) {
+        /* i = 1 is the terminator itself; the loop runs only when it is NULL. */
+        for (i = 2; BRIDGE_MEM32(g_thunk_table_base - 4) == 0 && i <= LOOKBEHIND; i++) {
             uint32_t va = g_thunk_table_base - i * 4;
             uint32_t current = BRIDGE_MEM32(va);
+            uint32_t ordinal = current & 0x7FFFFFFF;
             int slot;
 
-            if (!(current & 0x80000000)) {
-                continue;            /* NULL separator or ordinary data */
+            if (current == 0) {
+                continue;            /* NULL separator between runs */
+            }
+            if (!(current & 0x80000000) || ordinal == 0
+                || ordinal >= XBOX_KERNEL_THUNK_TABLE_SIZE) {
+                break;               /* not a thunk: the runs end here */
             }
             slot = g_thunk_table_count + i;   /* park these above the main run */
             if (slot >= XBOX_KERNEL_THUNK_TABLE_SIZE) {

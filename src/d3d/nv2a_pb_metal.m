@@ -69,6 +69,8 @@
 #include <math.h>
 #include <stddef.h>
 #include "recomp_env.h"
+#include "pb_backend.h"
+#include "img_dump.h"
 #include "mem_stats.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -78,6 +80,7 @@
 #include <time.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -85,14 +88,25 @@
 #include "nv2a_pb_state.h"
 #include "nv2a_2d.h"
 #include "nv2a_backend_common.h"
+#include "nv2a_bind_shadow.h"
+#include "nv2a_pb_cost.h"
+#include "nv2a_census.h"
 #include "nv2a_stats.h"
 #include "nv2a_tex_pack.h"
+#include "nv2a_host_image.h"
 #include "nv2a_tex_dump.h"
 #include "d3d8_msl.h"
 #include "nv2a_basic_msl.h"
+#include "nv2a_scene_ao.h"
+#include "nv2a_scene_ao_shaders.h"
+#include "nv2a_hex_tile.h"   /* nv2a_hex_wrap_ok */
 #include "metal_compile.h"
 #ifdef XBOXRECOMP_ENHANCE
 #include "nv2a_dbg_draw.h"
+#endif
+#if TARGET_OS_IPHONE
+#include "host_lifecycle.h"
+#include "host_time.h"
 #endif
 /* xbox_memory_layout.h pulls in the Win32 shim (BOOL, GetCurrentThread),
  * which collides with Objective-C and CoreServices: declare what is used. */
@@ -194,6 +208,7 @@ static id<MTLRenderCommandEncoder> s_enc;      /* open pass, or nil */
 static int                         s_failed;
 static int                         s_unified;  /* shared textures readable */
 static int                         s_bc;       /* BC1 and BC3 textures sample (pack entries) */
+static int                         s_border;   /* samplers take a border colour */
 
 /* Vertex and index rings, reset after every wait (flip or overflow). */
 static id<MTLBuffer> s_vb, s_ib;
@@ -221,6 +236,7 @@ typedef struct {
     id<MTLTexture> tex;
     uint64_t       last_use;
     int            fresh;      /* contents undefined: the next pass clears */
+    int            readable;   /* made with ShaderRead, for render.ao only */
 } DepthTarget;
 
 /* A post-process chain can draw more than 8 targets a frame (a glow chain
@@ -247,6 +263,7 @@ typedef struct {
     uint32_t       bar_flip[2]; /* hor+ band bars per third (nv2a_aspect_bar_mark) */
     int            copy;       /* made by a 2D blit (metal_on_blit), not drawn since */
     uint32_t       copy_flip;  /* the flip of the blit that last filled it */
+    float          squeeze;    /* hor+: holds the wide frame squeezed, a pad's share (nv2a_rt_squeeze_src) */
 } RenderTarget;
 
 static RenderTarget  s_rt[RT_MAX];
@@ -263,6 +280,7 @@ static uint64_t      s_grows, s_partial_clears;   /* rt_grow, metal_on_clear */
  * open pass, opened by begin_pass and closed here. */
 static void occ_pass_begin(void);
 static void occ_pass_end(void);
+static void occ_target(unsigned n);
 static void occ_after_wait(void);
 static id<MTLBuffer> s_vis;      /* visibility result slots, 8 bytes each */
 static struct OccQuery *s_occ_q;     /* the query counting now, or NULL */
@@ -335,6 +353,11 @@ static uint64_t s_enc_serial;
  * s_vc1.gen while ok. */
 static struct { uint64_t enc; uint32_t gen; int ok; } s_vc1;
 static uint64_t s_c_uploads;   /* c[] writes to buffer 1; "consts" in the flip trace */
+/* What the encoder s_bind.enc holds at vertex buffer 0 and fragment
+ * textures and samplers 0-3, as the draw path last set them
+ * (nv2a_bind_shadow.h). The command buffer retains what the encoder was
+ * given, so no compared pointer is freed and reused while it lives. */
+static struct nv2a_bind_shadow s_bind;
 
 static void end_encoder(void)
 {
@@ -347,6 +370,27 @@ static void end_encoder(void)
     s_enc_rt = NULL;
     s_enc_dt = NULL;
 }
+
+#if TARGET_OS_IPHONE
+/* Command buffers committed and not yet completed, for the wait on the way
+ * to the background (host_lifecycle.h): a buffer still running there
+ * fails. The completed handler runs on a Metal thread. */
+static int s_in_flight;
+
+static void gpu_lifecycle(int suspend, uint64_t deadline_ns)
+{
+    if (!suspend)
+        return;
+    /* The gate is closed and flush counts before it checks the gate
+     * (xbox_HostGateCount), so no new commit joins these. */
+    while (__atomic_load_n(&s_in_flight, __ATOMIC_SEQ_CST) > 0
+           && xbox_HostNowNs() < deadline_ns)
+        xbox_HostSleepNs(1000000);
+    if (__atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) > 0)
+        fprintf(stderr, LOGP "%d command buffer(s) still running at the background"
+                " deadline\n", __atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE));
+}
+#endif
 
 /* End the open pass, commit the frame's command buffer and (wait) block
  * until the GPU is done with it. After a wait the rings are free again. */
@@ -361,6 +405,15 @@ static void flush(int wait)
         }
         return;
     }
+#if TARGET_OS_IPHONE
+    /* In the background a commit fails and may get the app ended: hold
+     * here, with the buffer encoded, until the app is back. */
+    xbox_HostGateCount(&s_in_flight);
+    [s_cmd addCompletedHandler:^(id<MTLCommandBuffer> c) {
+        (void)c;
+        __atomic_sub_fetch(&s_in_flight, 1, __ATOMIC_ACQ_REL);
+    }];
+#endif
     [s_cmd commit];
     [s_last_cmd release];
     s_last_cmd = [s_cmd retain];
@@ -384,10 +437,16 @@ static void flush(int wait)
         occ_after_wait();
 }
 
+/* s_cmd has the completed handler that wakes the occlusion settle's wait
+ * (occ_pass_begin adds it to a buffer that takes a visibility slot). */
+static int s_cmd_occ_wake;
+
 static void ensure_cmd(void)
 {
-    if (!s_cmd)
+    if (!s_cmd) {
         s_cmd = [[s_queue commandBuffer] retain];
+        s_cmd_occ_wake = 0;
+    }
 }
 
 /* Open a pass on rt: with `clear`, loadAction Clear to c; else Load. The
@@ -466,7 +525,20 @@ static int init(void)
             fprintf(stderr, LOGP "no Metal device\n");
             return 0;
         }
+#if TARGET_OS_OSX
         s_unified = [s_dev hasUnifiedMemory] ? 1 : 0;
+        s_border = 1;
+#else
+        /* iOS has no Managed storage. Every iPad GPU is unified, and the
+         * Simulator, which reports hasUnifiedMemory = NO, works with Shared. */
+        s_unified = 1;
+        /* Border colours are an Apple7 (A14, M1) feature on iOS; an older
+         * GPU clamps to the edge, as an unsupported colour does on a Mac. */
+        s_border = [s_dev supportsFamily:MTLGPUFamilyApple7] ? 1 : 0;
+        if (!s_border)
+            fprintf(stderr, LOGP "no sampler border colours on this GPU:"
+                    " border address modes clamp to the edge\n");
+#endif
         /* Every Mac GPU samples BC; an iPad before the A-series GPUs that
          * report it does not, and its pack BC3 entries go up from the guest. */
 #if TARGET_OS_OSX
@@ -474,6 +546,11 @@ static int init(void)
 #endif
         if (@available(macOS 11.0, iOS 16.4, *))
             s_bc = [s_dev supportsBCTextureCompression] ? 1 : 0;
+
+        /* 16384 on every Mac and on the Apple3 (A9) iOS GPUs and later, the
+         * lowest any build of this backend runs on: the frame's fit at
+         * that, the D3D11 backend's at 11_0. */
+        nv2a_host_set_max_dim(METAL_MAX_DIM);
 
         /* The shared options (metal_compile.h): fast math off, safe math,
          * the MSL 3.0 pin. */
@@ -508,6 +585,9 @@ static int init(void)
             fprintf(stderr, LOGP "buffer creation failed\n");
             return 0;
         }
+#if TARGET_OS_IPHONE
+        xbox_HostLifecycleHook(gpu_lifecycle);
+#endif
         fprintf(stderr, LOGP "device up: %s (unified memory %d), fast math off; present %s,"
                 " write-back %s\n", [[s_dev name] UTF8String], s_unified,
                 s_layer ? "CAMetalLayer slots" : "texture readback",
@@ -519,7 +599,7 @@ static int init(void)
 
 /* ---- surfaces --------------------------------------------------------------- */
 
-static void rt_sync(RenderTarget *rt, uint32_t pitch);
+static void rt_sync(RenderTarget *rt, uint32_t pitch, enum nv2a_census_wb why);
 static void rt_free(RenderTarget *rt);
 
 /* ---- render-target ownership (nv2a_backend_common.h) -------------------------
@@ -584,19 +664,79 @@ static int rt_drop_if_stale(RenderTarget *rt, const char *why)
     return 1;
 }
 
+/* render.ao's trigger (the passes are further down): here so a freed
+ * target can leave it. The configuration is latched at each flip
+ * (ao_flip): the menu thread may change it at any time, and a frame keeps
+ * one value for its depth buffers and passes. */
+static struct nv2a_ao_trig s_ao;
+static struct nv2a_ao_cfg s_ao_cfg;   /* render.ao_*, as of the last flip */
+static int s_ao_on;                   /* s_ao_cfg.on and the passes built */
+
 static void rt_free(RenderTarget *rt)
 {
+    nv2a_ao_forget(&s_ao, rt);
     /* A presented target's bytes are what a new target at that surface seeds
      * from, as when every flip wrote it back. The eviction in surface() has
      * already written back any target it frees. */
     if (rt->dirty && rt->presented && rt_drop_if_stale(rt, "evict"))
         return;
     if (rt->dirty && rt->presented)
-        rt_sync(rt, rt->pitch);
+        rt_sync(rt, rt->pitch, NV2A_WB_FREE);
     if (s_enc_rt == rt)
         end_encoder();
     [rt->tex release];
     memset(rt, 0, sizeof *rt);
+}
+
+/* ---- depth textures -----------------------------------------------------
+ *
+ * A stage over a depth texture (nv2a_tex_depth_bits: D16, D24S8 and their
+ * linear forms) is the NV2A's shadow-map read: the texel compared with the
+ * stage's projected z under SET_SHADOW_DEPTH_FUNC, 1 or 0 out (the
+ * combiner generators emit it, sample_compare). The guest bytes under such
+ * a texture are a zeta surface never written back, so the zeta's own
+ * buffer is bound, made readable, with a comparison sampler. Breakdown
+ * draws three swizzled Z16 shadow maps a frame (two 512x512, one 256x256),
+ * colour writes off, and reads them as D16 over the character and the
+ * room. A depth texture with no buffer behind it (never drawn, or the
+ * buffer of the pass being drawn) reads the far plane; with no far plane to
+ * read either (its 1x1 could not be made) the draw is skipped, never given
+ * a colour texture in a depth2d slot. As the D3D11 backend's
+ * depth_texture. */
+static int s_depth_tex_seen;     /* a depth texture was bound: buffers are made readable */
+static id<MTLTexture> s_depth_far;   /* 1x1 depth 1.0 */
+/* Per stage: 1 + the host compare function (nv2a_shadow_func_host) of a
+ * shadow-map stage bound this draw, 0 for a plain stage: the sampler's
+ * compareFunction and its key. */
+static int s_stage_cmp[4];
+
+/* d made again with ShaderRead, its depth kept (a blit between the two),
+ * so a shadow map read in the frame that drew it keeps its picture. */
+static int depth_readable(DepthTarget *d)
+{
+    MTLTextureDescriptor *td;
+    id<MTLTexture> nt;
+    id<MTLBlitCommandEncoder> b;
+
+    if (d->readable)
+        return 1;
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                            width:d->hw height:d->hh mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    nt = [s_dev newTextureWithDescriptor:td];
+    if (!nt)
+        return 0;
+    end_encoder();
+    ensure_cmd();
+    b = [s_cmd blitCommandEncoder];
+    [b copyFromTexture:d->tex toTexture:nt];
+    [b endEncoding];
+    [d->tex release];
+    d->tex = nt;
+    d->readable = 1;
+    d->fresh = 0;
+    return 1;
 }
 
 /* The depth buffer for the zeta surface now set, at w x h; made on first
@@ -608,8 +748,16 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
     MTLTextureDescriptor *td;
     int i;
 
+    /* render.ao and a depth texture sample the buffer: ShaderRead only
+     * then, since it can cost the buffer's lossless compression, so stock
+     * keeps the usage it always had. One made before the option was turned
+     * on (at the last flip) or the first depth texture was seen is made
+     * again readable, its depth kept (depth_readable). */
+    int readable = s_ao_on || s_depth_tex_seen;
     for (i = 0; i < DT_MAX; i++) {
         DepthTarget *d = &s_dt[i];
+        if (d->tex && d->zeta == zeta && d->w == w && d->h == h && readable && !d->readable)
+            depth_readable(d);
         if (d->tex && d->zeta == zeta && d->w == w && d->h == h) {
             d->last_use = s_tick;
             return d;
@@ -634,11 +782,14 @@ static DepthTarget *depth_target(uint32_t w, uint32_t h)
                           &e->hw, &e->hh);
     td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                             width:e->hw height:e->hh mipmapped:NO];
-    td.usage = MTLTextureUsageRenderTarget;
+    td.usage = MTLTextureUsageRenderTarget | (readable ? MTLTextureUsageShaderRead : 0);
     td.storageMode = MTLStorageModePrivate;
     e->tex = [s_dev newTextureWithDescriptor:td];
-    if (!e->tex)
+    if (!e->tex) {
+        nv2a_host_target_fail("depth buffer", e->hw, e->hh, e->n);
         return NULL;
+    }
+    e->readable = readable;
     e->zeta = zeta;
     e->w = w;
     e->h = h;
@@ -663,7 +814,11 @@ static id<MTLTexture> rt_texture_new(uint32_t hw, uint32_t hh)
     /* Managed only for a discrete GPU (Intel Macs); deprecated on 27. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#if TARGET_OS_OSX
     td.storageMode = s_unified ? MTLStorageModeShared : MTLStorageModeManaged;
+#else
+    td.storageMode = MTLStorageModeShared;
+#endif
 #pragma clang diagnostic pop
     return [s_dev newTextureWithDescriptor:td];
 }
@@ -715,13 +870,15 @@ static int rt_grow(RenderTarget *rt, uint32_t w, uint32_t h)
     n = nv2a_host_size(w + 2u * pad, h, nv2a_host_render_scale(), METAL_MAX_DIM, &hw, &hh);
     keep = rt->pad == pad && rt->hw == (rt->w + 2u * pad) * n && rt->hh == rt->h * n;
     if (!keep)
-        rt_sync(rt, rt->pitch);
+        rt_sync(rt, rt->pitch, NV2A_WB_GROW);
     /* An encoder must not outlive its attachment's swap, and the passes
      * below need none open. */
     end_encoder();
     tex = rt_texture_new(hw, hh);
-    if (!tex)
+    if (!tex) {
+        nv2a_host_target_fail("render target", hw, hh, n);
         return 0;
+    }
     if (!rt_seed(tex, rt->addr, rt->pitch, w, h, pad, hw, hh)) {
         /* A new texture's contents are undefined: a 16-bit surface's margin
          * starts black, as D3D11's does. */
@@ -757,6 +914,7 @@ static int rt_grow(RenderTarget *rt, uint32_t w, uint32_t h)
     rt->hh = hh;
     rt->pad = pad;
     rt->n = n;
+    rt->squeeze = 0.0f;   /* grown, it holds a frame of its own (nv2a_rt_squeeze_src) */
     /* The cached depth buffer is the old size; begin_pass would attach it to
      * the larger colour texture. The next depth draw attaches one at the
      * grown size (depth_target), fresh. */
@@ -769,6 +927,77 @@ static int rt_grow(RenderTarget *rt, uint32_t w, uint32_t h)
 /* The render target for the surface at color_offset, at least the size of
  * its clip extent (the D3D11 backend's rule), made on first use. A new one
  * starts from the guest's bytes (rt_seed). */
+/* The colour side of a depth-only pass: a draw with no colour surface
+ * (SET_SURFACE_COLOR_OFFSET 0; Breakdown's shadow-map passes, into
+ * swizzled Z16 zeta surfaces with colour writes masked) still runs under a
+ * target, so its depth lands in the zeta's buffer and a depth texture over
+ * it can read it (depth_texture). Never in s_rt: not presented, written
+ * back, sampled or matched to guest memory; its colour writes are masked
+ * whatever the mask says (pipeline). Two, at their clips' sizes:
+ * Breakdown's maps are 512x512 and 256x256 in one frame. As the D3D11
+ * backend's s_zonly. */
+#define ZONLY_MAX 2
+static RenderTarget s_zonly[ZONLY_MAX];
+
+static int is_zonly(const RenderTarget *rt)
+{
+    return rt >= s_zonly && rt < s_zonly + ZONLY_MAX;
+}
+
+static void zonly_free(RenderTarget *z)
+{
+    if (s_enc_rt == z)
+        end_encoder();
+    [z->tex release];
+    memset(z, 0, sizeof *z);
+}
+
+static RenderTarget *zonly_surface(uint32_t w, uint32_t h)
+{
+    const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
+    const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+    unsigned n;
+    RenderTarget *z = NULL;
+    int i;
+
+    if (!v->zeta_offset || !w || !h || w > 4096 || h > 4096)
+        return NULL;
+    /* The key is the scale the surface is made at, which nv2a_host_size
+     * lowers past the texture limit: z->n holds that, never render.scale. */
+    n = nv2a_host_scale_fit(nv2a_host_render_scale(), w + 2u * nv2a_host_pad(w, h), h,
+                            METAL_MAX_DIM);
+    s_tick++;
+    for (i = 0; i < ZONLY_MAX; i++) {
+        RenderTarget *c = &s_zonly[i];
+        if (c->tex && c->w == w && c->h == h && c->n == n) {
+            z = c;
+            break;
+        }
+        if (!z || !c->tex || (z->tex && c->last_use < z->last_use))
+            z = c;
+    }
+    if (z->tex && (z->w != w || z->h != h || z->n != n))
+        zonly_free(z);
+    if (!z->tex) {
+        static int said;
+        z->pad = nv2a_host_pad(w, h);
+        z->n = nv2a_host_size(w + 2u * z->pad, h, n, METAL_MAX_DIM, &z->hw, &z->hh);
+        z->tex = rt_texture_new(z->hw, z->hh);
+        if (!z->tex) {
+            nv2a_host_target_fail("depth-only surface", z->hw, z->hh, z->n);
+            return NULL;
+        }
+        z->w = w;
+        z->h = h;
+        if (said++ < 4)
+            fprintf(stderr, LOGP "depth-only pass: zeta 0x%08X drawn %ux%u with no colour"
+                    " surface\n", v->zeta_offset, w, h);
+    }
+    z->fmt = g->format;
+    z->last_use = s_tick;
+    return z;
+}
+
 static RenderTarget *surface(void)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
@@ -778,7 +1007,9 @@ static RenderTarget *surface(void)
     unsigned n;
     int i;
 
-    if (!g->color_offset || !w || !h || w > 4096 || h > 4096)
+    if (!g->color_offset)
+        return zonly_surface(w, h);
+    if (!w || !h || w > 4096 || h > 4096)
         return NULL;
     s_tick++;
     for (i = 0; i < RT_MAX; i++) {
@@ -833,7 +1064,7 @@ static RenderTarget *surface(void)
                 continue;
             if (rt_drop_if_stale(rt, "overlap"))
                 continue;
-            rt_sync(rt, rt->pitch);
+            rt_sync(rt, rt->pitch, NV2A_WB_OVERLAP);
             if (s_retired++ < 20)
                 fprintf(stderr, LOGP "surface 0x%08X: %ux%u render target retired:"
                         " 0x%08X %ux%u overlaps it\n", rt->offset, rt->w, rt->h,
@@ -855,7 +1086,7 @@ static RenderTarget *surface(void)
          * (tex_bind) or seeds a new target from it. A target the title
          * rewrote is dropped instead (its bytes win). */
         if (!rt_drop_if_stale(free_rt, "evict")) {
-            rt_sync(free_rt, free_rt->pitch);
+            rt_sync(free_rt, free_rt->pitch, NV2A_WB_EVICT);
             if (free_rt->dirty && s_evict_lost++ < 20)
                 fprintf(stderr, LOGP "surface 0x%08X: %ux%u render target evicted for"
                         " 0x%08X with no write-back (pitch %u), its pixels lost\n",
@@ -867,8 +1098,10 @@ static RenderTarget *surface(void)
     pad = nv2a_host_pad(w, h);
     n = nv2a_host_size(w + 2u * pad, h, nv2a_host_render_scale(), METAL_MAX_DIM, &hw, &hh);
     free_rt->tex = rt_texture_new(hw, hh);
-    if (!free_rt->tex)
+    if (!free_rt->tex) {
+        nv2a_host_target_fail("render target", hw, hh, n);
         return NULL;
+    }
     free_rt->offset = g->color_offset;
     free_rt->addr = nv2a_pb_dma_resolve(g->color_offset);
     free_rt->w = w;
@@ -948,7 +1181,9 @@ static void metal_on_clear(uint32_t param)
         c[2] = (double)(argb & 0xFF) / 255.0;
         c[3] = (double)(argb >> 24) / 255.0;
         s_clears++;
+        nv2a_census_event(NV2A_EV_CLEAR);
         if (b[0] == 0 && b[1] == 0 && b[2] == rt->w && b[3] == rt->h) {
+            rt->squeeze = 0.0f;   /* no squeezed frame left (nv2a_rt_squeeze_mark) */
             begin_encoder(rt, 1, c);
             return;
         }
@@ -956,6 +1191,7 @@ static void metal_on_clear(uint32_t param)
             begin_encoder(rt, 0, NULL);
         pso = clear_pso(s_enc_dt ? 1 : 0);
         if (!pso) {
+            rt->squeeze = 0.0f;   /* cleared whole, as above */
             begin_encoder(rt, 1, c);
             return;
         }
@@ -1019,6 +1255,7 @@ static void metal_on_zclear(uint32_t param)
                    v->zclear & 0xFFu);
         if (param & 1u)
             s_zclears++;
+        nv2a_census_event(NV2A_EV_CLEAR);
     }
 }
 
@@ -1035,7 +1272,8 @@ static int fetch(const struct nv2a_pb_draw *d, const VertexAttr *a,
     out[3] = 1.0f;
     if (d->inline_data) {
         size_t at = (size_t)a->offset + (size_t)index * a->stride;
-        if (at + 4 > d->inline_bytes)
+        uint32_t comp;
+        if (at + nv2a_vtx_bytes(a->type, a->size, &comp) > d->inline_bytes)
             return 0;
         p = (const uint8_t *)d->inline_buf + at;
     } else {
@@ -1108,7 +1346,8 @@ typedef struct {
 static struct { PsoKey k; id<MTLRenderPipelineState> pso; } s_pso[PSO_MAX];
 static int s_pso_n, s_pso_last;
 
-static id<MTLRenderPipelineState> pipeline(id<MTLFunction> vs, id<MTLFunction> fs)
+/* `masked`: every colour write off (the depth-only target, s_zonly). */
+static id<MTLRenderPipelineState> pipeline(id<MTLFunction> vs, id<MTLFunction> fs, int masked)
 {
     const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
     MTLRenderPipelineDescriptor *pd;
@@ -1125,7 +1364,7 @@ static id<MTLRenderPipelineState> pipeline(id<MTLFunction> vs, id<MTLFunction> f
     key[0] = g->blend_enable ? 1 : 0;
     key[1] = key[0] ? g->blend_sfactor : 0;
     key[2] = key[0] ? g->blend_dfactor : 0;
-    key[3] = g->color_keep;             /* SET_COLOR_MASK, inverted */
+    key[3] = masked ? 0xFFFFFFFFu : g->color_keep;   /* SET_COLOR_MASK, inverted */
     key[4] = key[0] ? (uint32_t)blend_op(g->blend_equation) : 0;
     key[5] = s_enc_dt ? 1 : 0;          /* the open pass has a depth buffer */
     if (s_pso_last < s_pso_n && !memcmp(&s_pso[s_pso_last].k, &pk, sizeof pk))
@@ -1208,32 +1447,46 @@ typedef struct {
     uint32_t       offset, color, width, height, pitch, palette, levels;
     int            cube;        /* six faces in a cube texture (nv2a_stage_cube_bind) */
     uint32_t       bytes;       /* nv2a_tex_extent, for tex_cache_stale */
-    uint32_t       gen, used;
+    uint32_t       gen;
+    uint64_t       used;        /* s_tc_clock at its last bind (nv2a_tex_cache_older) */
     uint32_t       pack_gen;    /* nv2a_tex_pack_gen() it was uploaded under */
     /* What the sampler follows (nv2a_stage_lod): the entry's scale over the
      * guest texture, and its chain. 1 and the guest's levels for guest texels. */
     uint32_t       pack_scale, pack_levels;
+    /* The entry is marked XRTP_FLAG_MIP_BLEND (nv2a_stage_lod's blend). */
+    int            pack_blend;
+    /* The pack entry it holds is marked XRTP_FLAG_DETILE_HEX: kept whatever
+     * textures.detile says, so the menu's toggle needs no re-upload. */
+    int            pack_detile;
+    /* The signed channels it was bound for (s_tex_sgn), in the key: the
+     * same texels bound unsigned are another entry. `biased`: they went up
+     * biased (nv2a_tex_signed_bias); a pack entry's never do. */
+    int            sgn, biased;
     uint64_t       hash;
     int            live;
     id<MTLTexture> tex;
 } TexEntry;
+/* A 32-bit used wraps within hours of play (NV2A_TEX_CACHE_MIN), which the
+ * ctest cannot see. */
+_Static_assert(sizeof(((TexEntry *)0)->used) == 8, "TexEntry.used must be 64-bit");
 
 static TexEntry       s_tc[TEX_CACHE];
+/* Key hash -> entry + 1, checked before the scan (nv2a_tex_cache_slot), as
+ * D3D11's s_tc_hint. */
+static uint16_t       s_tc_hint[NV2A_TEX_CACHE_HINTS];
 
-/* Entries in use: RECOMP_DEBUG=tex_cache=n, 1..TEX_CACHE. Default 256, this
- * backend's value since its first frames (D3D11 uses 512); neither has been
- * measured against the other. */
+/* Entries in use: RECOMP_DEBUG=tex_cache=n, NV2A_TEX_CACHE_MIN..TEX_CACHE
+ * (nv2a_tex_cache_entries). Default 256, this backend's value since its
+ * first frames (D3D11 uses 512); neither has been measured against the
+ * other. */
 static uint32_t tex_cache_n(void)
 {
     static long n = -1;
-    if (n < 0) {
-        n = recomp_env_int(RENV_TEX_CACHE, 256);
-        if (n < 1) n = 1;
-        if (n > TEX_CACHE) n = TEX_CACHE;
-    }
+    if (n < 0)
+        n = nv2a_tex_cache_entries(recomp_env_int(RENV_TEX_CACHE, 256), TEX_CACHE);
     return (uint32_t)n;
 }
-static uint32_t       s_tc_clock;
+static uint64_t       s_tc_clock;
 
 /* A write-back just rewrote guest [addr, addr + bytes): the cache entries over
  * it rehash at their next bind even inside this flip. tex_bind hashes a
@@ -1427,8 +1680,16 @@ static id<MTLTexture> tex_make_cube(uint32_t size, uint32_t levels, const uint32
  * refuses a texture of the entry's size, the guest texels go up instead:
  * the pack only ever adds detail, never a black texture. */
 static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube);
-/* What the last tex_upload left (TexEntry.pack_scale, .pack_levels). */
+/* What the last tex_upload left (TexEntry.pack_scale, .pack_levels,
+ * .pack_blend, .pack_detile). */
 static uint32_t s_up_scale, s_up_levels;
+static int      s_up_blend, s_up_detile, s_up_biased;
+/* The signed channels (nv2a_tex_filter_signed) the next tex_bind uploads
+ * biased: the stage's, set by the draw's stage loop for a combiner shader,
+ * whose key says how to read them back; 0 for fs_basic and everything
+ * else. With NV2A_TEX_YUV_RAW the stage's YUV texels go up raw for a
+ * CRYCB_TO_RGB combiner shader (nv2a_ps_yuv_key). */
+static int      s_tex_sgn;
 
 static id<MTLTexture> tex_upload(const Stage *t, uint64_t hash, int cube)
 {
@@ -1457,18 +1718,29 @@ static int tex_decode_guest(const Stage *t, uint32_t faces)
     }
     if (t->color == NV2A_TEX_P8)
         pal = (const uint32_t *)(mem + t->palette);
+    if (s_tex_sgn & NV2A_TEX_YUV_RAW) {   /* YUV is linear 2D: one face */
+        nv2a_tex_decode_yuv_raw(mem + t->offset, t->color, t->width, t->height, t->pitch,
+                                s_texels);
+        nv2a_census_tex(t->color, (uint64_t)n * 4u);
+        return 1;
+    }
     for (f = 0; f < faces; f++)
         nv2a_tex_decode(mem + t->offset + f * stride, t->color, t->width, t->height, t->pitch,
                         t->levels, pal, pal ? t->pal_len : 0, s_texels + n * f);
+    nv2a_census_tex(t->color, (uint64_t)n * faces * 4u);
     return 1;
 }
 
 static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube)
 {
     id<MTLTexture> tex = nil;
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
 
     s_up_scale = 1;
     s_up_levels = t->levels;
+    s_up_blend = 0;
+    s_up_detile = 0;
+    s_up_biased = 0;
     if (cube) {
         /* No pack entry is a cube map: the six faces go up from the guest.
          * tex_dump writes face 0, the first texels decoded. */
@@ -1476,28 +1748,68 @@ static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube)
             return nil;
         if (nv2a_tex_dump_on())
             nv2a_tex_dump_upload(t, hash, s_texels);
+        nv2a_tex_signed_bias(s_texels, nv2a_tex_texels(t->width, t->height, t->levels) * 6,
+                             s_tex_sgn & 0xF);
         if (!(tex = tex_make_cube(t->width, t->levels, s_texels)))
             return nil;
+        s_up_biased = (s_tex_sgn & 0xF) != 0;
         s_tex_uploads++;
         nv2a_stats_add(NV2A_STAT_TEX_UPLOADS, 1);
         return tex;
     }
-    if (nv2a_tex_pack_count()) {
-        struct nv2a_tex_pack_entry *pe = nv2a_tex_pack_find(hash, t->width, t->height);
+    /* A provider's host image (nv2a_host_image.h: a texture the game
+     * writes as it runs, drawn at the render scale) comes before the pack,
+     * whose entries cannot key such a texture. A size the device refuses
+     * falls through to the pack and then the guest, as on D3D11.
+     * RECOMP_DEBUG=tex_dump writes the guest's texels, as under a pack
+     * hit. */
+    if (nv2a_host_image_count() && !(s_tex_sgn & NV2A_TEX_YUV_RAW)) {
+        struct nv2a_host_image hi;
+        if (nv2a_host_image_get(mem, t, hash, nv2a_host_render_scale(), &hi)
+                && (tex = tex_make(hi.width, hi.height, 1, hi.texels, 0))) {
+            s_up_scale = nv2a_stage_pack_scale(t->width, hi.width);
+            s_up_levels = 1;
+            if (nv2a_tex_dump_on())
+                nv2a_stage_dump_upload(mem, t, hash, nv2a_tex_dump_wants(t, hash)
+                                                     && tex_decode_guest(t, 1) ? s_texels : NULL);
+            s_tex_uploads++;
+            nv2a_stats_add(NV2A_STAT_TEX_UPLOADS, 1);
+            return tex;
+        }
+    }
+    /* A pack entry holds RGB: a stage bound raw YUV goes up from the
+     * guest. */
+    if (nv2a_tex_pack_count() && !(s_tex_sgn & NV2A_TEX_YUV_RAW)) {
+        /* The exact entry, else a P8 plane's recolour entry under the
+         * palette bound now. */
+        struct nv2a_tex_pack_entry *pe = nv2a_stage_pack_find(mem, t, hash);
         const uint32_t *src = NULL;
-        if (pe && pe->bc && !s_bc) {
+        /* ASTC entries (pack v7) are for the GLES phones; Apple GPUs have
+         * ASTC too, but this backend does not upload it yet. */
+        if (pe && pe->bc == XRTP_BC_ASTC) {
+            static int said;
+            if (!said++)
+                fprintf(stderr, LOGP "textures.pack: ASTC entries go up from the guest on"
+                                     " Metal\n");
+        } else if (pe && pe->bc && !s_bc) {
             static int said;
             if (!said++)
                 fprintf(stderr, LOGP "textures.pack: this GPU has no BC textures; BC1 and BC3"
                                      " entries go up from the guest\n");
         } else if (pe) {
-            src = nv2a_tex_pack_texels(pe);
+            src = nv2a_stage_pack_texels(mem, t, pe);
         }
         if (src)
             tex = tex_make(pe->width, pe->height, pe->levels, src, pe->bc);
         if (tex) {
             s_up_scale = nv2a_stage_pack_scale(t->width, pe->width);
             s_up_levels = pe->levels;
+            s_up_blend = (pe->flags & XRTP_FLAG_MIP_BLEND) != 0;
+            s_up_detile = (pe->flags & XRTP_FLAG_DETILE_HEX) != 0;
+            nv2a_tex_pack_release(pe);
+        } else if (src && (pe->flags & XRTP_FLAG_RECOLOUR)) {
+            /* Refused: the recolour output buffer is done with all the
+             * same, and past its threshold release frees it. */
             nv2a_tex_pack_release(pe);
         }
         /* A refused entry is a miss too, tagged so in the trace. */
@@ -1506,21 +1818,125 @@ static id<MTLTexture> tex_upload_body(const Stage *t, uint64_t hash, int cube)
         /* RECOMP_DEBUG=tex_dump writes the guest's texels, never the
          * pack's: under a hit they are decoded for it alone, once. */
         else if (nv2a_tex_dump_on())
-            nv2a_tex_dump_upload(t, hash, nv2a_tex_dump_wants(t, hash)
-                                          && tex_decode_guest(t, 1) ? s_texels : NULL);
+            nv2a_stage_dump_upload(mem, t, hash, nv2a_tex_dump_wants(t, hash)
+                                                 && tex_decode_guest(t, 1) ? s_texels : NULL);
     }
     if (!tex) {
         if (!tex_decode_guest(t, 1))
             return nil;
-        if (nv2a_tex_dump_on())
-            nv2a_tex_dump_upload(t, hash, s_texels);
+        /* tex_dump writes RGB texels: never a raw YUV upload's. */
+        if (nv2a_tex_dump_on() && !(s_tex_sgn & NV2A_TEX_YUV_RAW))
+            nv2a_stage_dump_upload(mem, t, hash, s_texels);
+        nv2a_tex_signed_bias(s_texels, nv2a_tex_texels(t->width, t->height, t->levels),
+                             s_tex_sgn & 0xF);
         tex = tex_make(t->width, t->height, t->levels, s_texels, 0);
         if (!tex)
             return nil;
+        s_up_biased = (s_tex_sgn & 0xF) != 0;
     }
     s_tex_uploads++;
     nv2a_stats_add(NV2A_STAT_TEX_UPLOADS, 1);
     return tex;
+}
+
+/* ---- depth textures, the bind (the buffers: depth_readable above) ---- */
+
+static id<MTLTexture> depth_far(void)
+{
+    static int said;
+    MTLTextureDescriptor *td;
+    MTLRenderPassDescriptor *rp;
+    id<MTLRenderCommandEncoder> e;
+
+    if (s_depth_far)
+        return s_depth_far;
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                            width:1 height:1 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    s_depth_far = [s_dev newTextureWithDescriptor:td];
+    if (!s_depth_far) {
+        if (!said++)
+            fprintf(stderr, LOGP "far-plane depth texture could not be made: the draws reading"
+                    " it are skipped\n");
+        return nil;
+    }
+    /* Cleared to the far plane by an empty pass. */
+    end_encoder();
+    ensure_cmd();
+    rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.depthAttachment.texture = s_depth_far;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+    rp.depthAttachment.clearDepth = 1.0;
+    rp.stencilAttachment.texture = s_depth_far;
+    rp.stencilAttachment.loadAction = MTLLoadActionClear;
+    rp.stencilAttachment.storeAction = MTLStoreActionStore;
+    rp.stencilAttachment.clearStencil = 0;
+    e = [s_cmd renderCommandEncoderWithDescriptor:rp];
+    [e endEncoding];
+    return s_depth_far;
+}
+
+/* The texture a shadow-map stage t samples (nil: nothing to bind, the
+ * draw is skipped), the buffer's guest size for nv2a_ps_consts_rt (the
+ * texture's own when it reads the far plane) and the buffer's hor+ pad (0
+ * for the far plane), so the stage reads its guest columns
+ * (nv2a_rt_guest_read). */
+static id<MTLTexture> depth_texture(const Stage *t, uint32_t *w, uint32_t *h, uint32_t *pad)
+{
+    const struct nv2a_pb_gpu *g = nv2a_pb_gpu_state();
+    const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+    DepthTarget *d = NULL;
+    int i;
+
+    *w = t->width;
+    *h = t->height;
+    *pad = 0;
+    s_depth_tex_seen = 1;
+    /* The zeta's latest buffer: an older one at another size may still sit
+     * in s_dt. */
+    for (i = 0; i < DT_MAX; i++) {
+        DepthTarget *c = &s_dt[i];
+        if (c->tex && !((c->zeta ^ t->offset) & 0x07FFFFFFu) && (!d || c->last_use > d->last_use))
+            d = c;
+    }
+    if (!d) {
+        static int said;
+        if (said++ < 4)
+            fprintf(stderr, LOGP "depth texture 0x%08X (%ux%u, %u-bit) has no depth buffer:"
+                    " read as the far plane\n", t->offset, t->width, t->height,
+                    nv2a_tex_depth_bits(t->color));
+        return depth_far();
+    }
+    if (!((d->zeta ^ v->zeta_offset) & 0x07FFFFFFu)
+            && (v->depth_enable || (v->stencil_enable && ((g->format >> 4) & 0xF) == 2))) {
+        static int said;
+        if (said++ < 4)
+            fprintf(stderr, LOGP "depth texture 0x%08X is the buffer of the pass drawing it:"
+                    " read as the far plane\n", t->offset);
+        return depth_far();
+    }
+    if (!depth_readable(d))
+        return depth_far();
+    {
+        /* Once per texture: the maps a title reads. */
+        static uint32_t said[8];
+        static int n_said;
+        for (i = 0; i < n_said && said[i] != t->offset; i++)
+            ;
+        if (i == n_said && n_said < 8) {
+            said[n_said++] = t->offset;
+            fprintf(stderr, LOGP "depth texture 0x%08X (%ux%u, %u-bit): zeta 0x%08X's %ux%u"
+                    " depth buffer bound, shadow compare %u\n", t->offset, t->width,
+                    t->height, nv2a_tex_depth_bits(t->color), d->zeta, d->w, d->h,
+                    v->shadow_func);
+        }
+    }
+    *w = d->w;
+    *h = d->h;
+    *pad = d->pad;
+    return d->tex;
 }
 
 /* The entry tex_bind's last texture came from (NULL for magenta or black). */
@@ -1586,7 +2002,7 @@ static id<MTLTexture> tex_bind_body(const Stage *t, int cube)
                             rt->offset, rt->w, rt->h, rt->pitch * rt->h, t->offset,
                             t->color, t->width, t->height, bytes,
                             (unsigned long long)s_presents);
-                rt_sync(rt, rt->pitch);
+                rt_sync(rt, rt->pitch, NV2A_WB_DECODE);
             }
         }
     }
@@ -1603,16 +2019,26 @@ static id<MTLTexture> tex_bind_body(const Stage *t, int cube)
         return s_magenta;
     }
     uint32_t n = tex_cache_n();
-    for (i = 0; i < n; i++) {
+    uint32_t slot = nv2a_tex_cache_slot(t->offset, t->color, t->width, t->height, t->pitch,
+                                        t->palette, t->levels, cube);
+    if (memo_on() && s_tc_hint[slot]) {
+        TexEntry *c = &s_tc[s_tc_hint[slot] - 1];
+        if (c->live && c->offset == t->offset && c->color == t->color
+                && c->width == t->width && c->height == t->height
+                && c->pitch == t->pitch && c->palette == t->palette
+                && c->levels == t->levels && c->cube == cube && c->sgn == s_tex_sgn)
+            e = c;
+    }
+    for (i = 0; !e && i < n; i++) {
         TexEntry *c = &s_tc[i];
         if (c->live && c->offset == t->offset && c->color == t->color
                 && c->width == t->width && c->height == t->height
                 && c->pitch == t->pitch && c->palette == t->palette
-                && c->levels == t->levels && c->cube == cube) {
+                && c->levels == t->levels && c->cube == cube && c->sgn == s_tex_sgn) {
             e = c;
             break;
         }
-        if (!c->live || (victim->live && c->used < victim->used))
+        if (nv2a_tex_cache_older(c->live, c->used, victim->live, victim->used))
             victim = c;
     }
     if (e) {
@@ -1634,6 +2060,9 @@ static id<MTLTexture> tex_bind_body(const Stage *t, int cube)
                 e->pack_gen = pg;
                 e->pack_scale = s_up_scale;
                 e->pack_levels = s_up_levels;
+                e->pack_blend = s_up_blend;
+                e->pack_detile = s_up_detile;
+                e->biased = s_up_biased;
                 [e->tex release];
                 e->tex = nt;
             }
@@ -1656,16 +2085,21 @@ static id<MTLTexture> tex_bind_body(const Stage *t, int cube)
         e->palette = t->palette;
         e->levels = t->levels;
         e->cube = cube;
+        e->sgn = s_tex_sgn;
+        e->biased = s_up_biased;
         e->bytes = bytes;
         e->gen = g->flips;
         e->hash = h;
         e->pack_gen = nv2a_tex_pack_gen();
         e->pack_scale = s_up_scale;
         e->pack_levels = s_up_levels;
+        e->pack_blend = s_up_blend;
+        e->pack_detile = s_up_detile;
         e->tex = nt;
         e->live = 1;
     }
     e->used = ++s_tc_clock;
+    s_tc_hint[slot] = (uint16_t)(e - s_tc + 1);
     s_tex_last = e;
     return e->tex;
 }
@@ -1712,18 +2146,25 @@ static int border_colour(uint32_t argb)
 #define filter_mip    nv2a_tex_filter_mip
 #define lod_bias      nv2a_tex_lod_bias
 
-/* What each stage's bind took from its cache entry, by value: a later
- * stage's bind in the same draw can evict the entry at a small tex_cache.
- * The sampler's scale and chain, and the texel hash (0: no cache entry). */
-static uint32_t s_stage_pack[4][2];
+/* What each stage's bind took from its cache entry, by value. The
+ * NV2A_TEX_CACHE_MIN floor keeps a draw's binds from evicting each other's
+ * entries, so the copy is only a safety net against a later change to
+ * that. The sampler's scale, chain and blend mark, and the texel hash
+ * (0: no cache entry). */
+static uint32_t s_stage_pack[4][3];
 static uint64_t s_stage_hash[4];
+/* The bound entry is marked detile (TexEntry.pack_detile); 0 for anything
+ * else. */
+static int      s_stage_detile[4];
 
 static void stage_from_cache(int k)
 {
     if (s_tex_last) {
         s_stage_pack[k][0] = s_tex_last->pack_scale;
         s_stage_pack[k][1] = s_tex_last->pack_levels;
+        s_stage_pack[k][2] = (uint32_t)s_tex_last->pack_blend;
         s_stage_hash[k] = s_tex_last->hash;
+        s_stage_detile[k] = s_tex_last->pack_detile;
     }
 }
 
@@ -1764,7 +2205,7 @@ static int mag_init(void)
 
 /* The next draw's id, and where in the frame's buffer it writes: no id in
  * the shader, the slots start at the buffer offset. */
-static void mag_draw(void)
+static void mag_draw(unsigned rs)
 {
     uint64_t hash[NV2A_TEX_MAG_STAGES];
     uint32_t scale[NV2A_TEX_MAG_STAGES];
@@ -1773,18 +2214,19 @@ static void mag_draw(void)
         hash[k] = s_stage_hash[k];
         scale[k] = s_stage_pack[k][0];
     }
-    id = nv2a_tex_mag_draw_id(s_mag[s_mag_cur].rec, &s_mag[s_mag_cur].n, hash, scale);
+    id = nv2a_tex_mag_draw_id(s_mag[s_mag_cur].rec, &s_mag[s_mag_cur].n, hash, scale, rs);
     [s_enc setFragmentBuffer:s_mag[s_mag_cur].buf
-                      offset:(NSUInteger)id * NV2A_TEX_MAG_STAGES * 4u
+                      offset:(NSUInteger)id * NV2A_TEX_MAG_SLOTS * 4u
                      atIndex:2];
 }
 
 /* A pre-transformed batch's figure: positions in surface pixels (slot 0)
  * and each stage's texcoord (slot 9 + stage), as the vertex ring holds them. */
 static void mag_pretransformed(const float *vf, unsigned nf4, const int *slot,
-                               const uint32_t *idx, uint32_t nidx)
+                               const uint32_t *idx, uint32_t nidx, unsigned rs)
 {
-    unsigned rs = nv2a_host_render_scale(), k, a;
+    unsigned k, a;
+    struct nv2a_tex_span span;
     for (k = 0; k < NV2A_TEX_MAG_STAGES; k++) {
         const Stage *t = &s_stage[k];
         int norm = nv2a_tex_size_from_format(t->color), kp = -1, kt = -1;
@@ -1797,6 +2239,7 @@ static void mag_pretransformed(const float *vf, unsigned nf4, const int *slot,
         }
         if (kp < 0 || kt < 0)
             continue;
+        nv2a_tex_span_begin(&span);
         /* A few triangles of each: a 2D batch's pieces share their scale. */
         for (i = 0; s_stage_hash[k] && i + 3 <= nidx && i < 3u * 64u; i += 3) {
             float xy[3][2], uv[3][2];
@@ -1811,11 +2254,13 @@ static void mag_pretransformed(const float *vf, unsigned nf4, const int *slot,
                     uv[c][0] *= (float)t->width;
                     uv[c][1] *= (float)t->height;
                 }
+                nv2a_tex_span_take(&span, uv[c], t->width, t->height);
             }
             nv2a_tex_mag_note(s_stage_hash[k], nv2a_tex_mag_triangle((const float (*)[2])xy,
                                                                      (const float (*)[2])uv) * rs,
                               rs);
         }
+        nv2a_tex_span_end(&span, s_stage_hash[k]);
     }
 }
 
@@ -1854,11 +2299,21 @@ static void mag_flip(void)
 static struct { uint64_t key; id<MTLSamplerState> s; } s_smp[SMP_MAX];
 static int s_smp_n;
 
-/* scale, entry_levels: the bound cache entry's (TexEntry.pack_scale,
- * .pack_levels), 1 and 1 for a render target or a black or magenta one: a
- * pack entry moves the clamps (nv2a_stage_lod). */
+/* The blend_bias of nv2a_stage_lod, read once. */
+static float blend_bias(void)
+{
+    static float b = 1e9f;
+    if (b > 1e8f)
+        b = nv2a_stage_blend_bias(recomp_env(RENV_PACK_MIP_BIAS));
+    return b;
+}
+
+/* scale, entry_levels, blend: the bound cache entry's (TexEntry.pack_scale,
+ * .pack_levels, .pack_blend), 1, 1 and 0 for a render target or a black or
+ * magenta one: a pack entry moves the clamps (nv2a_stage_lod). The LOD bias
+ * is the shader's (MsPsConsts.tex_bias, stage_bias). */
 static id<MTLSamplerState> sampler(const Stage *t, int bump_source, uint32_t scale,
-                                   uint32_t entry_levels)
+                                   uint32_t entry_levels, int blend)
 {
     static int point = -1;
     MTLSamplerDescriptor *sd;
@@ -1869,21 +2324,24 @@ static id<MTLSamplerState> sampler(const Stage *t, int bump_source, uint32_t sca
     uint64_t key;
     int bc = 0;
     struct nv2a_stage_lod lod;
+    /* A shadow-map stage compares (sample_compare) with this function. */
+    int cmp = s_stage_cmp[t - s_stage];
 
     if (point < 0)
         point = recomp_env(RENV_METAL_POINT) != NULL;
-    if (u == NV2A_ADDR_BORDER || v == NV2A_ADDR_BORDER)
+    if (s_border && (u == NV2A_ADDR_BORDER || v == NV2A_ADDR_BORDER))
         bc = border_colour(t->border);
     mn = !point && filter_linear(t->filter, 0);
     mg = !point && filter_linear(t->filter, 1);
     guest_mip = t->levels > 1 ? filter_mip(t->filter) : 0;
-    lod = nv2a_stage_lod(guest_mip, t->lod_min, t->lod_max, scale, entry_levels);
+    lod = nv2a_stage_lod(guest_mip, t->lod_min, t->lod_max, scale, entry_levels, blend,
+                         blend_bias());
     mip = lod.mip;
     /* render.aniso, on the D3D11 sampler's rule (nv2a_stage_aniso) and key
      * bit: a bump source in one draw and plain in the next gets its own. */
     an = nv2a_stage_aniso(t, guest_mip, mn, bump_source);
     key = u | v << 4 | (uint64_t)mn << 8 | (uint64_t)mg << 9 | (uint64_t)mip << 10
-        | (uint64_t)an << 35 | (uint64_t)bc << 40 | lod.key;
+        | (uint64_t)an << 35 | (uint64_t)bc << 40 | lod.key | (uint64_t)cmp << 52;
     if (guest_mip)
         key |= (uint64_t)t->lod_min << 25 | (uint64_t)t->lod_max << 29;
     for (i = 0; i < s_smp_n; i++)
@@ -1908,6 +2366,11 @@ static id<MTLSamplerState> sampler(const Stage *t, int bump_source, uint32_t sca
         sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.mipFilter = MTLSamplerMipFilterLinear;
         sd.maxAnisotropy = an;
+    }
+    if (cmp) {
+        sd.compareFunction = (MTLCompareFunction)(MTLCompareFunctionNever + (cmp - 1));
+        sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sd.maxAnisotropy = 1;
     }
     st = [s_dev newSamplerStateWithDescriptor:sd];
     [sd release];
@@ -2123,7 +2586,42 @@ static int s_fs_w;
  * D3D11, in the same terms. */
 static int s_fs_mag;
 
+/* textures.detile: the stages of this batch that sample hex-tiled, as the
+ * D3D11 detile_mask; non-zero selects the hex variant, whose flags go in
+ * fragment buffer 3 (nv2a_hex_tile.h). */
+static unsigned s_fs_hex;
+
+/* The stages with signed channels whose texture is the stock bytes, not
+ * biased (a render target, a pack entry, a fallback): their remap is the
+ * point-sampled one. 0 at the first pick, which assumes every signed stage
+ * biased; the stage loop sets it and the pick is made again. */
+static unsigned s_fs_sraw;
+/* The CRYCB_TO_RGB stages (nv2a_ps_yuv_key) not bound raw: a render target
+ * or a cube map holds RGB, so the draw takes no nv2a_csc for them. 0 at the
+ * first pick, as s_fs_sraw; the stage loop sets it and the pick is made
+ * again (D3D11 builds its yraw from the bound entries). */
+static unsigned s_fs_ycvt;
+
+static unsigned detile_mask(const RenderTarget *const srcs[4], const struct nv2a_ps_consts *pc)
+{
+    unsigned mask = 0;
+    int k;
+    if (!nv2a_host_opts()->detile || !nv2a_tex_pack_detile_count() || !s_fs_comb)
+        return 0;
+    for (k = 0; k < 4; k++)
+        if (s_stage_detile[k] && !srcs[k]
+            && !nv2a_stage_cube_bind(&s_stage[k], nv2a_stage_ps_mode(&s_stage[k], k))
+            && nv2a_hex_wrap_ok(s_stage[k].addr_u, s_stage[k].addr_v)
+            && pc->tex_scale[k][2] == 0.0f && pc->tex_scale[k][3] == 0.0f)
+            mask |= 1u << k;
+    return mask;
+}
+
 static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w);
+/* RECOMP_TRACE=pb_census: the last combiner key fs_select_body built, and
+ * whether the batch takes it (0: the basic shader). */
+static uint32_t s_census_key[39];
+static int      s_census_rc;
 
 /* The fragment function for the batch: its register combiners when they
  * are programmed (v->rc_set and a stage count), else fs_basic. As the D3D11
@@ -2141,48 +2639,31 @@ static id<MTLFunction> fs_select(const struct nv2a_pb_vsh *v, int w)
 static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
 {
     static char msl[65536];
-    static struct { int valid; uint32_t r[38]; id<MTLFunction> fn; } memo;
+    static struct { int valid; uint32_t r[39]; id<MTLFunction> fn; } memo;
     NV2ACombinerState st;
-    uint32_t key[38], modes = 0, inputs = 0, hash;
+    uint32_t key[NV2A_PS_KEY_WORDS], hash;
+    struct nv2a_ps_key_var var;
     FsEntry *e = NULL;
     char what[32];
     int n;
 
+    s_census_rc = 0;
     if (!(v->rc_set && (v->rc_ctl & 0xFF)))
         return fs_basic();
-    nv2a_ps_stage_key(s_stage, v->other_stage_input, v->dot_rgbmapping, &modes, &inputs);
-    memcpy(key, v->rc_cicw, 32);
-    memcpy(key + 8, v->rc_aicw, 32);
-    memcpy(key + 16, v->rc_cocw, 32);
-    memcpy(key + 24, v->rc_aocw, 32);
-    key[32] = v->rc_ctl;
-    key[33] = v->rc_fcw0;
-    key[34] = v->rc_fcw1;
-    key[35] = modes;
-    /* render.scale changes at run time: each scale class has its own text */
-    key[36] = (nv2a_host_render_scale() > 1) | (nv2a_host_opts()->aspect_w ? 2u : 0u)
-            | (nv2a_snap_2d_on(nv2a_host_render_scale()) ? 4u : 0u)
-            | (w ? 8u : 0u)    /* W-buffered: the w_depth variant */
-            | (s_fs_mag ? 16u : 0u);   /* the trace's variant */
-    key[37] = inputs;
+    var.w = w;
+    var.mag = s_fs_mag;
+    var.hex = s_fs_hex != 0;
+    var.yraw = (nv2a_ps_yuv_key(s_stage, v->control0) & ~s_fs_ycvt) != 0;
+    var.sraw = s_fs_sraw;
+    nv2a_ps_key_build(key, v, s_stage, &var);
+    if (nv2a_census_on) {
+        memcpy(s_census_key, key, sizeof key);
+        s_census_rc = 1;
+    }
     if (memo.valid && !memcmp(memo.r, key, sizeof key))
         return memo.fn;
 
-    memset(&st, 0, sizeof st);
-    d3d8_combiners_from_regs(v->rc_cicw, v->rc_aicw, v->rc_cocw, v->rc_aocw,
-                             v->rc_ctl, v->rc_fcw0, v->rc_fcw1, modes, &st);
-    st.fog_input = 1;   /* FOG.a is the interpolated vertex fog factor */
-    st.rect_snap = (int)(key[36] & 1u);   /* nv2a_snap_uv; in the hash via st */
-    st.rt_offset = (int)(key[36] >> 1 & 1u);   /* hor+: tex_scale.w, nv2a_aspect_place */
-    st.snap_2d = (int)(key[36] >> 2 & 1u);     /* render.snap_2d: nv2a_snap_uv2d */
-    st.w_depth = (int)(key[36] >> 3 & 1u);     /* Z_PERSPECTIVE: nv2a_w_depth_on */
-    st.tex_mag = (int)(key[36] >> 4 & 1u);     /* RECOMP_TRACE=tex_mag */
-    for (n = 0; n < 4; n++) {
-        st.tex_input[n] = (int)((inputs >> (4 * n)) & 0xF);
-        st.dot_map[n] = n ? (int)((inputs >> (16 + 4 * (n - 1))) & 0xF) : 0;
-        st.tex_cube[n] = (int)((inputs >> (28 + n)) & 1u);
-    }
-    st.bump_on = 1;
+    nv2a_ps_key_state(key, &st);
     hash = fnv(&st, sizeof st);
     if (!s_fs && !(s_fs = (FsEntry *)calloc(FS_MAX, sizeof *s_fs)))
         return fs_basic();
@@ -2198,6 +2679,9 @@ static id<MTLFunction> fs_select_body(const struct nv2a_pb_vsh *v, int w)
         e->hash = hash;
         e->st = st;
         e->bad = 1;
+        if (st.csc)
+            nv2a_csc_note("metal", v->control0, nv2a_ps_yuv_key(s_stage, v->control0) & ~s_fs_ycvt,
+                          v->rc_fcw0, v->rc_fcw1);
         snprintf(what, sizeof what, "combiners %08X", hash);
         if (d3d8_combiners_generate_msl(&st, msl, (int)sizeof msl) <= 0) {
             s_compile_errors++;
@@ -2282,10 +2766,90 @@ static id<MTLDepthStencilState> depth_state(int depth, int stencil)
  * The low 27 bits of the address compare, so either memory
  * window matches. The target being
  * drawn into is sampled through a copy (s_self), made by a blit between
- * passes. RECOMP_METAL_NO_RTT=1 decodes guest memory instead (A/B). */
+ * passes. RECOMP_METAL_NO_RTT=1 decodes guest memory instead (A/B).
+ *
+ * A texture that starts inside a target, at a whole number of rows down
+ * (nv2a_rt_tex_window), as the D3D11 backend's rt_window_copy: the base
+ * match finds no target, and the decode over it got the write-back's
+ * stock columns, a 4:3 picture of the frame; under hor+ the pass that
+ * samples it was centred as a movie would be, the effect over the 4:3
+ * columns alone. The batch gets a copy of that rectangle of the
+ * target instead (s_win), at host scale, the texture's size, with the
+ * target's pads when the window spans its width (nv2a_rt_window_pad), as
+ * s_self has them, so the pass is a post pass over the padded frame.
+ * Breakdown's post pass reads its 640x480 frame 16 rows down as 640x448. */
 static RenderTarget s_self;   /* tex, w, h: the copy; offset: whose */
+static RenderTarget s_win;    /* tex, w, h, pad: the window copy; offset: the texture's */
+static uint64_t     s_win_copies;
 
 static int aspect_trace(void);
+
+static RenderTarget *rt_window_copy(RenderTarget *rt, const Stage *t, uint32_t x, uint32_t y)
+{
+    uint32_t n = rt->n ? rt->n : 1u;
+    uint32_t pad = nv2a_rt_window_pad(x, t->width, rt->w, rt->pad);
+    uint32_t hw = (t->width + 2u * pad) * n, hh = t->height * n;
+
+    if (!s_win.tex || s_win.w != t->width || s_win.h != t->height || s_win.hw != hw
+            || s_win.hh != hh || [s_win.tex pixelFormat] != [rt->tex pixelFormat]) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:[rt->tex pixelFormat]
+                                         width:hw height:hh mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        [s_win.tex release];
+        s_win.tex = [s_dev newTextureWithDescriptor:td];
+        if (!s_win.tex)
+            return NULL;
+        s_win.w = t->width;
+        s_win.h = t->height;
+        s_win.hw = hw;
+        s_win.hh = hh;
+    }
+    /* The window's columns, with the target's hor+ pads when the copy
+     * keeps them (a frame-wide window) and past them when not. A copy, not
+     * a read, so the target being drawn into serves too, between passes. */
+    {
+        id<MTLBlitCommandEncoder> b;
+        end_encoder();
+        ensure_cmd();
+        b = [s_cmd blitCommandEncoder];
+        [b copyFromTexture:rt->tex
+                     sourceSlice:0
+                     sourceLevel:0
+                    sourceOrigin:MTLOriginMake((rt->pad + x - pad) * n, y * n, 0)
+                      sourceSize:MTLSizeMake(hw, hh, 1)
+                       toTexture:s_win.tex
+                destinationSlice:0
+                destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+    }
+    s_win.offset = t->offset;
+    s_win.addr = rt->addr + y * rt->pitch;
+    s_win.pad = pad;
+    s_win.squeeze = nv2a_rt_window_squeeze(x, t->width, rt->w, rt->squeeze);
+    s_win.n = n;
+    s_win.pitch = rt->pitch;
+    s_win.fmt = rt->fmt;
+    /* A padded copy is a frame copy made this flip, as a blit's is: a
+     * centred 2D batch that reads it where it lies is a lens effect over
+     * the frame and is stretched with it (nv2a_aspect_place_copy).
+     * Breakdown's post pass also reads the frame's own window through a
+     * 16-column strip, which no single triangle of spans. */
+    s_win.copy = pad != 0;
+    s_win.copy_flip = (uint32_t)s_presents;
+    s_win_copies++;
+    nv2a_census_event(NV2A_EV_WIN_COPY);
+    {
+        static int said;
+        if (!said++)
+            fprintf(stderr, LOGP "surface 0x%08X sampled %ux%u at +%u,%u (texture 0x%08X):"
+                    " bound as a copy of that window%s\n", rt->offset, t->width, t->height,
+                    x, y, t->offset, pad ? " with its hor+ pads" : "");
+    }
+    return &s_win;
+}
 
 static RenderTarget *rt_texture(const Stage *t, RenderTarget *cur)
 {
@@ -2320,8 +2884,21 @@ static RenderTarget *rt_texture(const Stage *t, RenderTarget *cur)
         }
         return rt;
     }
-    if (!self)
+    if (!self) {
+        /* No target starts at the texture: one may hold it as a window. */
+        for (i = 0; i < RT_MAX; i++) {
+            RenderTarget *rt = &s_rt[i];
+            uint32_t x, y;
+            if (!rt->tex || !nv2a_rt_tex_window(t->offset, t->color, t->pitch, t->width,
+                                                t->height, rt->addr, rt->fmt, rt->pitch, rt->w,
+                                                rt->h, &x, &y))
+                continue;
+            if (rt_drop_if_stale(rt, "bind"))
+                continue;
+            return rt_window_copy(rt, t, x, y);
+        }
         return NULL;
+    }
     /* copyFromTexture:toTexture: wants equal sizes: the source's host size. */
     if (!s_self.tex || s_self.w != self->w || s_self.h != self->h
             || s_self.hw != self->hw || s_self.hh != self->hh) {
@@ -2349,8 +2926,10 @@ static RenderTarget *rt_texture(const Stage *t, RenderTarget *cur)
     }
     s_self.offset = self->offset;
     s_self.pad = self->pad;
+    s_self.squeeze = self->squeeze;   /* a feedback pass reads it as it reads the target */
     s_self.n = self->n;
     s_self_copies++;
+    nv2a_census_event(NV2A_EV_SELF_COPY);
     {
         static int said;
         if (!said++)
@@ -2412,6 +2991,26 @@ static int aspect_copy_tracks(const RenderTarget *src, const Stage *t, unsigned 
     return ok;
 }
 
+/* RECOMP_ASPECT_TRACE: a squeeze pass (nv2a_rt_squeeze_pass), said once per
+ * target and share. */
+static void aspect_log_squeeze(uint32_t hash, const RenderTarget *rt, float f)
+{
+    static uint32_t said[16][2];
+    static unsigned n;
+    uint32_t key = (uint32_t)(f * 65536.0f);
+    unsigned i;
+    for (i = 0; i < n; i++)
+        if (said[i][0] == rt->offset && said[i][1] == key)
+            return;
+    if (n >= 16)
+        return;
+    said[n][0] = rt->offset;
+    said[n++][1] = key;
+    fprintf(stderr, LOGP "aspect: squeeze, vs %08X flip %u: target 0x%08X %ux%u holds"
+            " the wide frame, %.4f a side\n", hash, nv2a_pb_gpu_state()->flips, rt->offset,
+            rt->w, rt->h, f);
+}
+
 static void aspect_log(uint32_t hash, uint32_t count, uint32_t ntri, float lo_x,
                        float hi_x, const RenderTarget *rt, int place, int lift, int wide)
 {
@@ -2464,6 +3063,36 @@ static void aspect_log_flat(uint32_t hash, uint32_t count, float w, const Render
             rt->addr);
 }
 
+/* RECOMP_ASPECT_TRACE: each program, the first 4 times a clear quad of it
+ * matches for nv2a_aspect_fill_map (nv2a_aspect_quad_fills on a padded
+ * target, nv2a_aspect_fill_quad on an unpadded scaled one): its snapped
+ * box, the target and whether the placement took the map (D3D11's
+ * aspect_log_fill, same line). Up to 64 programs. */
+static void aspect_log_fill(uint32_t hash, uint32_t count, const float box[4],
+                            const RenderTarget *rt, int place)
+{
+    enum { SET = 64, PER = 4 };
+    static uint32_t key[SET];
+    static uint8_t seen[SET];
+    static unsigned used;
+    unsigned i;
+
+    for (i = 0; i < used && key[i] != hash; i++)
+        ;
+    if (i == used) {
+        if (used >= SET)
+            return;
+        key[used++] = hash;
+    }
+    if (seen[i] >= PER)
+        return;
+    seen[i]++;
+    fprintf(stderr, "[aspect.fill] %08X flip %llu: %u vertices box %g,%g..%g,%g on %ux%u"
+            " host %ux%u pad %u at 0x%08X: %s\n", hash, (unsigned long long)s_presents, count,
+            box[0], box[1], box[2], box[3], rt->w, rt->h, rt->hw, rt->hh, rt->pad, rt->addr,
+            nv2a_aspect_fill_applies(rt->pad, place) ? "mapped" : "kept");
+}
+
 /* RECOMP_ASPECT_TRACE: each program and target size the first time
  * nv2a_aspect_place_tex drops a guest picture: a full-width 2D pass that
  * samples a padded target and a picture, placed as a post pass, not a
@@ -2487,6 +3116,542 @@ static void aspect_log_post(uint32_t hash, const RenderTarget *rt, int place)
             rt->pad, rt->addr, names[place]);
 }
 
+/* ---- render.ao: the scene stage (nv2a_scene_ao.h) ------------------------- */
+
+/* The trigger and fit are shared with D3D11; here are the passes. Off
+ * (stock), metal_on_draw and metal_flip test s_ao_on and do nothing else. */
+static int s_ao_bad;          /* the passes failed to build: off for the run */
+static id<MTLRenderPipelineState> s_ao_pso, s_ao_mul_pso, s_ao_rep_pso;
+/* The R8 occlusion map, and the RG32F records (total occlusion, depth) of
+ * this frame's last two passes on s_ao_rec_rt, s_ao_i the newest: a top-up
+ * reads one and writes the other. */
+static id<MTLTexture> s_ao_tex, s_ao_rec[2];
+static unsigned s_ao_i;
+static const void *s_ao_rec_rt;
+/* The fallback's colours: 0 copied at the newest event
+ * nv2a_ao_snap picked below the memo, of s_ao_snap_rt; 1 the same
+ * target's at the flip. A fallback occludes where the two are close (nv2a_ao_fb_keep). */
+static id<MTLTexture> s_ao_snap[2];
+static const void *s_ao_snap_rt;
+/* The colour the last pass on s_ao_rec_rt left: a top-up gives the full
+ * map, not the ratio, where the colour moved since. */
+static id<MTLTexture> s_ao_left;
+static id<MTLCommandBuffer> s_ao_cmd;   /* ao trace: the last passes' own buffer */
+static uint64_t s_ao_runs, s_ao_skips, s_ao_gpu_ns, s_ao_gpu_n;
+static int s_ao_trace = -1;
+/* ao_dump=DIR[:FROM[:N]]: N frames (default 300) from flip FROM. */
+static struct { char dir[480]; unsigned long from, n; int parsed, made; FILE *log; } s_ao_dump;
+
+static int ao_trace(void)
+{
+    if (s_ao_trace < 0)
+        s_ao_trace = recomp_env(RENV_AO_TRACE) != NULL;
+    return s_ao_trace;
+}
+
+static int s_ao_frames = -1;
+
+static int ao_frames(void)
+{
+    if (s_ao_frames < 0)
+        s_ao_frames = recomp_env(RENV_AO_FRAMES) != NULL;
+    return s_ao_frames;
+}
+
+static uint32_t ao_rt_id(const void *rt)
+{
+    return rt ? ((const RenderTarget *)rt)->addr : 0;
+}
+
+static int ao_dump_due(void)
+{
+    if (!s_ao_dump.parsed) {
+        const char *v = recomp_env(RENV_AO_DUMP);
+        s_ao_dump.parsed = 1;
+        nv2a_ao_dump_parse(v, s_ao_dump.dir, sizeof s_ao_dump.dir, &s_ao_dump.from,
+                           &s_ao_dump.n);
+    }
+    if (!(s_ao_dump.dir[0] && s_presents >= s_ao_dump.from
+          && s_presents < s_ao_dump.from + s_ao_dump.n))
+        return 0;
+    /* Made at the first due frame, whose draw-time pass writes first. */
+    if (!s_ao_dump.made) {
+        s_ao_dump.made = 1;
+        mkdir(s_ao_dump.dir, 0755); /* an existing one is fine */
+    }
+    return 1;
+}
+
+static int ao_build(void)
+{
+    NSError *err = nil;
+    id<MTLLibrary> lib;
+    id<MTLFunction> vs, fs, cs;
+    MTLRenderPipelineDescriptor *pd;
+    if (s_ao_pso)
+        return 1;
+    if (s_ao_bad)
+        return 0;
+    s_ao_bad = 1;
+    lib = metal_compile_library(s_dev, [NSString stringWithUTF8String:NV2A_AO_MSL], "render.ao",
+                                &err);
+    if (!lib) {
+        fprintf(stderr, LOGP "render.ao: MSL compile failed: %s; off\n",
+                err ? [[err localizedDescription] UTF8String] : "?");
+        return 0;
+    }
+    vs = [lib newFunctionWithName:@"ao_vs"];
+    fs = [lib newFunctionWithName:@"ao_fs"];
+    cs = [lib newFunctionWithName:@"ao_comp_fs"];
+    [lib release];
+    pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+    s_ao_pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    pd.fragmentFunction = cs;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG32Float; /* the record, unblended */
+    /* ao_view: the map replaces the colour, alpha kept. */
+    pd.colorAttachments[0].writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen
+                                     | MTLColorWriteMaskBlue;
+    s_ao_rep_pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    /* The occlusion multiplies the colour (dst * src); alpha is the
+     * title's (a glow or a later pass may read it), so it is not written. */
+    pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorZero;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorSourceColor;
+    s_ao_mul_pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    [pd release];
+    [vs release];
+    [fs release];
+    [cs release];
+    if (!s_ao_pso || !s_ao_rep_pso || !s_ao_mul_pso) {
+        fprintf(stderr, LOGP "render.ao: pipeline failed: %s; off\n",
+                err ? [[err localizedDescription] UTF8String] : "?");
+        [s_ao_pso release];
+        [s_ao_rep_pso release];
+        [s_ao_mul_pso release];
+        s_ao_pso = s_ao_rep_pso = s_ao_mul_pso = nil;
+        return 0;
+    }
+    s_ao_bad = 0;
+    return 1;
+}
+
+/* A shared copy of tex (rt's size), for ao_dump (written after the wait). */
+static id<MTLBuffer> ao_dump_copy(id<MTLTexture> tex, const RenderTarget *rt)
+{
+    NSUInteger bpr = (NSUInteger)rt->hw * 4u;
+    id<MTLBuffer> b = [s_dev newBufferWithLength:bpr * rt->hh options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> bl;
+    if (!b)
+        return nil;
+    ensure_cmd();
+    bl = [s_cmd blitCommandEncoder];
+    [bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake(rt->hw, rt->hh, 1) toBuffer:b destinationOffset:0
+ destinationBytesPerRow:bpr destinationBytesPerImage:bpr * rt->hh];
+    [bl endEncoding];
+    return b;
+}
+
+static void ao_dump_write(id<MTLBuffer> b, const RenderTarget *rt, const char *tag)
+{
+    char path[600];
+    FILE *f;
+    const uint8_t *p = (const uint8_t *)[b contents];
+    uint8_t *row;
+    snprintf(path, sizeof path, "%s/ao-%06llu-%s.ppm", s_ao_dump.dir,
+             (unsigned long long)s_presents, tag);
+    f = fopen(path, "wb");
+    row = (uint8_t *)malloc((size_t)rt->hw * 3u);
+    if (f && row) {
+        fprintf(f, "P6\n%u %u\n255\n", rt->hw, rt->hh);
+        for (uint32_t y = 0; y < rt->hh; y++) {
+            const uint8_t *s = p + (size_t)y * rt->hw * 4u;
+            for (uint32_t x = 0; x < rt->hw; x++) {
+                row[x * 3u] = s[x * 4u + 2u];
+                row[x * 3u + 1u] = s[x * 4u + 1u];
+                row[x * 3u + 2u] = s[x * 4u];
+            }
+            fwrite(row, 1, (size_t)rt->hw * 3u, f);
+        }
+    }
+    free(row);
+    if (f)
+        fclose(f);
+}
+
+static void ao_gpu_collect(void)
+{
+    if (s_ao_cmd && [s_ao_cmd status] >= MTLCommandBufferStatusCompleted) {
+        double t = [s_ao_cmd GPUEndTime] - [s_ao_cmd GPUStartTime];
+        if (t > 0) {
+            s_ao_gpu_ns += (uint64_t)(t * 1e9);
+            s_ao_gpu_n++;
+        }
+        [s_ao_cmd release];
+        s_ao_cmd = nil;
+    }
+}
+
+/* Copy rt's colour into *tex, made or remade at rt's size (the open pass
+ * ends; the next draw loads it again). 0 when no texture of its size could
+ * be made. */
+static int ao_copy_to(RenderTarget *rt, id<MTLTexture> *tex)
+{
+    id<MTLBlitCommandEncoder> bl;
+    if (!rt || !rt->tex)
+        return 0;
+    if (!*tex || [*tex width] != rt->hw || [*tex height] != rt->hh) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:[rt->tex pixelFormat] width:rt->hw height:rt->hh
+                                     mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        [*tex release];
+        *tex = [s_dev newTextureWithDescriptor:td];
+        if (!*tex)
+            return 0;
+    }
+    end_encoder();
+    ensure_cmd();
+    bl = [s_cmd blitCommandEncoder];
+    [bl copyFromTexture:rt->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake(rt->hw, rt->hh, 1) toTexture:*tex
+       destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [bl endEncoding];
+    return 1;
+}
+
+/* Copy rt's colour into s_ao_snap[i]. */
+static int ao_copy(RenderTarget *rt, int i)
+{
+    return ao_copy_to(rt, &s_ao_snap[i]);
+}
+
+/* Occlude rt's colour now, from its depth buffer. Between passes: the open
+ * one ends, and the next draw on rt opens one that loads the result. */
+static void ao_apply(RenderTarget *rt)
+{
+    const struct nv2a_ao_cfg *c = &s_ao_cfg;
+    DepthTarget *dt = rt ? rt->dt : NULL;
+    struct nv2a_ao_consts k;
+    MTLRenderPassDescriptor *rp;
+    id<MTLRenderCommandEncoder> e;
+    id<MTLBuffer> pre = nil, post = nil, snap = nil;
+    int dump, timed = ao_trace(), top = s_ao.fired > 1, fb = s_ao.fallback, i, flat;
+    unsigned cur;
+
+    if (!dt || !dt->readable || dt->hw != rt->hw || dt->hh != rt->hh || !ao_build())
+        return;
+    /* A fallback needs this target's copy from the event before, at its
+     * size; without one it is declined (a full pass would occlude the HUD). */
+    if (fb && (s_ao_snap_rt != rt || !s_ao_snap[0] || [s_ao_snap[0] width] != rt->hw
+               || [s_ao_snap[0] height] != rt->hh))
+        return;
+    /* A top-up continues this frame's last pass on rt. With none (it was
+     * dropped) this one is the first; with one whose record no longer fits
+     * (rt regrown since) the pixels moved under it and it is skipped, since
+     * a full pass would occlude them twice. */
+    if (top && s_ao_rec_rt != rt)
+        top = 0;
+    /* A window that held a flat draw (the HUD, a glow: nv2a_ao_flat_draw)
+     * keeps the ratio and compares no colour. */
+    flat = top && s_ao.top_flat;
+    if (top && ([s_ao_rec[0] width] != rt->hw || [s_ao_rec[0] height] != rt->hh
+                || (!c->view && !flat && (!s_ao_left || [s_ao_left width] != rt->hw
+                                          || [s_ao_left height] != rt->hh)))) {
+        s_ao_skips++;
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        id<MTLTexture> *tp = i ? &s_ao_rec[i - 1] : &s_ao_tex;
+        if (!*tp || [*tp width] != rt->hw || [*tp height] != rt->hh) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor
+                texture2DDescriptorWithPixelFormat:i ? MTLPixelFormatRG32Float
+                                                     : MTLPixelFormatR8Unorm
+                                             width:rt->hw height:rt->hh mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModePrivate;
+            [*tp release];
+            *tp = [s_dev newTextureWithDescriptor:td];
+            if (!*tp)
+                return;
+        }
+    }
+    /* The first pass writes record 0; each top-up the other one. */
+    cur = top ? s_ao_i ^ 1u : 0u;
+    nv2a_ao_consts_fill(&s_ao, c, rt->hw, rt->hh, rt->h, rt->n, &k);
+    k.p3[3] = fb ? 2.0f : flat ? 3.0f : (float)top;
+    /* A fallback's colour now; a top-up's too, against the colour the
+     * last pass left (outside ao_view and a flat window, which read
+     * neither). */
+    if ((fb || (top && !flat && !c->view)) && !ao_copy(rt, 1))
+        return;
+    dump = ao_dump_due();
+    end_encoder();
+    if (timed) {
+        /* The passes in a command buffer of their own, for their GPU time:
+         * the frame's work so far is committed (not waited for). */
+        ao_gpu_collect();
+        flush(0);
+    }
+    ensure_cmd();
+    if (dump)
+        pre = ao_dump_copy(rt->tex, rt);
+    if (dump && fb)
+        snap = ao_dump_copy(s_ao_snap[0], rt);
+    /* No visibilityResultBuffer on these encoders: an open visibility test
+     * counts none of the passes' samples (D3D11 pauses its query for the
+     * same reason). */
+    rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = s_ao_tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    e = [s_cmd renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:s_ao_pso];
+    [e setFragmentTexture:dt->tex atIndex:0];
+    [e setFragmentBytes:&k length:sizeof k atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = rt->tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[1].texture = s_ao_rec[cur];
+    rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+    e = [s_cmd renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:c->view ? s_ao_rep_pso : s_ao_mul_pso];
+    [e setFragmentTexture:dt->tex atIndex:0];
+    [e setFragmentTexture:s_ao_tex atIndex:1];
+    /* The previous record; the first pass reads none, so any texture but
+     * the attachment it writes stands in. */
+    [e setFragmentTexture:top ? s_ao_rec[s_ao_i] : s_ao_tex atIndex:2];
+    /* The fallback's two colours, or a top-up's; a first pass reads
+     * neither. */
+    [e setFragmentTexture:fb ? s_ao_snap[0] : top && !flat && !c->view ? s_ao_left : s_ao_tex
+                  atIndex:3];
+    [e setFragmentTexture:fb || (top && !flat && !c->view) ? s_ao_snap[1] : s_ao_tex atIndex:4];
+    [e setFragmentBytes:&k length:sizeof k atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    s_ao_i = cur;
+    s_ao_rec_rt = rt;
+    /* What this pass left, for the next top-up's compare (one without it
+     * is skipped above, as one whose record no longer fits). */
+    if (!fb && !c->view) {
+        ao_copy_to(rt, &s_ao_left);
+    } else if (c->view) {
+        [s_ao_left release];    /* stale once ao_view goes off: the next copy remakes it */
+        s_ao_left = nil;
+    }
+    rt->dirty = 1;
+    s_ao_runs++;
+    if (dump)
+        post = ao_dump_copy(rt->tex, rt);
+    if (timed) {
+        /* A second pass in one frame, or the last one's GPU still running:
+         * its time is dropped rather than its buffer leaked. */
+        if (s_ao_cmd)
+            [s_ao_cmd release];
+        s_ao_cmd = [s_cmd retain];
+        flush(dump);
+    } else if (dump) {
+        flush(1);
+    }
+    if (dump && pre && post) {
+        char tag[16];
+        /* A top-up's pair beside the first pass's: pre2, post2, ...; a
+         * fallback's prefb, postfb. */
+        snprintf(tag, sizeof tag, fb ? "prefb" : top ? "pre%u" : "pre", s_ao.fired);
+        ao_dump_write(pre, rt, tag);
+        snprintf(tag, sizeof tag, fb ? "postfb" : top ? "post%u" : "post", s_ao.fired);
+        ao_dump_write(post, rt, tag);
+        if (snap)
+            ao_dump_write(snap, rt, "snapfb");
+    }
+    [pre release];
+    [post release];
+    [snap release];
+}
+
+/* A pass the trigger fired; one ao_apply declines (no readable depth of
+ * the target's size, a record that no longer fits) goes back to the
+ * trigger, which then does not count it as run. */
+static void ao_run(const void *fire)
+{
+    uint64_t r = s_ao_runs;
+    ao_apply((RenderTarget *)(uintptr_t)fire);
+    if (s_ao_runs == r)
+        nv2a_ao_dropped(&s_ao);
+}
+
+/* Whether an enabled stage samples a live render target (nv2a_ao_layer_draw's
+ * reads_rt): rt_texture's match without its copies and drops, as the step
+ * runs before the stages bind. The same scan on D3D11. */
+static int ao_reads_rt(void)
+{
+    for (int k = 0; k < 4; k++) {
+        const Stage *t = &s_stage[k];
+        if (!t->mode || t->mode == 4 || !t->offset)
+            continue;
+        for (int i = 0; i < RT_MAX; i++)
+            if (s_rt[i].tex && !((s_rt[i].addr ^ t->offset) & 0x07FFFFFFu)
+                    && nv2a_rt_tex_reads(t->color, t->pitch, s_rt[i].fmt, s_rt[i].pitch))
+                return 1;
+    }
+    return 0;
+}
+
+/* Before a draw on rt: the trigger's step, and the passes if it fires. */
+static void ao_on_draw(RenderTarget *rt, int has_depth, int zwrite, int colour, int flat)
+{
+    const RenderTarget *cand = (const RenderTarget *)s_ao.cand;
+    int smp = 0;
+    const void *fire;
+    if (cand)
+        for (int k = 0; k < 4 && !smp; k++) {
+            const Stage *t = &s_stage[k];
+            smp = t->mode && t->mode != 4 && t->offset
+                  && !((cand->addr ^ t->offset) & 0x07FFFFFFu);
+        }
+    fire = nv2a_ao_draw(&s_ao, rt, rt->w, rt->h, has_depth, zwrite, smp);
+    if (fire)
+        ao_run(fire);
+    if (colour)
+        nv2a_ao_drew(&s_ao, rt, flat);
+    /* An event the frame may end at below the memo (one short of it, or a
+     * count the shape window saw): the colour now, for the flip's
+     * fallback if the frame ends here. */
+    fire = nv2a_ao_snap(&s_ao);
+    if (fire)
+        s_ao_snap_rt = ao_copy((RenderTarget *)(uintptr_t)fire, 0) ? fire : NULL;
+}
+
+/* One vertex of a depth-writing program batch through the CPU interpreter,
+ * for the frame's depth fit: oPos z and w as the hardware got them. */
+static void ao_sample(const struct nv2a_pb_vsh *v, uint32_t fmt, const float *vf, uint32_t nf4,
+                      const int *slot, uint32_t count, int wmode)
+{
+    float in[NV2A_VSH_INPUTS][4];
+    Nv2aVshOut out;
+    const uint32_t (*prog)[4];
+    uint32_t start;
+    uint32_t j, k;
+    int s = nv2a_ao_sample_slot(&s_ao, wmode);
+    if (s < 0 || !count)
+        return;
+    j = (uint32_t)(((uint64_t)s_ao.seen * 2654435761u) % count);
+    memset(in, 0, sizeof in);
+    for (k = 0; k < nf4; k++)
+        if (slot[k] >= 0 && slot[k] < NV2A_VSH_INPUTS)
+            memcpy(in[slot[k]], vf + ((size_t)j * nf4 + k) * 4u, 16);
+    /* oPos alone, so the program's oPos slice (nv2a_vsh_pos_prog). */
+    start = v->start;
+    prog = nv2a_vsh_pos_prog((const uint32_t (*)[4])v->prog, &start);
+    nv2a_vsh_run(prog, start, (float (*)[4])(uintptr_t)v->c, 0,
+                 (const float (*)[4])in, &out);
+    nv2a_ao_sample_put(&s_ao, s, out.ok ? out.o[NV2A_VSH_O_POS][2] : 0.0f,
+                       out.ok ? out.o[NV2A_VSH_O_POS][3] : 0.0f, nv2a_zmax(fmt));
+}
+
+/* At the flip, before the frame is shown: the last pass if the trigger
+ * held it to here, then the fit for the next frame. */
+static void ao_flip(RenderTarget *shown)
+{
+    int was = s_ao_on;
+    s_ao_cfg = *nv2a_ao_cfg();
+    s_ao_on = s_ao_cfg.on && !s_ao_bad;
+    if (was) {
+        const void *fire = nv2a_ao_flip(&s_ao, shown);
+        int fired;
+        if (fire)
+            ao_run(fire);
+        fired = s_ao.fired;
+        if (ao_frames()) {
+            /* ran: the passes this frame drew. a pass ao_apply declined
+             * is in drop= (ao_run), not here. */
+            static uint64_t runs0;
+            char line[400];
+            nv2a_ao_frame_str(&s_ao, line, sizeof line, ao_rt_id);
+            fprintf(stderr, LOGP "ao: flip %llu shown@%x ran=%llu %s\n",
+                    (unsigned long long)s_presents, ao_rt_id(shown),
+                    (unsigned long long)(s_ao_runs - runs0), line);
+            runs0 = s_ao_runs;
+        }
+        if (ao_dump_due()) {
+            if (!s_ao_dump.log) {
+                char path[600];
+                snprintf(path, sizeof path, "%s/ao-frames.txt", s_ao_dump.dir);
+                s_ao_dump.log = fopen(path, "w");
+            }
+            if (s_ao_dump.log) {
+                fprintf(s_ao_dump.log, "%llu fired=%d ord=%u want=%u ok=%d conf=%.3f a=%.6f"
+                        " b=%.6g wmode=%d wref=%.4g ns=%u\n", (unsigned long long)s_presents,
+                        fired, s_ao.ord, s_ao.want, s_ao.fit.ok, s_ao.fit.conf, s_ao.fit.a,
+                        s_ao.fit.b, s_ao.fit.wmode, s_ao.fit.wref, s_ao.ns);
+                fflush(s_ao_dump.log);
+            }
+        }
+        nv2a_ao_frame_end(&s_ao, shown ? shown->w : 0, shown ? shown->h : 0);
+        s_ao_rec_rt = NULL;     /* a top-up is of this frame's pass only */
+        s_ao_snap_rt = NULL;    /* and a fallback of this frame's copy */
+        if (ao_trace() && s_presents % 300 == 0) {
+            ao_gpu_collect();
+            fprintf(stderr, LOGP "ao: flip %llu: %llu frames, %llu occluded, %llu missed,"
+                    " %llu refused fits; fit a=%.6f b=%.6g conf=%.2f wmode=%d wref=%.4g;"
+                    " %llu passes (%llu top-ups, %llu flat, %llu dropped, %llu of them top-ups that"
+                    " no longer fit), GPU %.3f ms each;"
+                    " %llu late frames (%llu draws), %llu fallbacks, %llu fired early,"
+                    " %llu colour copies asked\n",
+                    (unsigned long long)s_presents,
+                    (unsigned long long)s_ao.frames, (unsigned long long)s_ao.fired_frames,
+                    (unsigned long long)s_ao.missed, (unsigned long long)s_ao.no_fit,
+                    s_ao.fit.a, s_ao.fit.b, s_ao.fit.conf, s_ao.fit.wmode, s_ao.fit.wref,
+                    (unsigned long long)s_ao_runs, (unsigned long long)s_ao.topups,
+                    (unsigned long long)s_ao.flat_topups,
+                    (unsigned long long)s_ao.drop_total, (unsigned long long)s_ao_skips,
+                    s_ao_gpu_n ? (double)s_ao_gpu_ns / (double)s_ao_gpu_n / 1e6 : 0.0,
+                    (unsigned long long)s_ao.late_frames, (unsigned long long)s_ao.late_draws,
+                    (unsigned long long)s_ao.fallbacks, (unsigned long long)s_ao.earlies,
+                    (unsigned long long)s_ao.snaps);
+            s_ao_gpu_ns = s_ao_gpu_n = 0;
+        }
+    } else if (s_ao_on) {
+        nv2a_ao_reset(&s_ao);
+        if (shown)
+            nv2a_ao_frame_end(&s_ao, shown->w, shown->h);
+    }
+}
+
+/* RECOMP_TRACE=skip: a draw the walker dispatched (indices and all) that this
+ * backend did not issue, and why; the flip line's "skipped" counts them. Tells
+ * a title's own empty-clip or no-op draws from one lost here. The flip named
+ * is the one that presents the draw (the count is bumped at the flip). */
+static void skip_note(const char *why, const struct nv2a_pb_draw *d)
+{
+    static int on = -1;
+    if (on < 0)
+        on = recomp_env(RENV_SKIP_TRACE) != NULL;
+    if (on) {
+        int a;
+        fprintf(stderr, LOGP "flip %llu: draw skipped (%s): prim %u idx %u prog %08X"
+                " batches %u inline %u", (unsigned long long)s_presents + 1, why, d->prim,
+                d->idx_count,
+                d->program ? nv2a_vsh_program_hash(nv2a_pb_vsh_state(), NULL) : 0u,
+                d->batches, d->inline_data ? d->inline_bytes : 0u);
+        for (a = 0; a < NV_VERTEX_ATTRS; a++)
+            if (d->attr[a].size)
+                fprintf(stderr, " a%d:t%us%u@%u/%u", a, d->attr[a].type, d->attr[a].size,
+                        d->attr[a].offset, d->attr[a].stride);
+        fputc('\n', stderr);
+    }
+}
+
 static void metal_on_draw(const struct nv2a_pb_draw *d)
 {
     /* The expanded list: at most three entries per index (a fan or a quad
@@ -2503,6 +3668,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
     RenderTarget *rt;
     id<MTLRenderPipelineState> pso;
     id<MTLFunction> vfn, ffn;
+    int fs_wd = 0;   /* fs_select's w, for the detile re-pick */
     struct nv2a_vp_consts vc;
     MsPsConsts mpc;
     NSUInteger vb_off, ib_off, vbytes;
@@ -2513,18 +3679,26 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
     int cull = 0, cull_all = 0;
     unsigned bump_src;
     int full_w = 0, guest_tex = 0, flat_rt = 0, two_d = 0, have_x = 0, tris = 0, flat = 0;
+    int fill = 0;          /* an untextured clear quad, its box fbox (nv2a_aspect_fill_map) */
+    float fbox[4];
     int padded_rt = 0;
+    float squeeze = 0.0f;
     int lift = 0, wide = 0;
     int vary_z = 0;     /* a program's 2D batch off one oPos.z (nv2a_aspect_gate) */
     int scan;
     int place = NV2A_PLACE_CENTRE;
     float lo_x = 0, hi_x = 0;   /* hor+: a 2D batch's x range, surface pixels */
     const RenderTarget *srcs[4] = { NULL, NULL, NULL, NULL };
+    /* Stages bound for the combiners' shader only: as cubes, black for a
+     * dot stage that reads none, or biased signed. A draw that ends on
+     * fs_basic after the stage loop binds them again as 2D. */
+    unsigned comb_only = 0;
     VsEntry *ve = NULL;
     /* Stencil only on a Z24S8 zeta surface, as on the CPU. */
     int use_s = v->stencil_enable && ((g->format >> 4) & 0xF) == 2;
     int use_z = v->depth_enable || use_s;
     id<MTLTexture> stex[4];
+    uint64_t ct = nv2a_pb_cost_start();   /* RECOMP_TRACE=pb_cost, as d3d11_on_draw */
 
     if (!init())
         return;
@@ -2539,6 +3713,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         return;
     if (!d->idx_count) {
         s_draws_skipped++;
+        skip_note("no indices", d);
         return;
     }
     @autoreleasepool {
@@ -2548,6 +3723,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             s_draws_prog += d->batches;
             if (!e) {
                 s_draws_skipped++;
+                skip_note("no vertex shader", d);
                 return;
             }
             ve = e;
@@ -2563,10 +3739,30 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         rt = surface();
         if (!rt) {
             s_draws_skipped++;
+            skip_note("no render target", d);
             return;
         }
+        occ_target(rt->n);
         build_stages();
         stages_cube_rt();
+        /* render.ao: before this batch's rings (a pass can wait, under
+         * ao_dump, and a wait resets them). A batch that writes nothing
+         * reaches here only under a visibility test, and is no step of the
+         * trigger on either backend. A translucent layer's
+         * depth write is none to it (nv2a_ao_layer_draw). */
+        if (s_ao_on && !is_zonly(rt)
+                && (g->color_keep != 0xFFFFFFFFu || (v->depth_enable && v->depth_mask)
+                    || use_s))
+            ao_on_draw(rt, rt->dt != NULL || use_z,
+                       v->depth_enable && v->depth_mask
+                           && !nv2a_ao_layer_draw((int)g->blend_enable, g->blend_equation,
+                                                  g->blend_sfactor, g->blend_dfactor,
+                                                  v->atest_enable, v->atest_func, v->atest_ref,
+                                                  ao_reads_rt()),
+                       g->color_keep != 0xFFFFFFFFu,
+                       nv2a_ao_flat_draw(v->depth_enable, v->depth_func,
+                                         (int)g->blend_enable, g->blend_sfactor,
+                                         g->blend_dfactor));
         bump_src = nv2a_bump_sources(s_stage, v->rc_set && (v->rc_ctl & 0xFF),
                                      v->other_stage_input);
         {
@@ -2578,7 +3774,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             if (bump_trace && v->rc_set && (v->rc_ctl & 0xFF))
                 nv2a_bump_trace(v, s_stage, g->flips);
         }
-        nv2a_ps_consts_fill(v, s_stage, &mpc.b);
+        nv2a_ps_consts_fill(v, s_stage, &mpc.b, nv2a_host_draw_scale(rt->n));
         for (k = 0; k < 4; k++) {
             /* As the D3D11 MipLODBias: only a mipmapped stage has one. */
             const Stage *t = &s_stage[k];
@@ -2587,8 +3783,11 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         }
         /* The variant declares the buffer: no buffer, no variant. */
         s_fs_mag = nv2a_tex_mag_on() && d->program && mag_init();
-        ffn = fs_select(v, nv2a_w_depth_on(v, d->program != 0,
-                                           v->rc_set && (v->rc_ctl & 0xFF)));
+        s_fs_hex = 0;   /* known once the stages are bound, below */
+        s_fs_sraw = 0;  /* likewise */
+        s_fs_ycvt = 0;  /* likewise */
+        fs_wd = nv2a_w_depth_on(v, d->program != 0, v->rc_set && (v->rc_ctl & 0xFF));
+        ffn = fs_select(v, fs_wd);
         for (i = 0; i < d->idx_count; i++) {
             if (d->idx[i] < lo) lo = d->idx[i];
             if (d->idx[i] > hi) hi = d->idx[i];
@@ -2598,6 +3797,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             uint32_t *grown = (uint32_t *)realloc(idx, (size_t)d->idx_count * 12u);
             if (!grown) {
                 s_draws_skipped++;
+                skip_note("index buffer", d);
                 return;
             }
             idx = grown;
@@ -2606,6 +3806,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         nidx = nv2a_prim_to_list(d->prim, d->idx, d->idx_count, lo, idx, &topo);
         if (!nidx) {
             s_draws_skipped++;
+            skip_note("no indices after conversion", d);
             return;
         }
         ptype = topo == NV2A_TOPO_POINTS ? MTLPrimitiveTypePoint
@@ -2620,6 +3821,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             s_draws_culled++;
             return;
         }
+        nv2a_pb_cost_mark(&ct, NV2A_COST_SETUP);
 
         /* Rings first: an overflow flushes, which ends the open pass. */
         vbytes = (NSUInteger)count * nf4 * 16u;
@@ -2638,6 +3840,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         }
         if (!vf || !ip) {
             s_draws_skipped++;
+            skip_note("vertex ring", d);
             return;
         }
         /* Each input as float4, fetched as the CPU path does; a disabled
@@ -2653,6 +3856,11 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             }
         }
         memcpy(ip, idx, (size_t)nidx * 4u);
+        nv2a_pb_cost_mark(&ct, NV2A_COST_STREAMS);
+        if (s_ao_on && d->program && v->depth_enable && v->depth_mask)
+            ao_sample(v, g->format, vf, nf4, slot, count,
+                      nv2a_w_depth_on(v, 1, v->rc_set && (v->rc_ctl & 0xFF)));
+        nv2a_pb_cost_mark(&ct, NV2A_COST_AO);
 
         /* Hor+: which batches are 2D, and their x range (nv2a_aspect_place
          * decides from it). A pass-through batch is 2D, its positions in
@@ -2686,7 +3894,10 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             two_d = have_x = 1;
         } else if (!rt->pad && scan && !d->program) {
             two_d = 1;
-        } else if (scan && d->program && ve && count) {
+        } else if (scan && d->program && ve && count
+                   && !nv2a_aspect_volume(v->depth_enable, v->depth_mask, v->depth_func,
+                                          (int)g->blend_enable, g->blend_dfactor,
+                                          g->color_keep)) {
             two_d = have_x = nv2a_aspect_scan(&ve->hp, (const uint32_t (*)[4])v->prog, v->start,
                                               (float (*)[4])(uintptr_t)v->c, vf, nf4, slot,
                                               count, NULL, &lo_x, &hi_x);
@@ -2697,10 +3908,15 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                 nv2a_aspect_scan(&ve->hp, (const uint32_t (*)[4])v->prog, v->start,
                                  (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, count, hxy,
                                  &lo_x, &hi_x);
+        } else if (scan && d->program && ve && count) {
+            /* a shadow volume (nv2a_aspect_volume): counted, not scanned,
+             * so the gate's cadence matches D3D11's */
+            nv2a_aspect_scan(&ve->hp, NULL, 0, NULL, NULL, 0, NULL, 0, NULL, &lo_x, &hi_x);
         }
         if (have_x)
             full_w = nv2a_aspect_full(lo_x, hi_x, tris ? (const float (*)[2])hxy : NULL,
                                       tris ? idx : NULL, nidx / 3u, rt->w, rt->h, &wide);
+        nv2a_pb_cost_mark(&ct, NV2A_COST_ASPECT);
 
         /* Depth: the zeta surface's buffer, attached to this target's
          * passes from now on (a new pass if the open one lacks it). */
@@ -2715,12 +3931,23 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         /* Textures before the pass: a self copy is a blit between passes. */
         {
             int textured = 0;
+            /* Signed channels go up biased only for the combiners' shader,
+             * whose key reads them back (fs_basic ignores them). */
+            uint32_t sgk = s_fs_comb ? nv2a_ps_signed_key(s_stage) : 0;
+            /* YUV stages go up raw only for its CRYCB_TO_RGB variant (csc),
+             * and are bound again converted if the draw falls back to
+             * fs_basic (comb_only). */
+            uint32_t yuk = s_fs_comb ? nv2a_ps_yuv_key(s_stage, v->control0) : 0;
             for (k = 0; k < 4; k++) {
                 const Stage *t = &s_stage[k];
                 RenderTarget *src;
+                int sg = (int)(sgk >> (4 * k) & 0xFu);
                 stex[k] = s_black;
                 s_stage_pack[k][0] = s_stage_pack[k][1] = 1;
+                s_stage_pack[k][2] = 0;
                 s_stage_hash[k] = 0;
+                s_stage_detile[k] = 0;
+                s_stage_cmp[k] = 0;
                 if (!t->mode || t->mode == 4)
                     continue;
                 textured = 1;
@@ -2730,50 +3957,169 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                  * fs_basic samples face 0. A dot stage that reads no
                  * texture keeps the black one: nothing to decode. */
                 if (s_fs_comb && !nv2a_texmode_samples((int)nv2a_stage_ps_mode(t, k))) {
+                    comb_only |= 1u << k;
                     continue;
                 } else if (s_fs_comb && nv2a_stage_cube_bind(t, nv2a_stage_ps_mode(t, k))) {
+                    s_tex_sgn = sg;
                     stex[k] = tex_bind(t, 1);
                     stage_from_cache(k);
+                    comb_only |= 1u << k;
+                    if (yuk >> k & 1u)
+                        s_fs_ycvt |= 1u << k;
+                    if (sg && !(s_tex_last && s_tex_last->biased))
+                        s_fs_sraw |= 1u << k;
+                } else if (s_fs_comb && nv2a_stage_ps_mode(t, k) == 1u
+                           && nv2a_tex_depth_bits(t->color)) {
+                    /* A shadow-map stage: only the combiners' shader does
+                     * the compare (fs_basic samples the guest bytes, as the
+                     * CPU path does). */
+                    uint32_t dw, dh, dpad;
+                    stex[k] = depth_texture(t, &dw, &dh, &dpad);
+                    if (!stex[k]) {
+                        s_draws_skipped++;
+                        return;
+                    }
+                    s_stage_cmp[k] = 1 + (int)nv2a_shadow_func_host(v->shadow_func);
+                    nv2a_ps_consts_rt(&mpc.b, k, t, dw, dh);
+                    if (dpad) {
+                        /* Hor+: the map was drawn into a padded buffer, its
+                         * guest columns between the pads, as a padded render
+                         * target's (the loop below; tex_scale.w, rt_offset). */
+                        float sc, off;
+                        nv2a_rt_guest_read(dw, dpad, &sc, &off);
+                        mpc.b.tex_scale[k][0] *= sc;
+                        mpc.b.tex_scale[k][3] = off;
+                    }
+                    s_rtt_binds++;
+                    nv2a_census_event(NV2A_EV_DEPTH_TEX);
                 } else if ((src = rt_texture(t, rt)) != NULL) {
+                    if (sg)
+                        s_fs_sraw |= 1u << k;
+                    if (yuk >> k & 1u)
+                        s_fs_ycvt |= 1u << k;
                     stex[k] = src->tex;
                     nv2a_ps_consts_rt(&mpc.b, k, t, src->w, src->h);
                     if (nv2a_rt_no_alpha(nv2a_tex_linear_twin(t->color)))
                         mpc.b.alpha_only[k] = 2;
                     srcs[k] = src;
-                    if (!src->pad)
+                    if (!src->pad && !src->squeeze)
                         flat_rt = 1;
                     else
                         padded_rt = 1;
                     s_rtt_binds++;
+                    nv2a_census_event(NV2A_EV_RTT);
                     nv2a_tex_dump_rt(t);
                 } else {
+                    s_tex_sgn = sg | (yuk >> k & 1u ? NV2A_TEX_YUV_RAW : 0);
                     stex[k] = tex_bind(t, 0);
                     stage_from_cache(k);
+                    if (sg && !(s_tex_last && s_tex_last->biased))
+                        s_fs_sraw |= 1u << k;
+                    else if (sg)
+                        comb_only |= 1u << k;
+                    if (yuk >> k & 1u)
+                        comb_only |= 1u << k;
+                    /* A failed bind (s_black, s_magenta) is no raw texel:
+                     * black through nv2a_csc would be green. */
+                    if (yuk >> k & 1u
+                            && !(s_tex_last && s_tex_last->sgn & NV2A_TEX_YUV_RAW))
+                        s_fs_ycvt |= 1u << k;
                     if (nv2a_aspect_picture(t->width, rt->w, bump_src >> k & 1))
                         guest_tex = 1;
                 }
             }
+            s_tex_sgn = 0;
             if (textured)
                 s_draws_tex++;
         }
-        /* Hor+: a perspective screen quad over padded targets is a
-         * full-width pass too (nv2a_aspect_screen_quad) and marks the third
-         * it lies in as holding a bar; one drawn without depth in such a
-         * third is stretched as a piece of a letterbox band
-         * (nv2a_aspect_band). */
+        /* Hor+: a squeeze pass (nv2a_rt_squeeze_pass), as d3d11's
+         * aspect_squeeze. The 2D test above runs on padded targets (and for
+         * render.snap_2d), so a batch into an unpadded one is tested here,
+         * once its stages are known, when it samples a padded or squeezed
+         * target or the target holds a squeezed frame whose mark a covering
+         * batch replaces. Without hor+ nothing is padded or marked. */
+        if (!rt->pad && (padded_rt || rt->squeeze > 0.0f) && count
+                && count <= NV2A_ASPECT_UV_MAX) {
+            struct nv2a_squeeze_stage st[4];
+            float bxy[NV2A_ASPECT_UV_MAX][2];
+            int covers = 0;
+            if (!d->program && nf4 > 0) {
+                for (i = 0; i < count; i++) {
+                    bxy[i][0] = vf[(size_t)i * nf4 * 4u];
+                    bxy[i][1] = vf[(size_t)i * nf4 * 4u + 1];
+                }
+                covers = nv2a_rt_squeeze_covers((const float (*)[2])bxy, count, rt->w, rt->h);
+            } else if (d->program) {
+                /* A gate of its own: the program's cadence is the 2D test's. */
+                struct nv2a_aspect_gate gq = { .two_d = 1 };
+                float lq, hq;
+                covers = nv2a_aspect_scan(&gq, (const uint32_t (*)[4])v->prog, v->start,
+                                          (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, count,
+                                          bxy, &lq, &hq)
+                         && nv2a_rt_squeeze_covers((const float (*)[2])bxy, count, rt->w,
+                                                   rt->h);
+            }
+            for (k = 0; k < 4; k++) {
+                const Stage *t = &s_stage[k];
+                memset(&st[k], 0, sizeof st[k]);
+                if (srcs[k]) {
+                    float uxy[NV2A_ASPECT_UV_MAX][2], uv[NV2A_ASPECT_UV_MAX][2];
+                    uint32_t m = covers ? nv2a_aspect_uv_sample(
+                                              d->program ? (const uint32_t (*)[4])v->prog : NULL,
+                                              v->start, (float (*)[4])(uintptr_t)v->c, vf, nf4,
+                                              slot, count, k, uxy, uv, NV2A_ASPECT_UV_MAX)
+                                        : 0u;
+                    /* As aspect_copy_tracks: a swizzled texture's
+                     * coordinates are normalised, a linear one's texels. */
+                    int norm = nv2a_tex_size_from_format(t->color);
+                    st[k].kind = NV2A_SQUEEZE_RT;
+                    st[k].w = srcs[k]->w;
+                    st[k].h = srcs[k]->h;
+                    st[k].pad = srcs[k]->pad;
+                    st[k].squeeze = srcs[k]->squeeze;
+                    st[k].spans = nv2a_rt_squeeze_spans((const float (*)[2])uv, m,
+                                                        norm ? (float)t->width : 1.0f,
+                                                        norm ? (float)t->height : 1.0f,
+                                                        t->width, t->height);
+                } else if (t->mode && t->mode != 4
+                           && nv2a_aspect_picture(t->width, rt->w, bump_src >> k & 1)) {
+                    st[k].kind = NV2A_SQUEEZE_PICTURE;
+                }
+            }
+            squeeze = nv2a_rt_squeeze_pass(st, rt->w, rt->pad, count, covers);
+            if (squeeze > 0.0f && aspect_trace())
+                aspect_log_squeeze(ve ? ve->hash : 0, rt, squeeze);
+            rt->squeeze = nv2a_rt_squeeze_mark(
+                rt->squeeze, squeeze,
+                covers && nv2a_blend_replaces((int)g->blend_enable, g->blend_sfactor,
+                                              g->blend_dfactor, g->blend_equation));
+        }
+        nv2a_pb_cost_mark(&ct, NV2A_COST_PX_STAGES);
+        /* Hor+: a perspective screen quad over padded targets, or over
+         * nothing and the whole frame (a clear by drawing), is a
+         * full-width pass too (nv2a_aspect_screen_quad, nv2a_aspect_quad_ok)
+         * and marks the third it lies in as holding a bar; one drawn
+         * without depth in such a third is stretched as a piece of a
+         * letterbox band (nv2a_aspect_band). */
         if (rt->pad && d->program && ve && topo == NV2A_TOPO_TRIANGLES && !two_d) {
             uint32_t flips = nv2a_pb_gpu_state()->flips;
             unsigned bars = nv2a_aspect_bars(rt->bar_flip, flips);
-            int quad = nv2a_aspect_quad_ok(srcs[0] || srcs[1] || srcs[2] || srcs[3], flat_rt,
-                                           guest_tex);
-            int band = bars && !v->depth_enable && !flat_rt && !guest_tex;
+            int any_rt = srcs[0] || srcs[1] || srcs[2] || srcs[3], untex = 1;
+            int quad, band = bars && !v->depth_enable && !flat_rt && !guest_tex;
             float qxy[NV2A_ASPECT_QUAD_MAX][2];
+            for (k = 0; k < 4; k++)
+                if (s_stage[k].mode && s_stage[k].mode != 4)
+                    untex = 0;
+            quad = nv2a_aspect_quad_ok(any_rt, flat_rt, guest_tex, untex);
             if ((quad || band)
                 && nv2a_aspect_screen_quad((const uint32_t (*)[4])v->prog, v->start,
                                            (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, count,
                                            qxy, &lo_x, &hi_x)) {
                 if (quad && nv2a_aspect_quad_span(lo_x, hi_x, rt->w)
-                    && nv2a_aspect_full_tris((const float (*)[2])qxy, idx, nidx / 3u, rt->w)) {
+                    && nv2a_aspect_full_tris((const float (*)[2])qxy, idx, nidx / 3u, rt->w)
+                    && (any_rt
+                        || (fill = nv2a_aspect_quad_fills((const float (*)[2])qxy, count, rt->w,
+                                                          rt->h, fbox)))) {
                     two_d = full_w = 1;
                     nv2a_aspect_bar_mark(rt->bar_flip,
                                          nv2a_aspect_third((const float (*)[2])qxy, count, rt->h),
@@ -2783,6 +4129,21 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                     two_d = full_w = 1;
                 }
             }
+        }
+        /* render.scale: a perspective clear quad over an unpadded target
+         * drawn at another size is mapped edge to edge as well
+         * (nv2a_aspect_fill_quad, nv2a_aspect_fill_map). */
+        if (nv2a_aspect_fill_scaled(rt->pad, rt->w, rt->h, rt->hw, rt->hh) && d->program && ve
+            && topo == NV2A_TOPO_TRIANGLES && !two_d && !srcs[0] && !srcs[1] && !srcs[2]
+            && !srcs[3]) {
+            int untex = 1;
+            for (k = 0; k < 4; k++)
+                if (s_stage[k].mode && s_stage[k].mode != 4)
+                    untex = 0;
+            fill = untex
+                   && nv2a_aspect_fill_quad((const uint32_t (*)[4])v->prog, v->start,
+                                            (float (*)[4])(uintptr_t)v->c, vf, nf4, slot, count,
+                                            idx, nidx / 3u, rt->w, rt->h, fbox);
         }
         /* Hor+: a flat near layer drawn without depth keeps its place but
          * is clipped to the guest columns like the 2D (nv2a_aspect_flat). */
@@ -2814,12 +4175,13 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         }
         if (nv2a_snap_2d_on(rt->n)) {
             /* render.snap_2d: a centred 2D batch samples guest textures at
-             * its guest pixels' 1x points (nv2a_uv_snap), as setup_pixel. */
-            unsigned rt_mask = 0;
+             * its guest pixels' 1x points (nv2a_uv_snap), as setup_pixel;
+             * but not a render target's or a texture pack's. */
+            unsigned keep = 0;
             for (k = 0; k < 4; k++)
-                if (srcs[k])
-                    rt_mask |= 1u << k;
-            nv2a_ps_consts_snap(&mpc.b, s_stage, rt_mask, rt->n,
+                if (srcs[k] || nv2a_snap_pack_aside(s_stage_pack[k][0]))
+                    keep |= 1u << k;
+            nv2a_ps_consts_snap(&mpc.b, s_stage, keep, rt->n,
                                 nv2a_snap_flat2d(two_d && !vary_z, place));
         }
         if (place != NV2A_PLACE_CENTRE)
@@ -2842,9 +4204,18 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
         for (k = 0; k < 4; k++) {
             const RenderTarget *src = srcs[k];
             float sc, off;
-            if (!src || !src->pad)
+            /* A squeeze pass reads its sources whole; a squeezed target is
+             * read whole by a stretch or by a batch into a squeezed target
+             * (nv2a_rt_squeeze_remap), its middle by anything else. */
+            if (!src || squeeze > 0.0f)
                 continue;
-            if (place != NV2A_PLACE_STRETCH && place != NV2A_PLACE_COVER)
+            if (!src->pad) {
+                if (!nv2a_rt_squeeze_remap(src->squeeze, rt->squeeze,
+                                           place == NV2A_PLACE_STRETCH
+                                               || place == NV2A_PLACE_COVER))
+                    continue;
+                nv2a_rt_squeeze_read(src->squeeze, &sc, &off);
+            } else if (place != NV2A_PLACE_STRETCH && place != NV2A_PLACE_COVER)
                 nv2a_rt_guest_read(src->w, src->pad, &sc, &off);
             /* Not a square's overscan: a stretch spans the ratio's pad. */
             else if (!nv2a_rt_stretch_read(src->w, src->h, src->pad, &sc, &off))
@@ -2852,16 +4223,57 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             mpc.b.tex_scale[k][0] *= sc;
             mpc.b.tex_scale[k][3] = off;
         }
+        /* The variant follows the bound entries, so it is picked again
+         * here; the stage loop's choices (s_fs_comb) do not change with it.
+         * A hex variant that does not compile keeps the stock function the
+         * stages were bound for, never fs_basic (as D3D11's retry), with
+         * the point remap of a signed stage bound unbiased (s_fs_sraw) if
+         * it has one. The first pick assumed every signed stage biased, so
+         * when no variant reads the stock bytes the draw takes fs_basic
+         * with comb_only bound again as fs_basic reads them, as D3D11's
+         * stages_flat. A YUV stage bound as RGB (s_fs_ycvt) drops nv2a_csc
+         * the same way. */
+        if ((s_fs_hex = detile_mask(srcs, &mpc.b)) != 0 || s_fs_sraw || s_fs_ycvt) {
+            int comb = s_fs_comb, fw = s_fs_w;
+            id<MTLFunction> hfn = fs_select(v, fs_wd);
+            if (!s_fs_comb && s_fs_hex && s_fs_sraw) {
+                s_fs_hex = 0;
+                hfn = fs_select(v, fs_wd);
+            }
+            if (s_fs_comb) {
+                ffn = hfn;
+            } else if (s_fs_sraw || s_fs_ycvt) {
+                ffn = hfn;   /* fs_basic */
+                s_fs_hex = 0;
+                s_fs_sraw = 0;
+                s_fs_ycvt = 0;
+                for (k = 0; k < 4; k++)
+                    if (comb_only >> k & 1) {
+                        stex[k] = tex_bind(&s_stage[k], 0);   /* s_tex_sgn 0 */
+                        stage_from_cache(k);
+                    }
+            } else {
+                s_fs_hex = 0;
+                s_fs_comb = comb;
+                s_fs_w = fw;
+            }
+        }
+        nv2a_pb_cost_mark(&ct, NV2A_COST_PX_ASPECT);
         nv2a_vp_consts_fill(v, g->format, rt->w, rt->h, rt->pad, &vc);
         nv2a_aspect_map(&vc, rt->w, rt->h, rt->pad, place);
         nv2a_vp_tie_fill(&vc, rt->hw, rt->hh);
+        if (fill && aspect_trace())
+            aspect_log_fill(ve ? ve->hash : 0, count, fbox, rt, place);
+        if (fill && nv2a_aspect_fill_applies(rt->pad, place))
+            nv2a_aspect_fill_map(&vc, fbox, rt->w, rt->h);
         vc.u[7] = s_fs_w ? 1u : 0u;   /* spec_ctl.w: the epilogue's W mode */
 
         if (!s_enc || s_enc_rt != rt)
             begin_encoder(rt, 0, NULL);
-        pso = pipeline(vfn, ffn);
+        pso = pipeline(vfn, ffn, is_zonly(rt));
         if (!pso) {
             s_draws_skipped++;
+            skip_note("no pipeline", d);
             return;
         }
         [s_enc setRenderPipelineState:pso];
@@ -2881,6 +4293,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             /* The surface clip, as the hardware scissors (nv2a_draw_box). */
             if (!nv2a_draw_box(g, rt->w, rt->h, b)) {
                 s_draws_skipped++;
+                skip_note("empty clip box", d);
                 return;
             }
             nv2a_aspect_box(b, rt->w, rt->h, rt->pad, rt->n, place, two_d || flat, lift, hb);
@@ -2903,7 +4316,7 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             static float bias_set[2];
             float zb = 0.0f, zs = 0.0f;
             if (!s_fs_w)
-                nv2a_depth_bias(v, d->prim, g->format, nv2a_host_render_scale(), &zb, &zs);
+                nv2a_depth_bias(v, d->prim, g->format, nv2a_host_draw_scale(rt->n), &zb, &zs);
             if (bias_enc != s_enc_serial) {
                 bias_enc = s_enc_serial;
                 bias_set[0] = bias_set[1] = 0.0f;
@@ -2920,7 +4333,13 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
                                       g->blend_dfactor, g->blend_color, bf, &(int){0});
             [s_enc setBlendColorRed:bf[0] green:bf[1] blue:bf[2] alpha:bf[3]];
         }
-        [s_enc setVertexBuffer:s_vb offset:vb_off atIndex:0];
+        nv2a_bind_shadow_begin(&s_bind, s_enc_serial, memo_on());
+        /* The ring stays bound; only where this batch starts moves. */
+        if (nv2a_bind_shadow_set(&s_bind.vb, s_vb))
+            [s_enc setVertexBuffer:s_vb offset:vb_off atIndex:0];
+        else
+            [s_enc setVertexBufferOffset:vb_off atIndex:0];
+        nv2a_pb_cost_mark(&ct, NV2A_COST_BIND);
         if (d->program) {
             /* c[192] is 3 KB: under setVertexBytes' 4 KB. An encoder keeps
              * its bindings from draw to draw, so while it is the same
@@ -2940,18 +4359,36 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             [s_enc setVertexBytes:&vc length:sizeof vc atIndex:1];
             s_vc1.ok = 0;              /* buffer 1 is vc now, not c[] */
         }
+        nv2a_pb_cost_mark(&ct, NV2A_COST_CONSTS);
+        /* The D3D11 sampler's MipLODBias for a blended pack chain under a
+         * guest of one level (nv2a_stage_lod), known once the stages are
+         * bound; such a stage's guest bias was 0 above. */
+        for (k = 0; k < 4; k++)
+            if (s_stage_pack[k][2] && !(s_stage[k].levels > 1 && filter_mip(s_stage[k].filter)))
+                mpc.tex_bias[k] = nv2a_stage_lod(0, 0, 0, s_stage_pack[k][0],
+                                                 s_stage_pack[k][1], 1, blend_bias()).bias;
         [s_enc setFragmentBytes:&mpc length:sizeof mpc atIndex:0];
         if (s_fs_w) {
             struct nv2a_wdepth_consts wc;
-            nv2a_wdepth_consts_fill(v, d->prim, g->format, nv2a_host_render_scale(), &wc);
+            nv2a_wdepth_consts_fill(v, d->prim, g->format, nv2a_host_draw_scale(rt->n), &wc);
             [s_enc setFragmentBytes:&wc length:sizeof wc atIndex:1];
         }
-        for (k = 0; k < 4; k++) {
-            [s_enc setFragmentTexture:stex[k] atIndex:k];
-            [s_enc setFragmentSamplerState:sampler(&s_stage[k], bump_src >> k & 1,
-                                                   s_stage_pack[k][0], s_stage_pack[k][1])
-                                     atIndex:k];
+        if (s_fs_hex && s_fs_comb) {
+            uint32_t hf[4];
+            for (k = 0; k < 4; k++)
+                hf[k] = s_fs_hex >> k & 1u;
+            [s_enc setFragmentBytes:hf length:sizeof hf atIndex:3];
         }
+        for (k = 0; k < 4; k++) {
+            id<MTLSamplerState> smp = sampler(&s_stage[k], bump_src >> k & 1,
+                                              s_stage_pack[k][0], s_stage_pack[k][1],
+                                              (int)s_stage_pack[k][2]);
+            if (nv2a_bind_shadow_set(&s_bind.tex[k], stex[k]))
+                [s_enc setFragmentTexture:stex[k] atIndex:k];
+            if (nv2a_bind_shadow_set(&s_bind.smp[k], smp))
+                [s_enc setFragmentSamplerState:smp atIndex:k];
+        }
+        nv2a_pb_cost_mark(&ct, NV2A_COST_PX_BIND);
         /* A read of this batch's inputs only: the dump must not move a frame. */
         if (nv2a_tex_dump_on()) {
             int dump_2d = !d->program;
@@ -2962,11 +4399,15 @@ static void metal_on_draw(const struct nv2a_pb_draw *d)
             nv2a_tex_dump_draw(s_stage_hash, bump_src, dump_2d);
         }
         if (s_fs_mag && s_fs_comb)
-            mag_draw();
+            mag_draw(nv2a_host_draw_scale(rt->n));
         else if (nv2a_tex_mag_on() && !d->program && topo == NV2A_TOPO_TRIANGLES)
-            mag_pretransformed(vf, nf4, slot, idx, nidx);
+            mag_pretransformed(vf, nf4, slot, idx, nidx, nv2a_host_draw_scale(rt->n));
+        nv2a_pb_cost_mark(&ct, NV2A_COST_PLACE);
+        nv2a_census_draw(d, s_census_rc ? s_census_key : NULL, ve ? ve->hash : 0,
+                         s_occ_q != NULL);
         [s_enc drawIndexedPrimitives:ptype indexCount:nidx indexType:MTLIndexTypeUInt32
                          indexBuffer:s_ib indexBufferOffset:ib_off];
+        nv2a_pb_cost_mark(&ct, NV2A_COST_DRAW);
         s_draws += d->batches;
     }
 }
@@ -3167,6 +4608,7 @@ static int wb_always(void)
  * contents, which the next wait completes. Nothing on unified memory. */
 static void rt_managed_sync(RenderTarget *rt)
 {
+#if TARGET_OS_OSX
     id<MTLBlitCommandEncoder> b;
 
     if (s_unified)
@@ -3179,9 +4621,12 @@ static void rt_managed_sync(RenderTarget *rt)
     [b synchronizeResource:rt->tex];
 #pragma clang diagnostic pop
     [b endEncoding];
+#else
+    (void)rt;   /* no Managed storage on iOS */
+#endif
 }
 
-static void rt_sync(RenderTarget *rt, uint32_t pitch)
+static void rt_sync(RenderTarget *rt, uint32_t pitch, enum nv2a_census_wb why)
 {
     NSUInteger vb = s_vb_pos, ib = s_ib_pos;
     const uint8_t *px;
@@ -3203,6 +4648,7 @@ static void rt_sync(RenderTarget *rt, uint32_t pitch)
             write_back_scaled(rt, px, rt->addr, pitch);
         rt->dirty = 0;
         rt_own_reset(rt);
+        nv2a_census_wb(why, (uint64_t)pitch * rt->h);
     }
 }
 
@@ -3230,7 +4676,7 @@ static void metal_sync_guest(uint32_t offset, uint32_t pitch, uint32_t w, uint32
         }
     }
     if (rt && !rt_drop_if_stale(rt, "sync"))
-        rt_sync(rt, pitch);
+        rt_sync(rt, pitch, NV2A_WB_SYNC);
 }
 
 /* For tests/nv2a_backend_smoke: write-backs so far, and the host pixels
@@ -3454,8 +4900,8 @@ static void guard_flip(uint32_t addr, uint32_t len)
  * At the end of each walk, before a semaphore release that follows a
  * report (both on_poll) and at the flip after its wait, nv2a_occ_settle
  * waits for the results while the frame's RECOMP_DEBUG=occ_settle_us budget
- * lasts (8000 by default; a query still in the open s_cmd is committed by
- * occ_result's flush), then settles whatever is still pending with the
+ * lasts (8000 by default; asleep until a completed handler, occ_wait, which
+ * commits a query still in the open s_cmd), then settles whatever is still pending with the
  * report address's last count (visible the first time), so the title never
  * reads a test as incomplete (nv2a_backend_common.h). At stock
  * almost nothing is left to settle: the reports' command buffers were
@@ -3482,6 +4928,10 @@ static int               s_retire[VIS_SLOTS], s_nretire;
 static struct nv2a_occ   s_occ;
 static int               s_occ_mode = -1;  /* 0 defer, 1 sync, 2 fixed */
 static uint64_t          s_occ_ovf;
+/* The settle's wait (occ_wait) sleeps on this; a command buffer holding a
+ * visibility slot broadcasts it from its completed handler. */
+static pthread_mutex_t   s_occ_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t    s_occ_cv = PTHREAD_COND_INITIALIZER;
 
 static int occ_mode(void)
 {
@@ -3521,6 +4971,15 @@ static void occ_pass_begin(void)
     q->slot[q->n] = i;
     q->cmd[q->n] = [s_cmd retain];
     q->n++;
+    if (!s_cmd_occ_wake) {
+        [s_cmd addCompletedHandler:^(id<MTLCommandBuffer> c) {
+            (void)c;
+            pthread_mutex_lock(&s_occ_mu);
+            pthread_cond_broadcast(&s_occ_cv);
+            pthread_mutex_unlock(&s_occ_mu);
+        }];
+        s_cmd_occ_wake = 1;
+    }
     [s_enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)i * 8u];
     s_occ_slot = i;
 }
@@ -3595,6 +5054,14 @@ static void occ_begin(void *ctx, void *qv)
     occ_pass_begin();
 }
 
+/* The draw's target scale to the tracker: a test spanning targets of two
+ * scales counts each in its own query (nv2a_occ_target_scale). */
+static void occ_target(unsigned n)
+{
+    if (s_occ.ops)
+        nv2a_occ_target_scale(&s_occ, n);
+}
+
 static void occ_end(void *ctx, void *qv)
 {
     (void)ctx;
@@ -3626,8 +5093,45 @@ static int occ_result(void *ctx, void *qv, int flush_gpu, uint64_t *count)
     return 1;
 }
 
+static int occ_cmds_done(const OccQuery *q)
+{
+    int i;
+    for (i = 0; i < q->n; i++)
+        if (!cmd_done(q->cmd[i]))
+            return 0;
+    return 1;
+}
+
+/* The settle's wait for q (nv2a_occ_ops.wait): commit q's buffer if it is
+ * still open, then sleep until the completed handlers say its buffers are
+ * done. The old settle polled their status in a loop, 38% of the walker's
+ * samples on BLiNX 1's stage 1-3. No wake is lost: Metal sets a
+ * buffer's status before its completed handlers run, and the handler
+ * broadcasts under s_occ_mu, the lock this checks the status under. The
+ * 1 ms slices are defensive only, against a handler that never runs. */
+static int occ_wait(void *ctx, void *qv, uint64_t us)
+{
+    OccQuery *q = (OccQuery *)qv;
+    uint64_t end = occ_now_us(NULL) + us, now;
+    int i, done;
+    (void)ctx;
+    for (i = 0; i < q->n; i++)
+        if (q->cmd[i] == s_cmd) {
+            flush(0);
+            break;
+        }
+    pthread_mutex_lock(&s_occ_mu);
+    while (!(done = occ_cmds_done(q)) && (now = occ_now_us(NULL)) < end) {
+        uint64_t w = end - now < 1000 ? end - now : 1000;
+        struct timespec ts = { 0, (long)(w * 1000) };
+        pthread_cond_timedwait_relative_np(&s_occ_cv, &s_occ_mu, &ts);
+    }
+    pthread_mutex_unlock(&s_occ_mu);
+    return done;
+}
+
 static const struct nv2a_occ_ops s_occ_ops = {
-    occ_get, occ_put, occ_begin, occ_end, occ_result, occ_now_us, NULL
+    occ_get, occ_put, occ_begin, occ_end, occ_result, occ_now_us, NULL, occ_wait
 };
 
 static uint64_t occ_env_us(recomp_env_id id, uint64_t def)
@@ -3644,8 +5148,10 @@ static int occ_ready_on(void)
         nv2a_occ_init(&s_occ, &s_occ_ops, (uint8_t *)xbox_GetMemoryOffset());
         nv2a_occ_set_delay(&s_occ, occ_env_us(RENV_OCC_DELAY_US, 0));
         nv2a_occ_set_settle(&s_occ, occ_env_us(RENV_OCC_SETTLE_US,
-                                               NV2A_OCC_SETTLE_US));
+                                               NV2A_OCC_SETTLE_US_HOST));
         nv2a_occ_set_trace(&s_occ, recomp_env(RENV_ZPASS_TRACE) != NULL);
+        nv2a_occ_set_spin(&s_occ, recomp_env(RENV_OCC_SETTLE_SPIN) != NULL);
+        nv2a_occ_set_boolean(&s_occ, recomp_env(RENV_OCC_BOOL) != NULL);
     }
     return 1;
 }
@@ -3720,6 +5226,19 @@ static void metal_on_poll(void)
     }
 }
 
+/* At a run-ahead checkpoint under occ_ckpt_defer: metal_on_report has
+ * committed the buffer a report counts in, so an unflushed poll suffices
+ * (a commit per checkpoint would end the pass each time). */
+static int metal_on_report_pending(void)
+{
+    if (!s_occ.npend)
+        return 0;
+    @autoreleasepool {
+        nv2a_occ_poll(&s_occ, 0);
+    }
+    return s_occ.npend;
+}
+
 /* After a wait every command buffer is done: retired slots free. */
 static void occ_after_wait(void)
 {
@@ -3760,8 +5279,9 @@ static void flip_log(uint32_t surface_offset, RenderTarget *rt)
     nv2a_tex_dump_flip(s_presents);
     /* With a pack, its hit count every 600 flips, flip trace or not. */
     if (nv2a_tex_pack_count() && s_presents % 600 == 0) {
-        fprintf(stderr, LOGP "textures.pack: %llu hits so far\n",
-                (unsigned long long)nv2a_tex_pack_hits());
+        fprintf(stderr, LOGP "textures.pack: %llu hits so far, %llu by level 0\n",
+                (unsigned long long)nv2a_tex_pack_hits(),
+                (unsigned long long)nv2a_tex_pack_top_hits());
         if (recomp_env(RENV_TEX_PACK_TRACE))
             nv2a_tex_pack_print_misses();
     }
@@ -3858,7 +5378,7 @@ static void prof_flip_end(uint64_t t_flip0)
 }
 
 /* RECOMP_DEBUG=metal_host_dump=<prefix>: the frame as drawn, host size,
- * every fb_dump_flips flip (20), <prefix>host_NNNNN.bmp by present count. A
+ * every fb_dump_flips flip (20), <prefix>host_NNNNN.png by present count. A
  * guest-size dump (fb_dump) shows only the centre of a padded target. */
 static int host_dump_due(void)
 {
@@ -3878,34 +5398,13 @@ static void host_dump(RenderTarget *rt, uint32_t hcw, uint32_t hch)
 {
     const uint8_t *px = host_readback(rt);
     char path[1024];
-    uint8_t hdr[54];
-    uint32_t row = hcw * 3u, padb = (4u - (row & 3u)) & 3u, size, y, x;
-    FILE *f;
 
     if (!px || !hcw || !hch)
         return;
-    snprintf(path, sizeof path, "%shost_%05llu.bmp", recomp_env(RENV_METAL_HOST_DUMP),
-             (unsigned long long)(s_presents + 1));
-    f = fopen(path, "wb");
-    if (!f)
-        return;
-    size = 54u + (row + padb) * hch;
-    memset(hdr, 0, sizeof hdr);
-    hdr[0] = 'B'; hdr[1] = 'M';
-    memcpy(hdr + 2, &size, 4);
-    hdr[10] = 54; hdr[14] = 40;
-    memcpy(hdr + 18, &hcw, 4);
-    memcpy(hdr + 22, &hch, 4);
-    hdr[26] = 1; hdr[28] = 24;
-    fwrite(hdr, 1, sizeof hdr, f);
-    for (y = hch; y-- > 0; ) {
-        const uint8_t *s = px + (size_t)y * rt->hw * 4u;
-        for (x = 0; x < hcw; x++)
-            fwrite(s + (size_t)x * 4u, 1, 3, f);
-        if (padb)
-            fwrite(hdr + 1, 1, padb, f);   /* zero bytes of the header */
-    }
-    fclose(f);
+    snprintf(path, sizeof path, "%shost_%05llu%s", recomp_env(RENV_METAL_HOST_DUMP),
+             (unsigned long long)(s_presents + 1), img_dump_ext());
+    /* BGRA rows rt->hw wide; the alpha is dropped, as the 24-bit BMP did. */
+    img_dump_write(path, px, (size_t)rt->hw * 4u, hcw, hch, 4, 0);
 }
 
 #ifdef XBOXRECOMP_ENHANCE
@@ -4036,6 +5535,8 @@ static void dbg_present(RenderTarget *rt)
         [s_enc setCullMode:MTLCullModeNone];
         [s_enc setVertexBuffer:s_dbg_vb offset:0 atIndex:0];
         [s_enc setVertexBytes:&xs length:sizeof xs atIndex:1];
+        nv2a_bind_shadow_drop(&s_bind);    /* buffer 0 is no longer the ring */
+        s_vc1.ok = 0;                      /* buffer 1 is xs now, not c[] */
     }
     for (s = 0; s < NV2A_DBG_SEGS; s++) {
         int xray = s == NV2A_DBG_TRI_XRAY || s == NV2A_DBG_LINE_XRAY;
@@ -4067,6 +5568,8 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
             int wb;
             id<MTLTexture> slot = nil;
             rt = present_target(surface_offset);
+            /* AO first: the debug overlay draws on the frame and is not scene. */
+            ao_flip(rt);
             if (rt) {
                 /* The frame's target size, for a HUD canvas on "frame". */
                 nv2a_aspect_frame_publish(rt->w, rt->h);
@@ -4131,6 +5634,7 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
                 else if (hpx)
                     write_back_scaled(rt, hpx, addr, pitch);
                 rt->dirty = 0;
+                nv2a_census_wb(NV2A_WB_FLIP, (uint64_t)pitch * rt->h);
                 prof_add(&s_pa.wb, t);
                 if (addr == rt->addr && pitch == rt->pitch)
                     rt_own_reset(rt);
@@ -4151,7 +5655,8 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
                 " %llu decode syncs, %llu pitch-alias binds, %llu stale drops,"
                 " %llu evictions lost, %llu grows, %llu partial clears;"
                 " shaders %llu vs + %llu fs, %llu compile errors;"
-                " %llu z-clears, %llu depth draws, %llu rt binds (%llu self copies);"
+                " %llu z-clears, %llu depth draws, %llu rt binds (%llu self copies,"
+                " %llu window copies);"
                 " %llu window presents (%s); %llu flushes,"
                 " %llu at GET_REPORT\n",
                 (unsigned long long)s_presents, surface_offset,
@@ -4169,6 +5674,7 @@ static void metal_flip(uint32_t surface_offset, uint32_t pitch)
                 (unsigned long long)s_compile_errors,
                 (unsigned long long)s_zclears, (unsigned long long)s_draws_z,
                 (unsigned long long)s_rtt_binds, (unsigned long long)s_self_copies,
+                (unsigned long long)s_win_copies,
                 (unsigned long long)s_window_presents,
                 s_layer ? "CAMetalLayer slots" : "texture readback",
                 (unsigned long long)s_flushes, (unsigned long long)s_report_commits);
@@ -4250,10 +5756,13 @@ static void scale_drop(void)
             if (!rt->tex)
                 continue;
             if (!rt_drop_if_stale(rt, "scale")) {
-                rt_sync(rt, rt->pitch);
+                rt_sync(rt, rt->pitch, NV2A_WB_SCALE);
                 rt_free(rt);
             }
         }
+        for (i = 0; i < ZONLY_MAX; i++)
+            if (s_zonly[i].tex)
+                zonly_free(&s_zonly[i]);
         for (i = 0; i < DT_MAX; i++) {
             DepthTarget *d = &s_dt[i];
             if (!d->tex)
@@ -4360,7 +5869,7 @@ static int blit_gpu(const struct nv2a_pb_blit *b, RenderTarget *src)
                 || !nv2a_rt_overlap(rt->addr, rt->pitch * rt->h, b->dst, b->dst_pitch * src->h))
             continue;
         if (!rt_drop_if_stale(rt, "overlap")) {
-            rt_sync(rt, rt->pitch);
+            rt_sync(rt, rt->pitch, NV2A_WB_BLIT);
             rt_free(rt);
         }
     }
@@ -4375,7 +5884,7 @@ static int blit_gpu(const struct nv2a_pb_blit *b, RenderTarget *src)
         if (!free_rt) {
             free_rt = lru;
             if (!rt_drop_if_stale(free_rt, "evict")) {
-                rt_sync(free_rt, free_rt->pitch);
+                rt_sync(free_rt, free_rt->pitch, NV2A_WB_BLIT);
                 rt_free(free_rt);
             }
         }
@@ -4411,6 +5920,10 @@ static int blit_gpu(const struct nv2a_pb_blit *b, RenderTarget *src)
     dst->dirty = 1;   /* the copy is on the GPU only: an eviction writes it back */
     dst->copy = 1;
     dst->copy_flip = (uint32_t)s_presents;
+    /* Hor+: a whole copy holds the source's squeezed frame, as it holds its
+     * pads; a partial one lands in what the twin held, which keeps its own. */
+    if (whole)
+        dst->squeeze = src->squeeze;
     rt_own_reset(dst);
     return 1;
 }
@@ -4430,23 +5943,25 @@ static void metal_on_blit(const struct nv2a_pb_blit *b)
         src = blit_source(b);
         if (src && blit_gpu(b, src)) {
             s_blits_gpu++;
+            nv2a_census_event(NV2A_EV_BLIT_GPU);
             return;
         }
         if (src)
-            rt_sync(src, src->pitch);
+            rt_sync(src, src->pitch, NV2A_WB_BLIT);
         for (i = 0; i < RT_MAX; i++) {
             RenderTarget *rt = &s_rt[i];
             if (rt == src || !rt->tex
                     || !nv2a_rt_overlap(rt->addr, rt->pitch * rt->h, b->dst, (uint32_t)span))
                 continue;
             if (!rt_drop_if_stale(rt, "overlap")) {
-                rt_sync(rt, rt->pitch);   /* a partial blit keeps the rest */
+                rt_sync(rt, rt->pitch, NV2A_WB_BLIT);   /* a partial blit keeps the rest */
                 rt_free(rt);
             }
         }
         nv2a_pb_blit_guest(b);
         tex_cache_stale(b->dst, (uint32_t)span);
         s_blits_guest++;
+        nv2a_census_event(NV2A_EV_BLIT_GUEST);
         {
             static int said;
             if (!said++)
@@ -4502,6 +6017,7 @@ static const struct nv2a_pb_backend s_metal_backend = {
     1,                  /* merge_draws */
     metal_merge_placed,
     metal_on_blit,
+    metal_on_report_pending,
 };
 
 const struct nv2a_pb_backend *nv2a_pb_metal_backend(void)
@@ -4520,8 +6036,7 @@ const struct nv2a_pb_backend *nv2a_pb_metal_backend(void)
  * executor's first method, on the ack thread. */
 void nv2a_pb_metal_register_from_env(void)
 {
-    const char *b = recomp_env(RENV_PB_BACKEND);
-    if (b && !strcasecmp(b, "metal")) {
+    if (pb_backend_is("metal")) {
         const struct nv2a_pb_backend *mb = nv2a_pb_metal_backend();
         if (s_failed) {
             fprintf(stderr, LOGP "RECOMP_PB_BACKEND=metal: no device, staying on"

@@ -9,6 +9,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 uint32_t nv2a_tex_extent(uint32_t fmt, uint32_t w, uint32_t h,
                          uint32_t pitch, uint32_t levels)
@@ -57,7 +58,21 @@ uint64_t nv2a_tex_hash(const uint8_t *p, uint32_t n, uint64_t h)
     return (l[0] ^ (l[1] << 1) ^ (l[2] << 2) ^ (l[3] << 3)) * 0x100000001B3ull;
 }
 
-static _Atomic uint64_t s_rt_hashes;
+static _Atomic uint64_t s_rt_hashes, s_rt_hash_bytes, s_rt_hash_ns;
+/* Set by nv2a_pb_cost_init with RECOMP_TRACE=pb_cost. A flag here rather
+ * than nv2a_pb_cost_on: the tests that link this file alone have no
+ * nv2a_pb_cost.c. Off, a hash reads no clock; only the count (tests) moves. */
+int nv2a_rt_own_cost_on;
+/* Set by nv2a_census_init with RECOMP_TRACE=pb_census; a pointer for the
+ * same reason (no nv2a_census.c in those tests). */
+void (*nv2a_occ_census)(uint32_t count);
+
+static uint64_t rt_own_now_ns(void)
+{
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static uint64_t rt_own_hash(const uint8_t *mem, uint32_t addr, uint32_t pitch, uint32_t h)
 {
@@ -66,11 +81,17 @@ static uint64_t rt_own_hash(const uint8_t *mem, uint32_t addr, uint32_t pitch, u
     uint64_t top = addr >= NV2A_RT_CONTIG_BASE
                        ? (uint64_t)NV2A_RT_CONTIG_BASE + NV2A_RT_CONTIG_SIZE
                  : addr < NV2A_RT_WINDOW ? NV2A_RT_WINDOW : 0x100000000ull;
-    uint64_t n = (uint64_t)pitch * h;
+    uint64_t n = (uint64_t)pitch * h, t0, r;
     if (n > top - addr)
         n = top - addr;
     atomic_fetch_add_explicit(&s_rt_hashes, 1, memory_order_relaxed);
-    return nv2a_tex_hash(mem + addr, (uint32_t)n, NV2A_TEX_HASH_SEED);
+    if (!nv2a_rt_own_cost_on)
+        return nv2a_tex_hash(mem + addr, (uint32_t)n, NV2A_TEX_HASH_SEED);
+    t0 = rt_own_now_ns();
+    r = nv2a_tex_hash(mem + addr, (uint32_t)n, NV2A_TEX_HASH_SEED);
+    atomic_fetch_add_explicit(&s_rt_hash_bytes, n, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s_rt_hash_ns, rt_own_now_ns() - t0, memory_order_relaxed);
+    return r;
 }
 
 void nv2a_rt_own_reset(struct nv2a_rt_own *o, const uint8_t *mem, uint32_t addr,
@@ -95,6 +116,16 @@ int nv2a_rt_own_stale(struct nv2a_rt_own *o, const uint8_t *mem, uint32_t addr,
 uint64_t nv2a_rt_own_hashes(void)
 {
     return atomic_load_explicit(&s_rt_hashes, memory_order_relaxed);
+}
+
+uint64_t nv2a_rt_own_hash_bytes(void)
+{
+    return atomic_load_explicit(&s_rt_hash_bytes, memory_order_relaxed);
+}
+
+uint64_t nv2a_rt_own_hash_ns(void)
+{
+    return atomic_load_explicit(&s_rt_hash_ns, memory_order_relaxed);
 }
 
 size_t nv2a_tex_texels(uint32_t w, uint32_t h, uint32_t levels)
@@ -306,8 +337,13 @@ int nv2a_merge_joinable(uint32_t prim, uint32_t n)
         && n >= 3 && n <= NV2A_MERGE_BATCH_MAX;
 }
 
-/* Append batch v's triangles to out at *at, room permitting. */
-static int merge_put(uint16_t *out, uint32_t *at, uint32_t prim, const uint16_t *v, uint32_t n)
+/* Append batch v's triangles to out at *at, room permitting; with flip,
+ * each wound the other way by swapping its first two vertices. No backend
+ * does flat shading today, so which vertex leads does not matter; flat
+ * shading would need the provoking vertex (D3D8's is the first) kept here
+ * and in nv2a_prim_to_list's odd strip triangles, which swap the same way. */
+static int merge_put(uint16_t *out, uint32_t *at, uint32_t prim, const uint16_t *v, uint32_t n,
+                     int flip)
 {
     uint32_t tmp[NV2A_MERGE_BATCH_MAX * 3u], k, i;
     enum nv2a_topology topo;
@@ -317,11 +353,17 @@ static int merge_put(uint16_t *out, uint32_t *at, uint32_t prim, const uint16_t 
         return 0;
     for (i = 0; i < k; i++)
         out[*at + i] = (uint16_t)tmp[i];
+    if (flip)
+        for (i = 0; i + 2 < k; i += 3) {
+            out[*at + i] = (uint16_t)tmp[i + 1];
+            out[*at + i + 1] = (uint16_t)tmp[i];
+        }
     *at += k;
     return 1;
 }
 
-int nv2a_merge_add(struct nv2a_merge *m, uint32_t prim, const uint16_t *v, uint32_t n)
+int nv2a_merge_add(struct nv2a_merge *m, uint32_t prim, const uint16_t *v, uint32_t n,
+                   int flip)
 {
     uint16_t lo = v[0], hi = v[0];
     uint32_t i, at;
@@ -348,11 +390,11 @@ int nv2a_merge_add(struct nv2a_merge *m, uint32_t prim, const uint16_t *v, uint3
     if ((uint32_t)(hi - lo) >= NV2A_MERGE_SPAN_MAX)
         return 0;
     at = 0;
-    if (m->batches == 1 && !merge_put(m->list, &at, prim, m->raw, m->raw_n))
+    if (m->batches == 1 && !merge_put(m->list, &at, prim, m->raw, m->raw_n, 0))
         return 0;
     if (m->batches > 1)
         at = m->n;
-    if (!merge_put(m->list, &at, prim, v, n))
+    if (!merge_put(m->list, &at, prim, v, n, flip))
         return 0;
     m->n = at;
     m->batches++;
@@ -415,18 +457,18 @@ float nv2a_uv_snap(const struct nv2a_stage *t, unsigned n, int flat2d)
 }
 
 void nv2a_ps_consts_snap(struct nv2a_ps_consts *pc, const struct nv2a_stage st[4],
-                         unsigned rt_mask, unsigned n, int flat2d)
+                         unsigned keep, unsigned n, int flat2d)
 {
     int k;
 
     for (k = 0; k < 4; k++)
-        if (!(rt_mask >> k & 1u))
+        if (!(keep >> k & 1u))
             pc->tex_scale[k][2] = nv2a_uv_snap(&st[k], n, flat2d);
 }
 
 void nv2a_ps_consts_fill(const struct nv2a_pb_vsh *v,
                          const struct nv2a_stage st[4],
-                         struct nv2a_ps_consts *pc)
+                         struct nv2a_ps_consts *pc, unsigned scale)
 {
     int n;
 
@@ -437,7 +479,7 @@ void nv2a_ps_consts_fill(const struct nv2a_pb_vsh *v,
         pc->tex_mode[n] = (uint32_t)t->mode;
         pc->tex_scale[n][0] = scaled || !t->width ? 1.0f : 1.0f / (float)t->width;
         pc->tex_scale[n][1] = scaled || !t->height ? 1.0f : 1.0f / (float)t->height;
-        pc->tex_scale[n][2] = nv2a_uv_snap(t, nv2a_host_render_scale(), 0);
+        pc->tex_scale[n][2] = nv2a_uv_snap(t, scale, 0);
         memcpy(pc->bump[n], t->bump, sizeof pc->bump[n]);
         pc->bumpls[n][0] = t->bump_scale;
         pc->bumpls[n][1] = t->bump_offset;
@@ -469,6 +511,22 @@ void nv2a_ps_consts_rt(struct nv2a_ps_consts *pc, int n,
     if (!nv2a_tex_size_from_format(t->color)) {
         pc->tex_scale[n][0] = 1.0f / (float)w;
         pc->tex_scale[n][1] = 1.0f / (float)h;
+    } else if (t->width && t->height) {
+        /* Normalised coordinates span the texture's own size, of which the
+         * target holds the top-left w x h. A swizzled surface is a power of
+         * two drawn under a smaller clip: Shadow the Hedgehog draws its
+         * 512x512 scene surface under a 512x384 clip and reads it back as a
+         * 512x512 texture, v 0..0.75 for the frame. Spread over the target,
+         * v 0.75 read row 288 and its heat haze showed a shifted, stretched
+         * copy of the scene in a hard-edged box.
+         * The same rule reads a target grown by a larger clip of its
+         * surface (surface()) at its top-left, where the texture's texels
+         * are. A texture larger than the target reads past its edge from
+         * w/tw on; the host sampler's WRAP or MIRROR then repeats at the
+         * target's edge, not at 1.0, but both readings land on memory the
+         * clip never drew. */
+        pc->tex_scale[n][0] = (float)t->width / (float)w;
+        pc->tex_scale[n][1] = (float)t->height / (float)h;
     }
     pc->tex_scale[n][2] = 0.0f;
 }
@@ -603,6 +661,7 @@ void nv2a_occ_set_scale(struct nv2a_occ *o, unsigned scale)
     o->ret_drop += (uint64_t)o->nret;
     o->nret = 0;
     o->scale = scale;
+    o->target = 0;
 }
 
 void nv2a_occ_set_delay(struct nv2a_occ *o, uint64_t us)
@@ -618,6 +677,16 @@ void nv2a_occ_set_settle(struct nv2a_occ *o, uint64_t us)
 void nv2a_occ_set_trace(struct nv2a_occ *o, int on)
 {
     o->trace = on;
+}
+
+void nv2a_occ_set_spin(struct nv2a_occ *o, int on)
+{
+    o->spin = on;
+}
+
+void nv2a_occ_set_boolean(struct nv2a_occ *o, int on)
+{
+    o->boolean = on;
 }
 
 uint32_t nv2a_occ_scale_count(uint64_t samples, unsigned scale)
@@ -643,6 +712,7 @@ static void occ_begin(struct nv2a_occ *o)
         return;
     }
     o->ops->begin(o->ops->ctx, q);
+    o->seg_n[o->nseg] = o->target ? o->target : o->scale;
     o->seg[o->nseg++] = q;
     o->open = 1;
 }
@@ -655,13 +725,26 @@ static void occ_end(struct nv2a_occ *o)
     o->open = 0;
 }
 
+void nv2a_occ_target_scale(struct nv2a_occ *o, unsigned n)
+{
+    o->target = n;
+    /* With every segment taken the split could only end the open one and
+     * fail to begin the next, dropping the rest of the report's draws.
+     * The open one carries on instead, its later draws divided by the
+     * scale it began at: a count off by the ratio beats one of zero. */
+    if (o->open && o->nseg < NV2A_OCC_SEG && o->seg_n[o->nseg - 1] != (n ? n : o->scale)) {
+        occ_end(o);
+        occ_begin(o);
+    }
+}
+
 /* 1 when every query of the report has its result (summed into *count).
  * delay_us holds a result back as a slow host GPU would. */
 static int occ_ready(struct nv2a_occ *o, const struct nv2a_occ_report *p,
                      int flush, uint64_t now, uint32_t *count)
 {
-    uint64_t sum = 0;
-    int i;
+    uint64_t sum = 0, guest = 0;
+    int i, mixed = 0;
     if (o->delay_us && now - p->t0 < o->delay_us)
         return 0;
     for (i = 0; i < p->n; i++) {
@@ -669,8 +752,18 @@ static int occ_ready(struct nv2a_occ *o, const struct nv2a_occ_report *p,
         if (!o->ops->result(o->ops->ctx, p->q[i], flush, &v))
             return 0;
         sum += v;
+        guest += nv2a_occ_scale_count(v, p->qn[i]);
+        mixed |= p->qn[i] != p->qn[0];
     }
-    *count = nv2a_occ_scale_count(sum, o->scale);
+    /* Queries at one scale are summed, then divided (the rounding of one
+     * count); a test drawn into targets of two scales, each divided by its
+     * own. */
+    *count = mixed ? (guest > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)guest)
+                   : nv2a_occ_scale_count(sum, p->n ? p->qn[0] : o->scale);
+    /* A boolean query (GLES's ANY_SAMPLES_PASSED) or its preview on a
+     * counting backend: visible reads as NV2A_OCC_VISIBLE, as a fallback. */
+    if (o->boolean && *count)
+        *count = NV2A_OCC_VISIBLE;
     return 1;
 }
 
@@ -689,6 +782,16 @@ static void occ_result_in(struct nv2a_occ *o, const struct nv2a_occ_report *p,
     for (b = 0; b < NV2A_OCC_AGES - 1 && age >= edge[b]; b++)
         ;
     o->age[b]++;
+    /* The ordinal's count, unless a later flip's is there already. */
+    if (p->ord < NV2A_OCC_ORDS) {
+        struct nv2a_occ_ord *d = &o->byord[p->ord];
+        if (!d->have || d->flip <= p->flip) {
+            d->count = count;
+            d->t0 = p->t0;
+            d->flip = p->flip;
+            d->have = 1;
+        }
+    }
     for (i = 0; i < o->nlast; i++)
         if (o->last[i].va == p->va) {
             if (o->last[i].t0 <= p->t0) {
@@ -716,6 +819,8 @@ static void occ_finish(struct nv2a_occ *o, struct nv2a_occ_report *p,
                        uint32_t count)
 {
     nv2a_report_write(o->mem, p->va, count);
+    if (nv2a_occ_census)
+        nv2a_occ_census(count);
     o->vis += count != 0;
     occ_put_all(o, p);
 }
@@ -820,6 +925,8 @@ static int occ_crowded(const struct nv2a_occ *o, int i)
     return 0;
 }
 
+uint64_t nv2a_occ_wait_us;
+
 void nv2a_occ_settle(struct nv2a_occ *o)
 {
     uint64_t now;
@@ -833,13 +940,24 @@ void nv2a_occ_settle(struct nv2a_occ *o)
     /* One budget a frame, not a walk: a title testing a dozen times a frame
      * on a host far behind would otherwise wait a dozen times over. */
     if (o->npend && o->frame_wait_us < o->settle_us) {
-        uint64_t left = o->settle_us - o->frame_wait_us, w;
+        uint64_t left = o->settle_us - o->frame_wait_us, w, el;
         uint64_t t = o->ops->now_us(o->ops->ctx);
-        while (o->npend && o->ops->now_us(o->ops->ctx) - t < left)
+        while (o->npend && (el = o->ops->now_us(o->ops->ctx) - t) < left) {
+            /* Wait on the oldest report's last query: reports end in
+             * stream order, so when it is in the others mostly are too,
+             * and one poll after the wait takes them. Polling every query
+             * in the loop instead cost a flushing GetData each on D3D11. */
+            const struct nv2a_occ_report *p = &o->pend[0];
+            if (o->ops->wait && !o->spin && p->n && !p->overflow
+                    && o->ops->wait(o->ops->ctx, p->q[p->n - 1], left - el) >= 0)
+                o->waits++;
+            o->settle_polls++;
             nv2a_occ_poll(o, 1);
+        }
         w = o->ops->now_us(o->ops->ctx) - t;
         o->frame_wait_us += w;
         o->settle_wait_us += w;
+        nv2a_occ_wait_us += w;
     }
     if (!o->npend)
         return;
@@ -847,6 +965,8 @@ void nv2a_occ_settle(struct nv2a_occ *o)
     for (i = 0; i < o->npend; i++) {
         struct nv2a_occ_report *p = &o->pend[i];
         uint32_t count = NV2A_OCC_VISIBLE;
+        /* have: 1 the address's own last count, 2 a lone test's slot
+         * beside, 3 the ordinal's count from the frame before, 0 none. */
         int have = 0, kn = -1, lone = !occ_crowded(o, i);
         /* A last count older than NV2A_OCC_LATE_US belongs to another
          * screen (BLiNX 2's LOAD GAME reuses a slot its boot tested, with
@@ -873,20 +993,37 @@ void nv2a_occ_settle(struct nv2a_occ *o)
             count = o->last[kn].count;
             have = 2;
         }
+        /* Still none: what the same ordinal got in the frame before (or
+         * the one before that; Quantum Redshift's flares;
+         * nv2a_backend_common.h). Older than two flips the index names an
+         * unrelated object, and a screen change within NV2A_OCC_LATE_US
+         * would hand down its zeros. */
+        if (!have && p->ord < NV2A_OCC_ORDS) {
+            const struct nv2a_occ_ord *d = &o->byord[p->ord];
+            if (d->have && d->flip < p->flip && d->flip + 2 >= p->flip
+                    && now - d->t0 <= NV2A_OCC_LATE_US) {
+                count = d->count;
+                have = 3;
+            }
+        }
         nv2a_report_write(o->mem, p->va, count);
+        if (nv2a_occ_census)
+            nv2a_occ_census(count);
         o->vis += count != 0;
         o->settled++;
         if (have == 1)
             o->stale++;
+        else if (have == 3)
+            o->ordinal++;
         else if (have)
             o->beside++;
         else
             o->first++;
         if (o->trace && o->trace_n < 64) {
             o->trace_n++;
-            fprintf(stderr, "[OCC] settle (flip %llu) va 0x%08X count %u (%s) age %llu us\n",
-                    (unsigned long long)o->flips, p->va, count,
-                    have == 1 ? "stale" : have ? "beside" : "first",
+            fprintf(stderr, "[OCC] settle (flip %llu) va 0x%08X ord %u count %u (%s) age %llu us\n",
+                    (unsigned long long)o->flips, p->va, p->ord, count,
+                    have == 1 ? "stale" : have == 3 ? "ordinal" : have ? "beside" : "first",
                     (unsigned long long)(now - p->t0));
         }
         if (o->nret >= NV2A_OCC_PENDING) {
@@ -907,21 +1044,26 @@ void nv2a_occ_summary(const struct nv2a_occ *o, const char *tag)
 {
     fprintf(stderr, "%s occ totals: %llu reports, %llu visible, %llu late,"
             " %llu superseded,"
-            " settled %llu (stale %llu, beside %llu, first %llu),"
+            " settled %llu (stale %llu, ordinal %llu, beside %llu, first %llu),"
             " %llu amended,"
             " %llu retired dropped,"
-            " settle wait %llu us\n", tag,
+            " settle wait %llu us (%llu waits, %llu polls),"
+            " %llu host-pass pauses\n", tag,
             (unsigned long long)o->reports,
             (unsigned long long)o->vis,
             (unsigned long long)o->late,
             (unsigned long long)o->super,
             (unsigned long long)o->settled,
             (unsigned long long)o->stale,
+            (unsigned long long)o->ordinal,
             (unsigned long long)o->beside,
             (unsigned long long)o->first,
             (unsigned long long)o->amended,
             (unsigned long long)o->ret_drop,
-            (unsigned long long)o->settle_wait_us);
+            (unsigned long long)o->settle_wait_us,
+            (unsigned long long)o->waits,
+            (unsigned long long)o->settle_polls,
+            (unsigned long long)o->pauses);
     if (o->trace)
         fprintf(stderr, "%s occ result age: <1ms %llu <2 %llu <4 %llu <8 %llu"
                 " <16 %llu <33 %llu <66 %llu >=66 %llu\n", tag,
@@ -938,6 +1080,24 @@ void nv2a_occ_zpass(struct nv2a_occ *o, int enable)
         occ_begin(o);
     else
         occ_end(o);
+}
+
+void nv2a_occ_pause(struct nv2a_occ *o)
+{
+    if (!o->open)
+        return;
+    occ_end(o);
+    o->paused = 1;
+    o->pauses++;
+}
+
+void nv2a_occ_resume(struct nv2a_occ *o)
+{
+    if (!o->paused)
+        return;
+    o->paused = 0;
+    if (o->en)
+        occ_begin(o);
 }
 
 void nv2a_occ_zpass_clear(struct nv2a_occ *o)
@@ -993,8 +1153,15 @@ void nv2a_occ_report(struct nv2a_occ *o, uint32_t va, int sync)
     p->overflow = o->ovf;
     p->t0 = o->ops->now_us(o->ops->ctx);
     p->flip = o->flips;
-    for (i = 0; i < o->nseg; i++)
+    if (o->ord_flip != o->flips) {
+        o->ord_flip = o->flips;
+        o->ord_next = 0;
+    }
+    p->ord = o->ord_next++;
+    for (i = 0; i < o->nseg; i++) {
         p->q[i] = o->seg[i];
+        p->qn[i] = o->seg_n[i];
+    }
     /* The report owns them now; a report with no clear before the next one
      * counts from here (the XDK always clears first). */
     o->nseg = 0;
@@ -1025,6 +1192,12 @@ static unsigned s_req_mask;
 static atomic_flag s_req_lock = ATOMIC_FLAG_INIT;
 static atomic_uint s_req_pending;
 static atomic_uint s_opts_gen;
+/* NV2A_OPT_PACK_FILE: the pack to load at the flip, "" for none, and what
+ * the last such load did, both under s_req_lock (the menu reads the one
+ * and writes the other from its own thread). */
+static char s_req_pack[1024];
+static char s_pack_said[160];
+static unsigned s_pack_seq;
 
 /* The pack's enable bits from pack_off. A change of what the pack matches
  * bumps nv2a_tex_pack_gen() (in nv2a_tex_pack), which every backend's
@@ -1038,10 +1211,147 @@ static void pack_apply_off(unsigned off)
     nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, !(off & NV2A_PACK_OFF_WORLD));
 }
 
+/* The device's largest texture side (nv2a_host_set_max_dim), 0 before a
+ * backend sets it; and the render_scale last asked for, which a device
+ * limit that arrives later fits again (the log names the player's value). */
+static uint32_t s_host_max_dim;
+static unsigned s_scale_asked;
+/* The frame the scale is fitted to (nv2a_host_scale_frame): the largest
+ * display mode seen, w << 16 | h, 0 before the first; and whether a flip
+ * has run, after which targets may exist at the scale in use. */
+static atomic_uint s_scale_wh;
+static atomic_int s_scale_live;
+
+/* render.scale lowered to what the frame takes on this device
+ * (nv2a_host_scale_max), with one line when it is: a target past the GPU's
+ * texture limit cannot be made, and the per-target fallback of
+ * nv2a_host_size would leave the frame at one scale and its buffers at
+ * another. Said again only for another value. */
+static void scale_frame(uint32_t *w, uint32_t *h);
+
+static unsigned scale_fit_device(unsigned asked)
+{
+    static unsigned said_asked, said_used;
+    unsigned used, top;
+
+    if (asked <= 1)
+        return asked;
+    top = nv2a_host_scale_max();
+    used = asked > top ? top : asked;
+    if (used != asked && (asked != said_asked || used != said_used)) {
+        said_asked = asked;
+        said_used = used;
+        uint32_t w, h;
+        scale_frame(&w, &h);
+        fprintf(stderr, "[ENHANCE] render.scale=%u: a %ux%u frame at that scale is past"
+                " this GPU's %u-texel texture limit; using %u\n", asked,
+                nv2a_host_window_w(w, h, 1), h, nv2a_host_max_dim(), used);
+    }
+    return used;
+}
+
 void nv2a_host_opts_set(const struct nv2a_host_opts *o)
 {
     s_host_opts = *o;
+    s_scale_asked = o->render_scale;
+    s_host_opts.render_scale = scale_fit_device(o->render_scale);
     pack_apply_off(o->pack_off);
+}
+
+static void req_lock(void);
+static void req_unlock(void);
+
+/* Fit the asked scale again after its top moved (a device limit, a larger
+ * display mode). Before the first flip no target exists yet, so the
+ * backend making its device takes the new scale as it is. After it, the
+ * refit is a request like the menu's, applied at the next flip
+ * (nv2a_host_opts_apply): the backends see NV2A_OPT_SCALE and drop every
+ * target, depth buffer and depth-only surface made at the old scale
+ * (scale_drop) and divide occlusion counts by the new one
+ * (nv2a_occ_set_scale), so no buffer of one scale is attached with a
+ * target of another. A request the player already has in flight is left
+ * as it is: its apply fits it to the same top. */
+static void scale_refit(void)
+{
+    unsigned want = scale_fit_device(s_scale_asked);
+
+    if ((want > 1 ? want : 1) == nv2a_host_render_scale())
+        return;
+    if (!atomic_load_explicit(&s_scale_live, memory_order_acquire)) {
+        s_host_opts.render_scale = want;
+        atomic_fetch_add_explicit(&s_opts_gen, 1u, memory_order_release);
+        return;
+    }
+    req_lock();
+    if (!(s_req_mask & NV2A_OPT_SCALE)) {
+        s_req_opts.render_scale = s_scale_asked;
+        s_req_mask |= NV2A_OPT_SCALE;
+    }
+    req_unlock();
+    atomic_store_explicit(&s_req_pending, 1u, memory_order_release);
+}
+
+void nv2a_host_set_max_dim(uint32_t max_dim)
+{
+    s_host_max_dim = max_dim;
+    scale_refit();
+}
+
+uint32_t nv2a_host_max_dim(void)
+{
+    return s_host_max_dim ? s_host_max_dim : NV2A_HOST_MAX_DIM_DEFAULT;
+}
+
+unsigned nv2a_host_render_scale_asked(void)
+{
+    return s_scale_asked;
+}
+
+/* The frame the scale is fitted to: the largest display mode the title
+ * has set, never below 640x480 (the frame at boot, before a mode). Only
+ * ever larger, so the top only comes down: the scale cannot swing between
+ * two values with the modes a title alternates, each swing costing every
+ * target. */
+static void scale_frame(uint32_t *w, uint32_t *h)
+{
+    uint32_t v = atomic_load_explicit(&s_scale_wh, memory_order_relaxed);
+    *w = v >> 16 > 640u ? v >> 16 : 640u;
+    *h = (v & 0xFFFFu) > 480u ? v & 0xFFFFu : 480u;
+}
+
+void nv2a_host_scale_frame(uint32_t w, uint32_t h)
+{
+    uint32_t v = atomic_load_explicit(&s_scale_wh, memory_order_relaxed), nw, nh;
+
+    atomic_store_explicit(&s_scale_live, 1, memory_order_release);
+    if (!w || !h || w >= 65536u || h >= 65536u)
+        return;
+    nw = w > v >> 16 ? w : v >> 16;
+    nh = h > (v & 0xFFFFu) ? h : v & 0xFFFFu;
+    if ((nw << 16 | nh) == v)
+        return;
+    atomic_store_explicit(&s_scale_wh, nw << 16 | nh, memory_order_relaxed);
+    scale_refit();
+}
+
+unsigned nv2a_host_scale_max(void)
+{
+    uint32_t w, h;
+    scale_frame(&w, &h);
+    return nv2a_host_scale_fit(NV2A_HOST_SCALE_LIMIT, nv2a_host_window_w(w, h, 1), h,
+                               nv2a_host_max_dim());
+}
+
+void nv2a_host_target_fail(const char *what, uint32_t hw, uint32_t hh, unsigned n)
+{
+    static unsigned said_n;
+
+    if (n <= 1 || said_n == n)
+        return;
+    said_n = n;
+    fprintf(stderr, "[ENHANCE] render.scale=%u: a %ux%u host %s could not be made (out of"
+            " video memory?); what is drawn to it is lost. A lower render.scale fits\n", n,
+            hw, hh, what);
 }
 
 static void req_lock(void)
@@ -1076,15 +1386,79 @@ void nv2a_host_opts_request(const struct nv2a_host_opts *o, unsigned mask)
         s_req_opts.overscan = o->overscan;
     if (mask & NV2A_OPT_SNAP2D)
         s_req_opts.snap_2d = o->snap_2d;
-    s_req_mask |= mask;
+    if (mask & NV2A_OPT_DETILE)
+        s_req_opts.detile = o->detile;
+    s_req_mask |= mask & ~NV2A_OPT_PACK_FILE;
     req_unlock();
     atomic_store_explicit(&s_req_pending, 1u, memory_order_release);
+}
+
+void nv2a_host_pack_request(const char *path)
+{
+    req_lock();
+    snprintf(s_req_pack, sizeof s_req_pack, "%s", path ? path : "");
+    s_req_mask |= NV2A_OPT_PACK_FILE;
+    req_unlock();
+    atomic_store_explicit(&s_req_pending, 1u, memory_order_release);
+}
+
+unsigned nv2a_host_pack_status(char *out, size_t n)
+{
+    unsigned seq;
+    req_lock();
+    seq = s_pack_seq;
+    if (out && n)
+        snprintf(out, n, "%s", s_pack_said);
+    req_unlock();
+    return seq;
+}
+
+/* The pack the menu picked, on the walker at the flip: the only thread that
+ * uploads, so no draw holds an entry across the swap. The load bumps
+ * nv2a_tex_pack_gen() and every cached texture uploads again. */
+static void pack_apply_file(const char *path)
+{
+    char err[128], said[sizeof s_pack_said];
+    int n;
+    if (!*path) {
+        nv2a_tex_pack_unload();
+        snprintf(said, sizeof said, "none");
+        fprintf(stderr, "[ENHANCE] textures.pack live: none\n");
+    } else if ((n = nv2a_tex_pack_load(path, err, sizeof err)) < 0) {
+        snprintf(said, sizeof said, "%s", err);
+        fprintf(stderr, "[ENHANCE] textures.pack live: %s: %s; no pack\n", path, err);
+    } else {
+        snprintf(said, sizeof said, "%d entries", n);
+        fprintf(stderr, "[ENHANCE] textures.pack live: %s (%d entries: %u ui, %u font,"
+                " %u text, %u world; v%u; %u marked detile)\n", path, n,
+                nv2a_tex_pack_kind_count(XRTP_KIND_ART), nv2a_tex_pack_kind_count(XRTP_KIND_FONT),
+                nv2a_tex_pack_kind_count(XRTP_KIND_TEXT),
+                nv2a_tex_pack_kind_count(XRTP_KIND_WORLD), nv2a_tex_pack_version(),
+                nv2a_tex_pack_detile_count());
+        if (nv2a_tex_pack_recolour_count())
+            fprintf(stderr, "[ENHANCE] textures.pack live: %u recolour entries\n",
+                    nv2a_tex_pack_recolour_count());
+        /* textures.edits, kept from the start, layered over the pick. */
+        if (nv2a_tex_pack_edits_loaded())
+            fprintf(stderr, "[ENHANCE] textures.edits live: %s (%u entries: %u replace,"
+                    " %u new)\n", nv2a_tex_pack_edits_path(), nv2a_tex_pack_edits_count(),
+                    nv2a_tex_pack_edits_replaced(),
+                    nv2a_tex_pack_edits_count() - nv2a_tex_pack_edits_replaced());
+        else if (*nv2a_tex_pack_edits_path())
+            fprintf(stderr, "[ENHANCE] textures.edits live: %s: %s; base pack alone\n",
+                    nv2a_tex_pack_edits_path(), nv2a_tex_pack_edits_error());
+    }
+    req_lock();
+    memcpy(s_pack_said, said, sizeof s_pack_said);
+    s_pack_seq++;
+    req_unlock();
 }
 
 unsigned nv2a_host_opts_apply(void)
 {
     struct nv2a_host_opts r;
     unsigned mask, changed = 0;
+    char pack[sizeof s_req_pack];
 
     if (!atomic_load_explicit(&s_req_pending, memory_order_acquire))
         return 0;
@@ -1093,9 +1467,19 @@ unsigned nv2a_host_opts_apply(void)
     r = s_req_opts;
     mask = s_req_mask;
     s_req_mask = 0;
+    memcpy(pack, s_req_pack, sizeof pack);
     req_unlock();
 
+    if (mask & NV2A_OPT_PACK_FILE) {
+        pack_apply_file(pack);
+        changed |= NV2A_OPT_PACK_FILE;
+    }
+
     /* Scale 0 and 1 both mean guest size: not a change. */
+    if (mask & NV2A_OPT_SCALE) {
+        s_scale_asked = r.render_scale;
+        r.render_scale = scale_fit_device(r.render_scale);
+    }
     if ((mask & NV2A_OPT_SCALE)
         && (r.render_scale > 1 ? r.render_scale : 1) != nv2a_host_render_scale()) {
         s_host_opts.render_scale = r.render_scale;
@@ -1147,6 +1531,10 @@ unsigned nv2a_host_opts_apply(void)
         s_host_opts.snap_2d = r.snap_2d != 0;
         changed |= NV2A_OPT_SNAP2D;
     }
+    if ((mask & NV2A_OPT_DETILE) && !r.detile != !s_host_opts.detile) {
+        s_host_opts.detile = r.detile != 0;
+        changed |= NV2A_OPT_DETILE;
+    }
     if (changed)
         atomic_fetch_add_explicit(&s_opts_gen, 1u, memory_order_release);
     return changed;
@@ -1155,6 +1543,38 @@ unsigned nv2a_host_opts_apply(void)
 uint32_t nv2a_host_opts_gen(void)
 {
     return atomic_load_explicit(&s_opts_gen, memory_order_acquire);
+}
+
+/* present.vsync: written by the menu's thread, read at every present. */
+static atomic_int s_vsync_mode;
+
+void nv2a_host_vsync_set(int mode)
+{
+    if (mode != NV2A_VSYNC_ON && mode != NV2A_VSYNC_OFF)
+        mode = NV2A_VSYNC_STOCK;
+    atomic_store_explicit(&s_vsync_mode, mode, memory_order_relaxed);
+}
+
+int nv2a_host_vsync_mode(void)
+{
+    return atomic_load_explicit(&s_vsync_mode, memory_order_relaxed);
+}
+
+int nv2a_host_vsync(int stock)
+{
+    int m = nv2a_host_vsync_mode();
+    return m == NV2A_VSYNC_ON ? 1 : m == NV2A_VSYNC_OFF ? 0 : stock != 0;
+}
+
+int nv2a_host_vsync_stock(const char *v, int dflt)
+{
+    if (!v || !strcmp(v, "stock"))
+        return dflt != 0;
+    if (!strcmp(v, "on"))
+        return 1;
+    if (!strcmp(v, "off"))
+        return 0;
+    return *v && *v != '0';
 }
 
 const struct nv2a_host_opts *nv2a_host_opts(void)
@@ -1184,12 +1604,89 @@ unsigned nv2a_bump_sources(const struct nv2a_stage st[4], int combiner,
     return m;
 }
 
+uint64_t nv2a_stage_palette_hash(const uint8_t *mem, const struct nv2a_stage *t)
+{
+    return nv2a_tex_hash(mem + t->palette, t->pal_len * 4u, NV2A_TEX_HASH_SEED);
+}
+
 uint64_t nv2a_stage_hash(const uint8_t *mem, const struct nv2a_stage *t, uint32_t bytes)
 {
     uint64_t h = nv2a_tex_hash(mem + t->offset, bytes, NV2A_TEX_HASH_SEED);
     if (t->color == NV2A_TEX_P8)
-        h ^= nv2a_tex_hash(mem + t->palette, t->pal_len * 4u, NV2A_TEX_HASH_SEED) * 31u;
+        h ^= nv2a_stage_palette_hash(mem, t) * 31u;
     return h;
+}
+
+uint64_t nv2a_stage_plane_hash(const uint8_t *mem, const struct nv2a_stage *t)
+{
+    return nv2a_tex_hash(mem + t->offset,
+                         nv2a_tex_extent(t->color, t->width, t->height, t->pitch, t->levels),
+                         NV2A_TEX_HASH_SEED);
+}
+
+uint64_t nv2a_stage_top_hash(const uint8_t *mem, const struct nv2a_stage *t)
+{
+    uint32_t top;
+    /* A one-level upload's full hash is this one already; a cube map has
+     * no pack entry; a linear texture's pitch-based bytes are one level. */
+    if (t->levels < 2 || t->cube
+            || !(d3d8_format_dxt_block_bytes(t->color) || d3d8_format_is_swizzled(t->color)))
+        return 0;
+    top = nv2a_tex_extent(t->color, t->width, t->height, t->pitch, 1);
+    return top ? nv2a_stage_hash(mem, t, top) : 0;
+}
+
+struct nv2a_tex_pack_entry *nv2a_stage_pack_find(const uint8_t *mem, const struct nv2a_stage *t,
+                                                 uint64_t hash)
+{
+    struct nv2a_tex_pack_entry *e = nv2a_tex_pack_find(hash, t->width, t->height);
+    if (!e && t->color == NV2A_TEX_P8 && !t->cube && nv2a_tex_pack_recolour_count())
+        e = nv2a_tex_pack_find_recolour(nv2a_stage_plane_hash(mem, t),
+                                        nv2a_stage_palette_hash(mem, t), t->width, t->height);
+    /* The full hash covers every level the stage binds, but a game's load
+     * often rebuilds the small levels of a file's chain (re-encodes those
+     * under 4x4, or generates the levels a short file lacks), and the LOD
+     * clamp of each draw decides how many levels are hashed. Level 0 is the
+     * file's own bytes in all of these, so on a miss the hash of level 0
+     * alone names the file texture a pack keys from the disc. Only on an
+     * exact miss, so a texture the pack already serves, and every stock
+     * run, never pays for it. An exact entry of a class switched off is no
+     * miss: the owner wants that texture stock, and its level-0 key may name
+     * an entry of a class still on. */
+    if (!e && !nv2a_tex_pack_exact_only() && !nv2a_tex_pack_holds(hash, t->width, t->height)) {
+        uint64_t top = nv2a_stage_top_hash(mem, t);
+        if (top && (e = nv2a_tex_pack_find(top, t->width, t->height)) != NULL)
+            nv2a_tex_pack_count_top_hit();
+    }
+    return e;
+}
+
+struct nv2a_tex_pack_entry *nv2a_stage_stock_find(const uint8_t *mem, const struct nv2a_stage *t,
+                                                  uint64_t hash)
+{
+    struct nv2a_tex_pack_entry *e;
+    uint64_t top;
+    if (!nv2a_tex_pack_stock_count() || t->cube || t->color == NV2A_TEX_P8
+            || !(d3d8_format_dxt_block_bytes(t->color) || d3d8_format_is_swizzled(t->color)))
+        return NULL;
+    if ((e = nv2a_tex_pack_find_stock(hash, t->width, t->height, t->levels)) != NULL)
+        return e;
+    /* The cache is built from the game's files, so most of its keys are
+     * level 0's: the rebuilt small levels are the same story as the pack's
+     * (nv2a_stage_pack_find). */
+    if (nv2a_tex_pack_exact_only() || !(top = nv2a_stage_top_hash(mem, t)))
+        return NULL;
+    if ((e = nv2a_tex_pack_find_stock(top, t->width, t->height, t->levels)) != NULL)
+        nv2a_tex_pack_count_stock_top_hit();
+    return e;
+}
+
+const uint32_t *nv2a_stage_pack_texels(const uint8_t *mem, const struct nv2a_stage *t,
+                                       struct nv2a_tex_pack_entry *e)
+{
+    if (e && (e->flags & XRTP_FLAG_RECOLOUR))
+        return nv2a_tex_pack_recolour(e, (const uint32_t *)(mem + t->palette), t->pal_len);
+    return nv2a_tex_pack_texels(e);
 }
 
 unsigned nv2a_stage_aniso(const struct nv2a_stage *t, int mip, int min_linear,
@@ -1403,12 +1900,22 @@ void nv2a_aspect_box(const uint32_t box[4], uint32_t w, uint32_t h, uint32_t pad
     }
 }
 
+unsigned nv2a_host_scale_fit(unsigned scale, uint32_t w, uint32_t h, uint32_t max_dim)
+{
+    unsigned n = scale > 1 ? scale : 1;
+    /* Divided, not stepped down: the scale has no fixed top, so a loop
+     * from it could run for millions of steps. */
+    if (w && max_dim / w < n)
+        n = max_dim / w;
+    if (h && max_dim / h < n)
+        n = max_dim / h;
+    return n > 1 ? n : 1;
+}
+
 unsigned nv2a_host_size(uint32_t w, uint32_t h, unsigned scale, uint32_t max_dim,
                         uint32_t *hw, uint32_t *hh)
 {
-    unsigned n = scale > 1 ? scale : 1;
-    while (n > 1 && ((uint64_t)w * n > max_dim || (uint64_t)h * n > max_dim))
-        n--;
+    unsigned n = nv2a_host_scale_fit(scale, w, h, max_dim);
     *hw = w * n;
     *hh = h * n;
     return n;
@@ -1467,6 +1974,41 @@ int nv2a_present_chain_rect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint
     if (surface_internal && filter == NV2A_PRESENT_INTEGER)
         filter = NV2A_PRESENT_LINEAR;
     return nv2a_present_rect(src_w, src_h, dst_w, dst_h, filter, r);
+}
+
+int nv2a_present_held_filter(int filter, int compositor, int down)
+{
+    if (!compositor && !down && filter == NV2A_PRESENT_NEAREST)
+        return NV2A_PRESENT_NEAREST;
+    return NV2A_PRESENT_LINEAR;
+}
+
+void nv2a_present_hold_size(int compositor, uint32_t cw, uint32_t ch, uint32_t mw, uint32_t mh,
+                            uint32_t *w, uint32_t *h)
+{
+    *w = cw;
+    *h = ch;
+    if (!compositor || !mw || !mh)
+        return;
+    if (!cw || !ch) {
+        *w = mw;
+        *h = mh;
+        return;
+    }
+    /* The largest cw:ch rectangle in the monitor, rounded to the nearest
+     * pixel: the compositor fits it to its output exactly as it fitted
+     * the client area. */
+    if ((uint64_t)cw * mh > (uint64_t)ch * mw) {
+        *w = mw;
+        *h = (uint32_t)(((uint64_t)ch * mw * 2 + cw) / ((uint64_t)cw * 2));
+    } else {
+        *h = mh;
+        *w = (uint32_t)(((uint64_t)cw * mh * 2 + ch) / ((uint64_t)ch * 2));
+    }
+    if (!*w)
+        *w = 1;
+    if (!*h)
+        *h = 1;
 }
 
 void nv2a_present_chain_source(uint32_t hw, uint32_t hh, unsigned n, int lines,
@@ -1835,4 +2377,244 @@ int nv2a_aspect_uv_tracks(const float (*xy)[2], const float (*uv)[2], uint32_t n
             return 0;
     }
     return 1;
+}
+
+/* ---- native vertex streams (the stream planner) ------------------------ */
+
+static uint32_t vs_swz(uint32_t c)
+{
+    return (c & 0xFF00FF00u) | (c >> 16 & 0xFFu) | (c & 0xFFu) << 16;
+}
+
+int nv2a_vstream_plan(const struct nv2a_pb_draw *d, const int *slot, uint32_t n,
+                      const float (*inl)[4], const uint8_t *mem, uint32_t hi,
+                      unsigned caps, struct nv2a_vstream_plan *p)
+{
+    uint32_t i, at = 0, key = 2166136261u, nlive = 0, nnat = 0, s = 0;
+    uintptr_t base = UINTPTR_MAX;
+    int block = 1;
+
+    if (n > sizeof p->in / sizeof p->in[0])
+        return 0;
+    p->n = n;
+    p->block = NULL;
+    p->span = 0;
+    p->gstride = 0;
+    p->swz = 0;
+    p->xmask = 0;
+    for (i = 0; i < n; i++) {
+        struct nv2a_vstream_in *q = &p->in[i];
+        const VertexAttr *a = &d->attr[slot[i]];
+        uint32_t comp = 4, bytes = 0, off = a->offset;
+        int typed = a->type == NV2A_VTX_D3DCOLOR || a->type == NV2A_VTX_FLOAT
+                    || a->type == NV2A_VTX_UBYTE || a->type == NV2A_VTX_S1
+                    || a->type == NV2A_VTX_S32K || a->type == NV2A_VTX_CMP;
+
+        memset(q, 0, sizeof *q);
+        q->src = (uint32_t)slot[i];
+        memcpy(q->value, inl[slot[i]], sizeof q->value);
+        q->ilim = UINT32_MAX;
+        /* fetch's "no value": the inline one for every vertex */
+        if (!a->size || !typed || (!d->inline_data && !off))
+            continue;
+        bytes = nv2a_vtx_bytes(a->type, a->size, &comp);
+        q->ptr = d->inline_data ? (const uint8_t *)d->inline_buf + off : mem + off;
+        q->astride = a->stride;
+        q->bytes = bytes;
+        q->type = a->type;
+        q->asize = a->size;
+        if (d->inline_data) {
+            if ((size_t)off + bytes > d->inline_bytes)
+                continue;
+            if (a->stride)
+                q->ilim = (uint32_t)((d->inline_bytes - off - bytes) / a->stride);
+        }
+        if (!a->stride) {
+            /* one element for every vertex (pb_stride0) */
+            float f[4];
+            if (nv2a_vtx_decode(a->type, a->size, q->ptr, f))
+                memcpy(q->value, f, sizeof f);
+            continue;
+        }
+        q->size = (uint8_t)(a->size < 4 ? a->size : 4);
+        switch (a->type) {
+        case NV2A_VTX_D3DCOLOR:
+            q->fmt = caps & NV2A_VSTREAM_BGRA ? NV2A_VFMT_BGRA8N : NV2A_VFMT_RGBA8N;
+            q->size = 4;
+            break;
+        case NV2A_VTX_FLOAT: q->fmt = NV2A_VFMT_F32; break;
+        case NV2A_VTX_UBYTE: q->fmt = NV2A_VFMT_U8N; break;
+        case NV2A_VTX_S1:    q->fmt = NV2A_VFMT_S16N; break;
+        case NV2A_VTX_S32K:  q->fmt = NV2A_VFMT_S16; break;
+        default:             q->fmt = NV2A_VFMT_F32X4; q->size = 4; break;
+        }
+        /* an inline payload shorter than the vertex range: per vertex, as
+         * fetch, the inline value past its end */
+        if (hi > q->ilim) {
+            q->fmt = NV2A_VFMT_F32X4;
+            q->size = 4;
+        }
+        nlive++;
+        if (q->fmt == NV2A_VFMT_F32X4)
+            continue;   /* decoded beside the block, not read from it */
+        nnat++;
+        if ((s && a->stride != s) || a->stride % 4u || a->stride > 2048u)
+            block = 0;
+        s = a->stride;
+        if ((uintptr_t)q->ptr < base)
+            base = (uintptr_t)q->ptr;
+    }
+    if (!nlive) {
+        p->stride = 0;
+        p->key = key ^ n;
+        return 1;
+    }
+    /* One interleaved guest array: its vertex starts the host's when every
+     * input the host reads lies inside one stride from the lowest and keeps
+     * its own alignment there (the host vertex starts at a multiple of 4).
+     * What the host cannot read (BLiNX 1's CMP normals inside its 28- and
+     * 108-byte vertices) follows it as float4s. */
+    if (!nnat)
+        block = 0;
+    for (i = 0; block && i < n; i++) {
+        const struct nv2a_vstream_in *q = &p->in[i];
+        uintptr_t rel;
+        uint32_t al;
+        if (q->fmt == NV2A_VFMT_CONST || q->fmt == NV2A_VFMT_F32X4)
+            continue;
+        rel = (uintptr_t)q->ptr - base;
+        al = q->fmt == NV2A_VFMT_F32 ? 4u
+           : (q->fmt == NV2A_VFMT_S16N || q->fmt == NV2A_VFMT_S16) ? 2u : 1u;
+        if (rel + q->bytes > s || rel % al)
+            block = 0;
+        else if (rel + q->bytes > p->span)
+            p->span = (uint32_t)(rel + q->bytes);
+    }
+    if (block)
+        at = s;
+    for (i = 0; i < n; i++) {
+        struct nv2a_vstream_in *q = &p->in[i];
+        if (q->fmt == NV2A_VFMT_CONST)
+            continue;
+        if (block && q->fmt != NV2A_VFMT_F32X4) {
+            q->off = (uint16_t)((uintptr_t)q->ptr - base);
+        } else {
+            q->off = (uint16_t)at;
+            switch (q->fmt) {
+            case NV2A_VFMT_F32:   at += 4u * q->size; break;
+            case NV2A_VFMT_S16N:
+            case NV2A_VFMT_S16:   at += (2u * q->size + 3u) & ~3u; break;
+            case NV2A_VFMT_F32X4: at += 16u; p->xmask |= 1u << i; break;
+            default:              at += 4u; break;   /* U8N, RGBA8N, BGRA8N */
+            }
+        }
+        if (q->fmt == NV2A_VFMT_RGBA8N)
+            p->swz |= 1u << i;
+    }
+    if (block) {
+        p->block = (const uint8_t *)base;
+        p->gstride = s;
+    } else {
+        p->span = 0;
+        p->xmask = 0;
+    }
+    p->stride = at;
+    for (i = 0; i < n; i++) {
+        const struct nv2a_vstream_in *q = &p->in[i];
+        uint32_t w = (uint32_t)q->fmt | (uint32_t)q->size << 8 | (uint32_t)q->off << 16;
+        key = (key ^ w) * 16777619u;
+    }
+    p->key = (key ^ p->stride) * 16777619u;
+    return 1;
+}
+
+static void vs_x4(const struct nv2a_vstream_in *q, uint32_t idx, uint8_t *o)
+{
+    float f[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (idx > q->ilim || !nv2a_vtx_decode(q->type, q->asize, q->ptr + (size_t)idx * q->astride, f))
+        memcpy(f, q->value, sizeof f);
+    memcpy(o, f, sizeof f);
+}
+
+void nv2a_vstream_fill(const struct nv2a_vstream_plan *p, uint32_t lo, uint32_t count,
+                       uint8_t *dst)
+{
+    uint32_t v, i;
+
+    if (!p->stride || !count)
+        return;
+    if (p->block && p->stride == p->gstride) {
+        const uint8_t *src = p->block + (size_t)lo * p->stride;
+        memcpy(dst, src, (size_t)(count - 1u) * p->stride + p->span);
+        if (p->swz)
+            for (v = 0; v < count; v++)
+                for (i = 0; i < p->n; i++)
+                    if (p->swz >> i & 1u) {
+                        uint32_t c;
+                        size_t o = (size_t)v * p->stride + p->in[i].off;
+                        memcpy(&c, src + o, 4);
+                        c = vs_swz(c);
+                        memcpy(dst + o, &c, 4);
+                    }
+        return;
+    }
+    if (p->block) {
+        /* the guest vertex, then the float4s decoded after it */
+        for (v = 0; v < count; v++) {
+            const uint8_t *src = p->block + (size_t)(lo + v) * p->gstride;
+            uint8_t *o = dst + (size_t)v * p->stride;
+            memcpy(o, src, v + 1u < count ? p->gstride : p->span);
+            for (i = 0; i < p->n; i++) {
+                if (p->swz >> i & 1u) {
+                    uint32_t c;
+                    memcpy(&c, src + p->in[i].off, 4);
+                    c = vs_swz(c);
+                    memcpy(o + p->in[i].off, &c, 4);
+                } else if (p->xmask >> i & 1u) {
+                    vs_x4(&p->in[i], lo + v, o + p->in[i].off);
+                }
+            }
+        }
+        return;
+    }
+    /* Vertex by vertex, built on the stack and stored whole: dst may be
+     * write-combined memory, where scattered stores cost. */
+    for (v = 0; v < count; v++) {
+        uint8_t t[16 * 16];
+        uint32_t idx = lo + v;
+        for (i = 0; i < p->n; i++) {
+            const struct nv2a_vstream_in *q = &p->in[i];
+            const uint8_t *s;
+            uint8_t *o = t + q->off;
+            if (q->fmt == NV2A_VFMT_CONST)
+                continue;
+            s = q->ptr + (size_t)idx * q->astride;
+            switch (q->fmt) {
+            case NV2A_VFMT_F32:
+                memcpy(o, s, 4u * q->size);
+                break;
+            case NV2A_VFMT_U8N:
+                memcpy(o, s, q->size);
+                break;
+            case NV2A_VFMT_BGRA8N:
+                memcpy(o, s, 4);
+                break;
+            case NV2A_VFMT_RGBA8N: {
+                uint32_t c;
+                memcpy(&c, s, 4);
+                c = vs_swz(c);
+                memcpy(o, &c, 4);
+                break;
+            }
+            case NV2A_VFMT_S16N:
+            case NV2A_VFMT_S16:
+                memcpy(o, s, 2u * q->size);
+                break;
+            default:   /* F32X4 */
+                vs_x4(q, idx, o);
+                break;
+            }
+        }
+        memcpy(dst + (size_t)v * p->stride, t, p->stride);
+    }
 }

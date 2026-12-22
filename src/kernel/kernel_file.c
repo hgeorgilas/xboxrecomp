@@ -19,6 +19,7 @@
 #endif
 #include "kernel.h"
 #include "kernel_ramfs.h"
+#include "file_read_filter.h"
 #include "guest_det_device.h"
 #include <stdatomic.h>
 #include <stddef.h>
@@ -60,6 +61,79 @@ static const char* get_xbox_path(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
 #define XBOX_BYTES_PER_SECTOR       512u
 #define XBOX_SECTORS_PER_CLUSTER    32u      /* 512 * 32 = 16384 */
 
+/* The utility drive is the exception. XAPI formats a title's cache partition
+ * (Harddisk0\Partition3-5, the Z: drive) with the cluster size the XBE asks
+ * for: the top two bits of the header's init flags (0x10124) scale 16 KB, so
+ * 0, 1, 2 give 16, 32 and 64 KB. After formatting, XMountUtilityDrive checks
+ * SectorsPerAllocationUnit * BytesPerSector against that same size and fails
+ * with STATUS_UNRECOGNIZED_VOLUME otherwise, and XAPI then boots to the
+ * dashboard with an error before the title's main runs. Turok: Evolution
+ * (init flags 0x80000007, 64 KB) does exactly that against a fixed 16 KB.
+ *
+ * A title whose flags leave those bits clear gets 16 KB, as before. Only the
+ * cache partitions get it; E: and the rest keep the 16 KB above. */
+static ULONG s_utility_sectors_per_cluster = XBOX_SECTORS_PER_CLUSTER;
+
+/* Called by xbox_MemoryLayoutInit with the XBE header's init flags, so this
+ * file needs no guest memory of its own. Until then, 16 KB. */
+void xbox_file_set_init_flags(uint32_t init_flags)
+{
+    /* 0..2 name 16, 32 and 64 KB; 3 names nothing, so it gets the largest. */
+    uint32_t shift = init_flags >> 30;
+    s_utility_sectors_per_cluster = XBOX_SECTORS_PER_CLUSTER << (shift > 2 ? 2 : shift);
+}
+
+ULONG xbox_utility_sectors_per_cluster(void)
+{
+    return s_utility_sectors_per_cluster;
+}
+
+/* "PartitionN.img" with N in 3..5: the image kernel_path.c backs
+ * \Device\Harddisk0\PartitionN with, i.e. a cache partition. `name` is the
+ * last path component. */
+static int xbox_is_cache_partition_image(const char *name)
+{
+    static const char head[] = "partition";
+    static const char tail[] = ".img";
+    int i;
+    for (i = 0; i < 9; i++)
+        if ((name[i] | 0x20) != head[i]) return 0;
+    if (name[9] < '3' || name[9] > '5') return 0;
+    for (i = 0; i < 4; i++)
+        if ((name[10 + i] | (tail[i] == '.' ? 0 : 0x20)) != tail[i]) return 0;
+    return name[14] == '\0';
+}
+
+/* Volume handles opened on a cache partition. The free-space open of a
+ * partition is redirected to the directory holding its image (see
+ * NtCreateFile), so by the time NtQueryVolumeInformationFile sees the handle
+ * nothing about it says which partition it was. NtCreateFile records it here
+ * while it still knows, and NtClose forgets it before the handle value can be
+ * reused. A full table only means a later query reports 16 KB, which is what
+ * every handle got before. */
+#define XBOX_CACHE_VOL_MAX 16
+static PVOID volatile s_cache_vol[XBOX_CACHE_VOL_MAX];
+
+static void cache_vol_mark(HANDLE h)
+{
+    int i;
+    for (i = 0; i < XBOX_CACHE_VOL_MAX; i++)
+        if (InterlockedCompareExchangePointer(&s_cache_vol[i], (PVOID)h, NULL) == NULL)
+            return;
+}
+
+static int cache_vol_take(HANDLE h, int remove)
+{
+    int i;
+    for (i = 0; i < XBOX_CACHE_VOL_MAX; i++)
+        if (s_cache_vol[i] == (PVOID)h) {
+            if (remove)
+                InterlockedCompareExchangePointer(&s_cache_vol[i], NULL, (PVOID)h);
+            return 1;
+        }
+    return 0;
+}
+
 /* ======================================================================== */
 /* Shared by both backends. kernel_bridge.c calls xbox_LastFileError()
  * unconditionally, so defining it only under _WIN32 leaves every POSIX link
@@ -91,12 +165,12 @@ static void det_file_times(LARGE_INTEGER *c, LARGE_INTEGER *a,
  * left on a stack), so two runs of the same input would differ there. The
  * mode reports the fallback geometry instead (16 GB, half free), the same
  * on every host and run. Returns 1 when it filled the answer. */
-static int fs_size_pinned(PXBOX_FILE_FS_SIZE_INFORMATION info)
+static int fs_size_pinned(PXBOX_FILE_FS_SIZE_INFORMATION info, ULONG spc)
 {
     if (!xbox_GuestDetOn())
         return 0;
     info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
-    info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
+    info->SectorsPerAllocationUnit = spc;     /* the volume's cluster, as unpinned */
     info->TotalAllocationUnits.QuadPart = 1048576;
     info->AvailableAllocationUnits.QuadPart = 524288;
     return 1;
@@ -266,6 +340,34 @@ static void overwrite_settle(HANDLE h)
         truncate_to_zero(h);
 }
 
+/* The access a handle was granted (0 if it cannot be read), for failure
+ * reports: ERROR_ACCESS_DENIED on a handle says little without it. */
+static ULONG handle_granted_access(HANDLE h)
+{
+    typedef LONG (WINAPI *query_object_fn)(HANDLE, int, PVOID, ULONG, PULONG);
+    static query_object_fn query;
+    ULONG info[14];                 /* PUBLIC_OBJECT_BASIC_INFORMATION */
+    if (!query)
+        query = (query_object_fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                                "NtQueryObject");
+    if (!query || query(h, 0 /* ObjectBasicInformation */, info, sizeof info, NULL) < 0)
+        return 0;
+    return info[1];                 /* GrantedAccess */
+}
+
+/* Setting a file's end or its allocation needs write access, on the Xbox as
+ * on NT: the I/O manager answers STATUS_ACCESS_DENIED for a handle opened
+ * without FILE_WRITE_DATA before the file system sees the call. XAPI's
+ * SetEndOfFile on a save a title opened only to read (one did that for every
+ * slot it loaded) used to reach the host call, fail with err=5 and print a
+ * warning each time. Unknown access (the query failed) is treated as
+ * writable, so the host call still decides. */
+static int handle_may_write(HANDLE h)
+{
+    ULONG granted = handle_granted_access(h);
+    return !granted || (granted & (FILE_WRITE_DATA | GENERIC_WRITE | GENERIC_ALL)) != 0;
+}
+
 /* The missing-file report's high/low split: a miss under a directory that
  * exists is a file the dump lacks; one under a directory that does not is
  * usually a title probing a loose-file layout it never shipped. Same answer
@@ -343,16 +445,31 @@ static NTSTATUS host_NtCreateFile(
      * the failure as fatal. Redirecting to the directory that holds the image
      * gives a handle that is valid for exactly what the caller is going to do
      * with it, which is NtQueryVolumeInformationFile. */
+    int cache_volume = 0;
     if ((CreateOptions & XBOX_FILE_DIRECTORY_FILE) &&
         GetFileAttributesW(win_path) != INVALID_FILE_ATTRIBUTES &&
         !(GetFileAttributesW(win_path) & FILE_ATTRIBUTE_DIRECTORY)) {
         WCHAR *slash = wcsrchr(win_path, L'\\');
         if (slash && slash != win_path) {
+            /* Partition3-5.img: the utility drive, whose cluster size the
+             * title chose (see xbox_utility_sectors_per_cluster). */
+            char leaf[16];
+            if (wcslen(slash + 1) < sizeof leaf &&
+                WideCharToMultiByte(CP_ACP, 0, slash + 1, -1, leaf, sizeof leaf, NULL, NULL))
+                cache_volume = xbox_is_cache_partition_image(leaf);
             *slash = 0;
             xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE,
                      "NtCreateFile: directory open of a device image, "
                      "using its containing directory instead");
         }
+    }
+
+    /* An existing directory opens without FILE_DIRECTORY_FILE too, but Win32
+     * only allows that with backup semantics. */
+    if (!(CreateOptions & (XBOX_FILE_DIRECTORY_FILE | XBOX_FILE_NON_DIRECTORY_FILE))) {
+        DWORD existing = GetFileAttributesW(win_path);
+        if (existing != INVALID_FILE_ATTRIBUTES && (existing & FILE_ATTRIBUTE_DIRECTORY))
+            CreateOptions |= XBOX_FILE_DIRECTORY_FILE;
     }
 
     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
@@ -361,6 +478,8 @@ static NTSTATUS host_NtCreateFile(
         h = CreateFileW(win_path, xbox_access_to_win32(DesiredAccess),
             xbox_share_to_win32(ShareAccess), NULL, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (cache_volume && h != INVALID_HANDLE_VALUE)
+            cache_vol_mark(h);
     } else {
         if (CreateOptions & XBOX_FILE_NO_INTERMEDIATE_BUFFERING)
             flags_and_attrs |= FILE_FLAG_NO_BUFFERING;
@@ -412,18 +531,20 @@ static NTSTATUS host_NtCreateFile(
          * build that decision was invisible. */
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                  "NtCreateFile FAILED: %S (err=%u)", win_path, err);
+        NTSTATUS st;
+        switch (err) {
+            case ERROR_FILE_NOT_FOUND: st = STATUS_OBJECT_NAME_NOT_FOUND; break;
+            case ERROR_PATH_NOT_FOUND: st = STATUS_OBJECT_PATH_NOT_FOUND; break;
+            case ERROR_ACCESS_DENIED:  st = STATUS_ACCESS_DENIED; break;
+            case ERROR_ALREADY_EXISTS: st = STATUS_OBJECT_NAME_COLLISION; break;
+            case ERROR_TOO_MANY_OPEN_FILES: st = STATUS_TOO_MANY_OPENED_FILES; break;
+            default:                   st = STATUS_UNSUCCESSFUL; break;
+        }
         if (IoStatusBlock) {
-            IoStatusBlock->Status = STATUS_OBJECT_NAME_NOT_FOUND;
+            IoStatusBlock->Status = st;
             IoStatusBlock->Information = 0;
         }
-        switch (err) {
-            case ERROR_FILE_NOT_FOUND: return STATUS_OBJECT_NAME_NOT_FOUND;
-            case ERROR_PATH_NOT_FOUND: return STATUS_OBJECT_PATH_NOT_FOUND;
-            case ERROR_ACCESS_DENIED:  return STATUS_ACCESS_DENIED;
-            case ERROR_ALREADY_EXISTS: return STATUS_OBJECT_NAME_COLLISION;
-            case ERROR_TOO_MANY_OPEN_FILES: return STATUS_TOO_MANY_OPENED_FILES;
-            default:                   return STATUS_UNSUCCESSFUL;
-        }
+        return st;
     }
 
     *FileHandle = h;
@@ -435,10 +556,14 @@ static NTSTATUS host_NtCreateFile(
     return STATUS_SUCCESS;
 }
 
+/* filters, at: the handle's read filters and the file offset the read
+ * starts at (file_read_filter.h). They run on the bytes read before the
+ * status block and the event say the read is done, so a guest thread
+ * waiting on either never sees the bytes unfiltered. */
 static NTSTATUS host_NtReadFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
-    PLARGE_INTEGER ByteOffset)
+    PLARGE_INTEGER ByteOffset, unsigned filters, uint64_t at)
 {
     DWORD bytes_read = 0;
     BOOL result;
@@ -459,6 +584,8 @@ static NTSTATUS host_NtReadFile(
     }
 
     if (result || GetLastError() == ERROR_HANDLE_EOF) {
+        if (filters && bytes_read)
+            xbox_file_read_filter_run(filters, at, (uint8_t *)Buffer, (uint32_t)bytes_read);
         IoStatusBlock->Information = bytes_read;
         if (bytes_read == 0 && Length > 0) {
             IoStatusBlock->Status = STATUS_END_OF_FILE;
@@ -474,6 +601,16 @@ static NTSTATUS host_NtReadFile(
     IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
     IoStatusBlock->Information = 0;
     return STATUS_UNSUCCESSFUL;
+}
+
+/* Where the next sequential read starts (file_read_filter.h's offset). */
+static uint64_t host_tell(HANDLE FileHandle)
+{
+    LARGE_INTEGER zero, pos;
+    zero.QuadPart = 0;
+    if (!SetFilePointerEx(FileHandle, zero, &pos, FILE_CURRENT))
+        return 0;
+    return (uint64_t)pos.QuadPart;
 }
 
 static NTSTATUS host_NtWriteFile(
@@ -519,6 +656,7 @@ static NTSTATUS host_NtClose(HANDLE Handle)
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
         overwrite_settle(Handle);
         xbox_dir_context_drop(Handle);
+        cache_vol_take(Handle, 1);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -530,7 +668,9 @@ static NTSTATUS host_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
     WCHAR win_path[MAX_PATH];
     if (!translate_obj_path(ObjectAttributes, win_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
-    XBOX_TRACE(XBOX_LOG_FILE, "NtDeleteFile: %S", win_path);
+    /* Deletes are rare, and the ones that matter remove saves: always in the
+     * log (XBOX_TRACE is compiled out of release builds). */
+    xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %S", win_path);
     if (DeleteFileW(win_path))    return STATUS_SUCCESS;
     if (RemoveDirectoryW(win_path)) return STATUS_SUCCESS;
     return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -662,17 +802,28 @@ static NTSTATUS host_NtSetInformationFile(
         case XboxFileEndOfFileInformation: {
             PXBOX_FILE_END_OF_FILE_INFORMATION info = (PXBOX_FILE_END_OF_FILE_INFORMATION)FileInformation;
             LARGE_INTEGER cur, zero = {0};
+            if (!handle_may_write(FileHandle)) {
+                XBOX_TRACE(XBOX_LOG_FILE, "SetEndOfFile on a read-only handle: access denied");
+                IoStatusBlock->Status = STATUS_ACCESS_DENIED;
+                return STATUS_ACCESS_DENIED;
+            }
             /* A pending overwrite ends here: SetEndOfFile to the new size
              * keeps the old bytes below it (see s_overwrite_pending). */
             overwrite_take(FileHandle);
             SetFilePointerEx(FileHandle, zero, &cur, FILE_CURRENT);
             SetFilePointerEx(FileHandle, info->EndOfFile, NULL, FILE_BEGIN);
             if (!SetEndOfFile(FileHandle)) {
+                DWORD err = GetLastError();
+                WCHAR p[MAX_PATH];
+                if (!GetFinalPathNameByHandleW(FileHandle, p, MAX_PATH, 0))
+                    wcscpy_s(p, MAX_PATH, L"?");
                 xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
-                    "SetEndOfFile failed: size=%lld err=%u",
-                    (long long)info->EndOfFile.QuadPart, GetLastError());
+                    "SetEndOfFile failed: size=%lld err=%u access=0x%08X %S",
+                    (long long)info->EndOfFile.QuadPart, err,
+                    (unsigned)handle_granted_access(FileHandle), p);
                 SetFilePointerEx(FileHandle, cur, NULL, FILE_BEGIN);
-                return STATUS_UNSUCCESSFUL;
+                return err == ERROR_ACCESS_DENIED ? STATUS_ACCESS_DENIED
+                                                  : STATUS_UNSUCCESSFUL;
             }
             if (cur.QuadPart <= info->EndOfFile.QuadPart)
                 SetFilePointerEx(FileHandle, cur, NULL, FILE_BEGIN);
@@ -692,6 +843,10 @@ static NTSTATUS host_NtSetInformationFile(
             PXBOX_FILE_END_OF_FILE_INFORMATION info =
                 (PXBOX_FILE_END_OF_FILE_INFORMATION)FileInformation;
             FILE_ALLOCATION_INFO fai;
+            if (!handle_may_write(FileHandle)) {
+                IoStatusBlock->Status = STATUS_ACCESS_DENIED;
+                return STATUS_ACCESS_DENIED;
+            }
             overwrite_settle(FileHandle);
             fai.AllocationSize = info->EndOfFile;
             if (!SetFileInformationByHandle(FileHandle, FileAllocationInfo,
@@ -709,6 +864,12 @@ static NTSTATUS host_NtSetInformationFile(
             PXBOX_FILE_DISPOSITION_INFORMATION info = (PXBOX_FILE_DISPOSITION_INFORMATION)FileInformation;
             FILE_DISPOSITION_INFO fdi;
             fdi.DeleteFile = info->DeleteFile;
+            if (info->DeleteFile) {
+                WCHAR p[MAX_PATH];
+                if (!GetFinalPathNameByHandleW(FileHandle, p, MAX_PATH, 0))
+                    wcscpy_s(p, MAX_PATH, L"(handle)");
+                xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %S", p);
+            }
             if (!SetFileInformationByHandle(FileHandle, FileDispositionInfo, &fdi, sizeof(fdi)))
                 xbox_log(XBOX_LOG_WARN, XBOX_LOG_FILE,
                          "SetFileDispositionInfo failed: err=%u", GetLastError());
@@ -745,6 +906,7 @@ static NTSTATUS host_NtQueryVolumeInformationFile(
     HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
     PVOID FsInformation, ULONG Length, XBOX_FS_INFORMATION_CLASS FsInformationClass)
 {
+    (void)Length;
     if (!IoStatusBlock || !FsInformation)
         return STATUS_INVALID_PARAMETER;
 
@@ -760,17 +922,19 @@ static NTSTATUS host_NtQueryVolumeInformationFile(
         case XboxFileFsSizeInformation: {
             PXBOX_FILE_FS_SIZE_INFORMATION info = (PXBOX_FILE_FS_SIZE_INFORMATION)FsInformation;
             ULARGE_INTEGER free_bytes, total_bytes, total_free;
-            if (fs_size_pinned(info)) {
+            ULONG spc = cache_vol_take(FileHandle, 0)
+                      ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
+            if (fs_size_pinned(info, spc)) {
                 /* the deterministic mode's fixed answer */
             } else if (GetDiskFreeSpaceExW(NULL, &free_bytes, &total_bytes, &total_free)) {
                 info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
-                info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
+                info->SectorsPerAllocationUnit = spc;
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
                 info->TotalAllocationUnits.QuadPart = total_bytes.QuadPart / cs;
                 info->AvailableAllocationUnits.QuadPart = free_bytes.QuadPart / cs;
             } else {
                 info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
-                info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
+                info->SectorsPerAllocationUnit = spc;
                 info->TotalAllocationUnits.QuadPart = 1048576;
                 info->AvailableAllocationUnits.QuadPart = 524288;
             }
@@ -1252,6 +1416,34 @@ static NTSTATUS host_NtCreateFile(
     }
 
     int fd;
+
+    /* FILE_NON_DIRECTORY_FILE means "fail if this is a directory", and
+     * nothing here enforced it. Win32 gets the refusal for free: CreateFileW
+     * without FILE_FLAG_BACKUP_SEMANTICS cannot open one. POSIX open() opens a
+     * directory read-only quite happily, so the caller got a handle it was
+     * promised it would not, and found out later.
+     *
+     * STATUS_ACCESS_DENIED, not the STATUS_FILE_IS_A_DIRECTORY a real NT
+     * kernel returns here: the Win32 backend reaches this through
+     * CreateFileW failing with ERROR_ACCESS_DENIED, which maps to
+     * STATUS_ACCESS_DENIED above. Matching the other backend matters more
+     * than matching NT, because a title that switches on the status would
+     * otherwise take a different branch per host. */
+    if (CreateOptions & XBOX_FILE_NON_DIRECTORY_FILE) {
+        struct stat st;
+        if (stat(host_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            XBOX_TRACE(XBOX_LOG_FILE,
+                       "NtCreateFile: %s is a directory, refused for "
+                       "FILE_NON_DIRECTORY_FILE", host_path);
+            if (IoStatusBlock) {
+                IoStatusBlock->Status = STATUS_ACCESS_DENIED;
+                IoStatusBlock->Information = 0;
+            }
+            return STATUS_ACCESS_DENIED;
+        }
+    }
+
+    int cache_volume = 0;
     /* A partition device opened as a directory: the volume, for a free-space
      * query, rather than the image's bytes. As in the Win32 backend, the
      * directory holding the image answers that. */
@@ -1260,6 +1452,7 @@ static NTSTATUS host_NtCreateFile(
         if (stat(host_path, &st) == 0 && S_ISREG(st.st_mode)) {
             char *slash = strrchr(host_path, '/');
             if (slash && slash != host_path) {
+                cache_volume = xbox_is_cache_partition_image(slash + 1);
                 *slash = '\0';
                 xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE,
                          "NtCreateFile: directory open of a device image, "
@@ -1330,6 +1523,8 @@ static NTSTATUS host_NtCreateFile(
         }
         return STATUS_NO_MEMORY;
     }
+    if (cache_volume && *FileHandle && *FileHandle != INVALID_HANDLE_VALUE)
+        cache_vol_mark(*FileHandle);
     if (IoStatusBlock) {
         IoStatusBlock->Status = STATUS_SUCCESS;
         IoStatusBlock->Information = (CreateDisposition == XBOX_FILE_CREATE) ? 2 : 1;
@@ -1338,10 +1533,14 @@ static NTSTATUS host_NtCreateFile(
     return STATUS_SUCCESS;
 }
 
+/* filters, at: the handle's read filters and the file offset the read
+ * starts at (file_read_filter.h). They run on the bytes read before the
+ * status block and the event say the read is done, so a guest thread
+ * waiting on either never sees the bytes unfiltered. */
 static NTSTATUS host_NtReadFile(
     HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
-    PLARGE_INTEGER ByteOffset)
+    PLARGE_INTEGER ByteOffset, unsigned filters, uint64_t at)
 {
     (void)ApcRoutine; (void)ApcContext;
     if (!IoStatusBlock)
@@ -1365,6 +1564,8 @@ static NTSTATUS host_NtReadFile(
         return STATUS_UNSUCCESSFUL;
     }
 
+    if (filters && n > 0)
+        xbox_file_read_filter_run(filters, at, (uint8_t *)Buffer, (uint32_t)n);
     IoStatusBlock->Information = (ULONG_PTR)n;
     if (n == 0 && Length > 0) {
         IoStatusBlock->Status = STATUS_END_OF_FILE;
@@ -1373,6 +1574,14 @@ static NTSTATUS host_NtReadFile(
     IoStatusBlock->Status = STATUS_SUCCESS;
     if (Event) SetEvent(Event);
     return STATUS_SUCCESS;
+}
+
+/* Where the next sequential read starts (file_read_filter.h's offset). */
+static uint64_t host_tell(HANDLE FileHandle)
+{
+    int fd = w32_handle_fd(FileHandle);
+    off_t pos = fd < 0 ? -1 : lseek(fd, 0, SEEK_CUR);
+    return pos < 0 ? 0 : (uint64_t)pos;
 }
 
 static NTSTATUS host_NtWriteFile(
@@ -1416,6 +1625,7 @@ static NTSTATUS host_NtClose(HANDLE Handle)
         /* Before CloseHandle: once the object is freed its address can come
          * back as the next handle, which must not inherit this search. */
         xbox_dir_context_drop(Handle);
+        cache_vol_take(Handle, 1);
         CloseHandle(Handle);
         return STATUS_SUCCESS;
     }
@@ -1427,7 +1637,7 @@ static NTSTATUS host_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
     char host_path[MAX_PATH];
     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
         return STATUS_OBJECT_PATH_NOT_FOUND;
-    XBOX_TRACE(XBOX_LOG_FILE, "NtDeleteFile: %s", host_path);
+    xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", host_path);
     if (unlink(host_path) == 0) return STATUS_SUCCESS;
     if (rmdir(host_path)  == 0) return STATUS_SUCCESS;
     return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1547,6 +1757,12 @@ static NTSTATUS host_NtSetInformationFile(
             PXBOX_FILE_END_OF_FILE_INFORMATION info = (PXBOX_FILE_END_OF_FILE_INFORMATION)FileInformation;
             /* A pending overwrite ends here: ftruncate to the new size keeps
              * the old bytes below it (see s_overwrite_pending). */
+            /* Needs write access, as on the Xbox (see handle_may_write in
+             * the Win32 backend). */
+            if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+                IoStatusBlock->Status = STATUS_ACCESS_DENIED;
+                return STATUS_ACCESS_DENIED;
+            }
             overwrite_take(fd);
             if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
                 return STATUS_UNSUCCESSFUL;
@@ -1565,6 +1781,10 @@ static NTSTATUS host_NtSetInformationFile(
             PXBOX_FILE_END_OF_FILE_INFORMATION info =
                 (PXBOX_FILE_END_OF_FILE_INFORMATION)FileInformation;
             struct stat st;
+            if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+                IoStatusBlock->Status = STATUS_ACCESS_DENIED;
+                return STATUS_ACCESS_DENIED;
+            }
             overwrite_settle(fd);
             if (fstat(fd, &st) == 0 && (off_t)info->EndOfFile.QuadPart < st.st_size
                     && ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
@@ -1578,7 +1798,10 @@ static NTSTATUS host_NtSetInformationFile(
              * matches NT "delete on close" semantics exactly. */
             if (info->DeleteFile) {
                 const char* p = w32_handle_path(FileHandle);
-                if (p) unlink(p);
+                if (p) {
+                    xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", p);
+                    unlink(p);
+                }
             }
             IoStatusBlock->Status = STATUS_SUCCESS;
             return STATUS_SUCCESS;
@@ -1695,8 +1918,10 @@ static NTSTATUS host_NtQueryVolumeInformationFile(
             /* Xbox geometry, not the host's -- see the note on
              * XBOX_SECTORS_PER_CLUSTER above. */
             info->BytesPerSector = XBOX_BYTES_PER_SECTOR;
-            info->SectorsPerAllocationUnit = XBOX_SECTORS_PER_CLUSTER;
-            if (fs_size_pinned(info)) {
+            ULONG spc = cache_vol_take(FileHandle, 0)
+                      ? xbox_utility_sectors_per_cluster() : XBOX_SECTORS_PER_CLUSTER;
+            info->SectorsPerAllocationUnit = spc;
+            if (fs_size_pinned(info, spc)) {
                 /* the deterministic mode's fixed answer */
             } else if (fd >= 0 && fstatvfs(fd, &vfs) == 0) {
                 ULONGLONG cs = (ULONGLONG)info->BytesPerSector * info->SectorsPerAllocationUnit;
@@ -2094,6 +2319,12 @@ NTSTATUS __stdcall xbox_NtCreateFile(
                            ShareAccess, CreateDisposition, CreateOptions);
     if (NT_SUCCESS(st) && FileHandle && ObjectAttributes)
         saves_opened(ObjectAttributes, *FileHandle, CreateOptions);
+    /* A read filter's file (file_read_filter.h). Mask 0 forgets the handle,
+     * so a value the host reuses never keeps another file's filters. */
+    if (NT_SUCCESS(st) && FileHandle && xbox_file_read_filter_count())
+        xbox_file_read_filter_opened(*FileHandle,
+                                     ObjectAttributes ? xbox_file_read_filter_match(
+                                         get_xbox_path(ObjectAttributes)) : 0);
     return st;
 }
 
@@ -2102,10 +2333,16 @@ NTSTATUS __stdcall xbox_NtReadFile(
     PXBOX_IO_STATUS_BLOCK IoStatusBlock, PVOID Buffer, ULONG Length,
     PLARGE_INTEGER ByteOffset)
 {
+    unsigned filters;
+    uint64_t at = 0;
     RAMFS_FIRST(xbox_ramfs_read(FileHandle, Event, IoStatusBlock, Buffer, Length,
                                 ByteOffset, &ramfs_st));
+    filters = xbox_file_read_filter_count() ? xbox_file_read_filter_of(FileHandle) : 0;
+    if (filters)
+        at = ByteOffset && ByteOffset->QuadPart >= 0 ? (uint64_t)ByteOffset->QuadPart
+                                                     : host_tell(FileHandle);
     return host_NtReadFile(FileHandle, Event, ApcRoutine, ApcContext,
-                           IoStatusBlock, Buffer, Length, ByteOffset);
+                           IoStatusBlock, Buffer, Length, ByteOffset, filters, at);
 }
 
 NTSTATUS __stdcall xbox_NtWriteFile(
@@ -2125,6 +2362,8 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
     if (xbox_ramfs_active() && xbox_ramfs_close(Handle))
         return STATUS_SUCCESS;
     saves_closed(Handle);
+    if (xbox_file_read_filter_count())
+        xbox_file_read_filter_closed(Handle);
     return host_NtClose(Handle);
 }
 

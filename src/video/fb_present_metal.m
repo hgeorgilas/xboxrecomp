@@ -44,7 +44,10 @@
  */
 #if defined(__APPLE__)
 
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#endif
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -65,7 +68,12 @@
 #include "librashader.h"
 #endif
 #include "fb_present_metal.h"
+#include "img_dump.h"
 #include "metal_compile.h"
+#if TARGET_OS_IPHONE
+#include "host_lifecycle.h"
+#include "host_time.h"
+#endif
 
 #if __has_feature(objc_arc)
 #error "fb_present_metal.m is manual retain/release: build it without -fobjc-arc"
@@ -165,6 +173,25 @@ static int fail(char *err, size_t n, const char *what)
     return 0;
 }
 
+#if TARGET_OS_IPHONE
+/* Present passes committed and not yet completed. On the way to the
+ * background (host_lifecycle.h) the loop stops presenting and this waits
+ * for the last ones: a pass still running there fails. */
+static int s_in_flight;
+
+static void present_lifecycle(int suspend, uint64_t deadline_ns)
+{
+    if (!suspend)
+        return;
+    while (__atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) > 0
+           && xbox_HostNowNs() < deadline_ns)
+        xbox_HostSleepNs(1000000);
+    if (__atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE) > 0)
+        fprintf(stderr, "[PRESENT] %d present pass(es) still running at the background"
+                " deadline\n", __atomic_load_n(&s_in_flight, __ATOMIC_ACQUIRE));
+}
+#endif
+
 int fbm_create(SDL_Window *win, int vsync, int shots, char *err, size_t errn)
 {
     NSError *e = nil;
@@ -180,7 +207,13 @@ int fbm_create(SDL_Window *win, int vsync, int shots, char *err, size_t errn)
         s_queue = [s_dev newCommandQueue];
         if (!s_queue)
             return fail(err, errn, "no command queue");
+#if TARGET_OS_OSX
         s_unified = [s_dev hasUnifiedMemory] ? 1 : 0;
+#else
+        /* iOS has no Managed storage. Every iPad GPU is unified, and the
+         * Simulator, which reports hasUnifiedMemory = NO, works with Shared. */
+        s_unified = 1;
+#endif
         /* The backend's options (metal_compile.h): one language version and
          * math mode per process, and fs_blit's texture arguments compile in
          * milliseconds at the pin instead of about 100 ms more. */
@@ -241,7 +274,13 @@ int fbm_create(SDL_Window *win, int vsync, int shots, char *err, size_t errn)
             CGColorSpaceRelease(cs);
         }
         s_layer.framebufferOnly = shots ? NO : YES;
+#if TARGET_OS_OSX
         s_layer.displaySyncEnabled = vsync ? YES : NO;
+#else
+        /* iOS always presents on the display's refresh (RECOMP_PRESENT_VSYNC=0
+         * is a no-op there). */
+        (void)vsync;
+#endif
         s_layer.maximumDrawableCount = 3;
         s_layer.allowsNextDrawableTimeout = YES;
         s_internal = nv2a_host_opts()->present_surface == NV2A_PRESENT_SURFACE_INTERNAL;
@@ -262,6 +301,9 @@ int fbm_create(SDL_Window *win, int vsync, int shots, char *err, size_t errn)
      * frames too, so the menu's Shaders page is shown for all of them. */
     nv2a_present_chain_host("Metal");
 #endif
+#if TARGET_OS_IPHONE
+    xbox_HostLifecycleHook(present_lifecycle);
+#endif
     return 1;
 }
 
@@ -277,6 +319,18 @@ static void layer_filter(int filter)
     f = filter == NV2A_PRESENT_NEAREST ? kCAFilterNearest : kCAFilterLinear;
     s_layer.magnificationFilter = f;
     s_layer.minificationFilter = f;
+}
+
+void fbm_set_vsync(int vsync)
+{
+    @autoreleasepool {
+#if TARGET_OS_OSX
+        if (s_layer)
+            s_layer.displaySyncEnabled = vsync ? YES : NO;
+#else
+        (void)vsync;
+#endif
+    }
 }
 
 #ifdef XBOXRECOMP_ENHANCE
@@ -355,7 +409,11 @@ void *fbm_slot(int k, uint32_t w, uint32_t h)
              * Managed on a discrete GPU, as the backend's targets. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#if TARGET_OS_OSX
             td.storageMode = s_unified ? MTLStorageModeShared : MTLStorageModeManaged;
+#else
+            td.storageMode = MTLStorageModeShared;
+#endif
 #pragma clang diagnostic pop
             [s_slot[k] release];
             s_slot[k] = [s_dev newTextureWithDescriptor:td];
@@ -411,27 +469,11 @@ int fbm_upload(int k, const uint8_t *src, uint32_t w, uint32_t h, uint32_t pitch
 static void save_shot(id<MTLBuffer> buf, uint32_t w, uint32_t h, const char *path,
                       uint32_t flip)
 {
-    SDL_Surface *surf = SDL_CreateSurface((int)w, (int)h, SDL_PIXELFORMAT_BGR24);
-    const uint8_t *px = (const uint8_t *)[buf contents];
-    uint32_t x, y;
-
-    if (!surf)
-        return;
-    for (y = 0; y < h; y++) {
-        uint8_t *o = (uint8_t *)surf->pixels + (size_t)y * surf->pitch;
-        const uint8_t *in = px + (size_t)y * w * 4;
-        for (x = 0; x < w; x++) {
-            /* BGRA in the drawable; BGR24 is the bytes B, G, R. */
-            o[x * 3 + 0] = in[x * 4 + 0];
-            o[x * 3 + 1] = in[x * 4 + 1];
-            o[x * 3 + 2] = in[x * 4 + 2];
-        }
-    }
-    if (SDL_SaveBMP(surf, path))
+    /* BGRA in the drawable, w a row; the alpha dropped (img_dump.h). */
+    if (img_dump_write(path, (const uint8_t *)[buf contents], (size_t)w * 4u, w, h, 4, 0))
         fprintf(stderr, "[PRESENT] window shot: %s (%ux%u, flip %u)\n", path, w, h, flip);
     else
-        fprintf(stderr, "[PRESENT] window shot at flip %u failed: %s\n", flip, SDL_GetError());
-    SDL_DestroySurface(surf);
+        fprintf(stderr, "[PRESENT] window shot at flip %u failed\n", flip);
 }
 
 /* Slot k (fw x fh, drawn at render scale n with hor+ pad pad) into the
@@ -511,10 +553,29 @@ static struct ovl_set *ovl_set(const struct nv2a_ovl_list *l, id<MTLCommandBuffe
     return o;
 }
 
-/* The lists over the frame at r, in a drawable of dw x dh. */
+/* The placement in the window's safe area (iOS: clear of the notch, the
+ * Dynamic Island and the home indicator); the whole drawable where SDL
+ * reports no inset, as for a windowed Mac. SDL also insets a fullscreen
+ * Mac window on a notched screen (NSScreen.safeAreaInsets). */
+static void ovl_safe_place(SDL_Window *win, int wpw, int wph, const int v[4], int dw, int dh,
+                           int pl[4])
+{
+    SDL_Rect sr;
+    int ww = 0, wh = 0;
+    if (SDL_GetWindowSafeArea(win, &sr) && SDL_GetWindowSize(win, &ww, &wh)) {
+        int sa[4] = { sr.x, sr.y, sr.w, sr.h };
+        nv2a_overlay_safe_place(sa, ww, wh, wpw, wph, v, dw, dh, pl);
+    } else {
+        nv2a_overlay_safe_place(NULL, 0, 0, 0, 0, NULL, dw, dh, pl);
+    }
+}
+
+/* The lists over the frame at r, in a drawable of dw x dh. edge: the
+ * present starts or ends the menu's hold (or holds), so the drawable may
+ * have changed shape since the lists were laid out. */
 static void ovl_draw(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cb,
                      const struct nv2a_ovl_list *const *ls, int nls, struct nv2a_rect r,
-                     int dw, int dh)
+                     int dw, int dh, int edge)
 {
     int i;
     uint32_t c;
@@ -528,7 +589,15 @@ static void ovl_draw(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cb,
         float sy = l->out_h ? (float)r.h / (float)l->out_h : 1.0f;
         float xf[4] = { sx * 2.0f / dw, -sy * 2.0f / dh,
                         r.x * 2.0f / dw - 1.0f, 1.0f - r.y * 2.0f / dh };
-        struct ovl_set *o = ovl_set(l, cb);
+        struct ovl_set *o;
+        /* A list composed for the other drawable (4:3 frame against the
+         * 16:10 window) would be stretched for this one present; its
+         * writer lays it out again for the new placement by the next
+         * (D3D11's ovl_present does the same). */
+        if (edge && l->out_w && l->out_h
+            && (sx > sy ? sx - sy > 0.01f * sx : sy - sx > 0.01f * sy))
+            continue;
+        o = ovl_set(l, cb);
         if (o) {
             [enc setVertexBuffer:o->vb offset:0 atIndex:0];
             [enc setVertexBuffer:o->ib offset:0 atIndex:1];
@@ -572,6 +641,8 @@ static PFN_libra_mtl_filter_chain_frame s_chain_ff;   /* with the chain */
 static PFN_libra_mtl_filter_chain_set_param s_chain_sp;
 static unsigned s_chain_pgen;       /* the parameter generation applied */
 static int s_chain_ov_said;
+static double s_menu_until;         /* the menu's hold of the window's pixels */
+static int s_menu_held;             /* the last present was held by the menu */
 static int s_chain_lines;           /* the preset draws per source line */
 static int s_chain_said;            /* the chain's first frame said how it was fed */
 /* The chain's input resolved to the guest's lines (nv2a_present_chain_source),
@@ -716,6 +787,7 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
 #ifdef XBOXRECOMP_ENHANCE
         libra_mtl_filter_chain_t chain = NULL;
         int chained = 0;
+        int held = 0, edge;
 
         if (nv2a_present_chain_wanted() || s_chain)
             chain = chain_get();
@@ -735,6 +807,25 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
             s_chain_ov_said = 1;
             ov = 0;
         }
+        /* The open menu draws at the window's pixels too: drawn into the
+         * frame-sized drawable it is resampled by the layer's fit, soft at
+         * render.scale 1 and different at every scale. The frame
+         * stays where the layer showed it (nv2a_present_held_filter; no
+         * compositor on the Mac). After the close and its tail
+         * (nv2a_overlay_hold_output, as D3D11) the drawable is the frame
+         * again. */
+        if (internal && nv2a_overlay_hold_output(nv2a_overlay_visible(),
+                                                 (double)SDL_GetTicksNS() / 1e6,
+                                                 &s_menu_until)) {
+            int pw = 0, ph = 0;
+            SDL_GetWindowSizeInPixels(win, &pw, &ph);
+            filter = nv2a_present_held_filter(filter, 0,
+                                              (int64_t)fw > pw || (int64_t)fh > ph);
+            internal = 0;
+            held = 1;
+        }
+        edge = held || s_menu_held;
+        s_menu_held = held;
 #endif
 
         /* Checked every present, not only on resize events: a move between
@@ -884,27 +975,33 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
             }
         }
 #ifdef XBOXRECOMP_ENHANCE
-        /* The overlay sits on the whole drawable, not the frame's
-         * rectangle: that follows render.scale, display.filter and
+        /* The overlay sits on the drawable's safe area (the whole drawable
+         * where the window has no insets), not the frame's rectangle: that
+         * follows render.scale, display.filter and
          * present.shader, and the overlay's size and hit areas must follow
          * none of them (D3D11 places on its back buffer). */
-        r.x = r.y = 0;
-        r.w = dw;
-        r.h = dh;
-        nv2a_overlay_set_placement(r.x, r.y, r.w, r.h);
-        /* Under internal the layer fits the drawable into the window after
-         * this pass, so the pointer's window pixels map through that fit
-         * (D3D11's stretch is the same call); else the two are one. */
-        if (internal) {
-            int ww = 0, wh = 0, v[4];
-            SDL_GetWindowSizeInPixels(win, &ww, &wh);
-            nv2a_overlay_view_fit(ww, wh, dw, dh, v);
-            nv2a_overlay_set_view(v[0], v[1], v[2], v[3], dw, dh);
-        } else {
-            nv2a_overlay_set_view(0, 0, 0, 0, 0, 0);
+        {
+            int wpw = 0, wph = 0, v[4] = { 0, 0, 0, 0 }, pl[4];
+            SDL_GetWindowSizeInPixels(win, &wpw, &wph);
+            /* Under internal the layer fits the drawable into the window
+             * after this pass, so the pointer's window pixels map through
+             * that fit (D3D11's stretch is the same call); else the two are
+             * one. */
+            if (internal) {
+                nv2a_overlay_view_fit(wpw, wph, dw, dh, v);
+                nv2a_overlay_set_view(v[0], v[1], v[2], v[3], dw, dh);
+            } else {
+                nv2a_overlay_set_view(0, 0, 0, 0, 0, 0);
+            }
+            ovl_safe_place(win, wpw, wph, v, dw, dh, pl);
+            r.x = pl[0];
+            r.y = pl[1];
+            r.w = pl[2];
+            r.h = pl[3];
         }
+        nv2a_overlay_set_placement(r.x, r.y, r.w, r.h);
         if (nlayers && s_pso_ovl)
-            ovl_draw(enc, cb, layers, nlayers, r, dw, dh);
+            ovl_draw(enc, cb, layers, nlayers, r, dw, dh, edge);
 #else
         (void)layers;
         (void)nlayers;
@@ -925,6 +1022,13 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
             }
         }
         [cb presentDrawable:d];
+#if TARGET_OS_IPHONE
+        __atomic_add_fetch(&s_in_flight, 1, __ATOMIC_ACQ_REL);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+            (void)c;
+            __atomic_sub_fetch(&s_in_flight, 1, __ATOMIC_ACQ_REL);
+        }];
+#endif
         [cb commit];
         [s_slot_cb[k] release];
         s_slot_cb[k] = [cb retain];
@@ -940,6 +1044,12 @@ int fbm_present(SDL_Window *win, int k, uint32_t fw, uint32_t fh, unsigned n,
 
 int fbm_window_level(SDL_Window *win, int top)
 {
+#if !TARGET_OS_OSX
+    /* A UIKit window has no level to raise: nothing to do. */
+    (void)win;
+    (void)top;
+    return 0;
+#else
     NSWindow *w = (NSWindow *)SDL_GetPointerProperty(SDL_GetWindowProperties(win),
                                                      SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL);
     NSWindowLevel want = top ? kCGMainMenuWindowLevel + 1 : NSNormalWindowLevel;
@@ -948,6 +1058,7 @@ int fbm_window_level(SDL_Window *win, int top)
         return 0;
     [w setLevel:want];
     return 1;
+#endif
 }
 
 #endif /* __APPLE__ */

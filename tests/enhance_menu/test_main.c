@@ -40,20 +40,27 @@
  * Runs in its working directory, where it writes config/config.toml. A
  * checksum of 0 below means "not pinned yet": the run prints the value.
  */
+#include "../../src/apu/apu_gain.h"
 #include "enhance.h"
 #include "enhance_actions.h"
 #include "enhance_cfg.h"
 #include "enhance_files.h"
 #include "enhance_input.h"
 #include "enhance_menu.h"
+#include "enhance_touch.h"
+#include "touch.h"
 #include "enhance_menu_input.h"
 #include "enhance_menu_layout.h"
 #include "enhance_osk.h"
+#include "enhance_padrec.h"
+#include "enhance_prelaunch.h"
+#include "pb_backend.h"
 #include "enhance_text.h"
 #include "file_browser.h"
 #include "host_open.h"
 #include "host_pad.h"
 #include "input_backend.h"
+#include "joy.h"
 #include "input_names.h"
 #include "keyboard.h"
 #include "mod.h"
@@ -65,9 +72,12 @@
 #include "nv2a_present_chain.h"
 #include "nv2a_tex_pack.h"
 #include "pad_map.h"
+#include "pad_session.h"
 #include "pointer.h"
 #include "recomp_env.h"
 #include "recomp_exe_dir.h"
+#include "saves_sign.h"
+#include "saves_zip.h"
 #include "shader_param_kinds.h"
 #include "shader_profile_edit.h"
 #include "text_input.h"
@@ -78,17 +88,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
+#include <sys/utime.h>
 #define MKDIR(p) _mkdir(p)
 #define rmdir _rmdir
+#define getcwd _getcwd
+#define chdir _chdir
 #define DUP _dup
 #define DUP2 _dup2
 #define CLOSE _close
 #define OPEN_TRUNC(p) _open(p, _O_WRONLY | _O_CREAT | _O_TRUNC, 0644)
 #else
 #include <unistd.h>
+#include <utime.h>
 #define MKDIR(p) mkdir(p, 0755)
 #define DUP dup
 #define DUP2 dup2
@@ -114,6 +129,9 @@ void enhance_display_start(void)
     if (s_display)
         nv2a_overlay_set_display(s_display);
 }
+/* The outside-Steam warning reads the host environment. */
+void enhance_display_steam_hint(void);
+void enhance_display_steam_hint(void) {}
 
 static int s_pacing = 1;
 int xbox_PacingMode(void);
@@ -209,6 +227,8 @@ const struct nv2a_pb_present *nv2a_pb_present_state(void) { return &s_present; }
 
 /* ---- the fake pad backend --------------------------------------------- */
 
+#define VK_F1  0x70
+#define VK_F2  0x71
 #define VK_F5  0x74
 #define VK_F7  0x76
 #define VK_F10 0x79
@@ -247,10 +267,37 @@ static DWORD f_read_raw(DWORD p, InputRaw *raw)
     return ERROR_SUCCESS;
 }
 
+/* One fake wheel (input-wheel D7), listed only while f_njoy is set, so
+ * every other case's Controls page has no wheels group. */
+static int f_njoy;
+static struct xbox_joy_raw f_jraw;
+static int f_joy_list(struct xbox_joy_info *out, int max)
+{
+    if (!f_njoy || max < 1)
+        return 0;
+    memset(out, 0, sizeof *out);
+    snprintf(out->key, sizeof out->key, "046d_c24f");
+    snprintf(out->name, sizeof out->name, "Test wheel");
+    out->type = XBOX_JOY_TYPE_WHEEL;
+    out->naxes = 6;
+    out->nbuttons = 16;
+    out->nhats = 1;
+    out->open = 1;
+    return 1;
+}
+static DWORD f_joy_read(int dev, struct xbox_joy_raw *raw)
+{
+    if (!f_njoy || dev != 0)
+        return ERROR_DEVICE_NOT_CONNECTED;
+    *raw = f_jraw;
+    return ERROR_SUCCESS;
+}
+
 static const xbox_input_backend k_fake = {
-    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL };
+    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL,
+    f_joy_list, f_joy_read, f_joy_read };
 const xbox_input_backend xbox_input_host_backend = {
-    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL };
+    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL, NULL, NULL, NULL };
 
 static void pad_clear(void)
 {
@@ -296,13 +343,25 @@ static void tap(int vk)
     flip();
 }
 
-/* Esc as the pad's B (D9a): from a section's top level the first goes to
- * the toolbar, and the one there leaves, asking first when unsaved. */
+/* Shift+Esc is Cancel (D7): the leave from any region, asking first when
+ * unsaved. Esc alone is B, which goes to the rail and back, never out. */
 static void esc_leave(void)
 {
-    if (enhance_menu_focus() != MENU_FOCUS_TOOLBAR)
-        tap(0x1B);
+    xbox_InputKeyEvent(0x10, 1);
     tap(0x1B);
+    xbox_InputKeyEvent(0x10, 0);
+}
+
+/* The Files page's Reset asks in the modal dialog (D7), Go Back focused:
+ * past its swallow, Left to Reset and Enter. */
+static void reset_yes(void)
+{
+    CHECK(enhance_menu_dialog() == 1 && strstr(enhance_menu_dialog_text(), "stock") != NULL);
+    advance(160);
+    tap(0x25);
+    CHECK(enhance_menu_dialog() == 0);
+    tap(0x0D);
+    CHECK(enhance_menu_dialog() < 0);
 }
 
 /* ---- stderr capture ---------------------------------------------------- */
@@ -432,6 +491,25 @@ static const char *selected_label(void)
     return l;
 }
 
+/* A path row's value is `want`, or its end past the row's width. */
+static int shown_path(const char *v, const char *want)
+{
+    size_t len = strlen(want);
+    if (len < 96)
+        return !strcmp(v, want);
+    return !strncmp(v, "...", 3) && !strcmp(v + 3, want + len - 92);
+}
+
+/* `p` is <cwd>/<tail>, the working folder made absolute. */
+static int is_cwd_path(const char *p, const char *tail)
+{
+    char cwd[1024], want[1200];
+    if (!getcwd(cwd, sizeof cwd))
+        return 0;
+    snprintf(want, sizeof want, "%s/%s", cwd, tail);
+    return shown_path(p, want);
+}
+
 static void open_menu(void)
 {
     tap(VK_F10);
@@ -479,7 +557,7 @@ static void test_start(void)
     CHECK(!enhance_menu_is_open());
 
     out = start_with(ARMED, NULL);
-    CHECK(strstr(out, "[ENHANCE] menu.enabled=on (F10, guide+a, paddle1)\n") != NULL);
+    CHECK(strstr(out, "[ENHANCE] menu.enabled=on (F10, guide+a, paddle1, back+left_thumb@400)\n") != NULL);
     set_env("RECOMP_MENU", "0");
     out = start_with(ARMED, NULL);
     CHECK(strstr(out, "[ENHANCE] menu.enabled=off\n") != NULL);
@@ -494,11 +572,18 @@ static void test_navigate(void)
     start_with(ARMED, k_mods);
     f_pad[0].dwPacketNumber = 41;
     st = poll0();
+    /* No fixed top: the Render scale slider ends at the frame's
+     * fit to the GPU's texture limit (19 or more under the default). A
+     * limit that fits 4 here, read at the open, keeps the taps below and
+     * the options generation the Debug page's sum pins. */
+    CHECK(nv2a_host_scale_max() >= 19);
+    nv2a_host_set_max_dim(4 * nv2a_host_window_w(640, 480, 1));
+    CHECK(nv2a_host_scale_max() == 4);
     open_menu();
     CHECK(enhance_menu_is_open());
     CHECK(enhance_menu_page() == 0);
     CHECK(!strcmp(enhance_menu_page_name(enhance_menu_page()), "Render"));
-    CHECK(enhance_menu_page_count() == 10);
+    CHECK(enhance_menu_page_count() == 13);   /* Start: the launch page's */
 
     /* The title: no buttons, one packet number while the pad changes. A
      * trigger: the menu reads none, so the press does nothing there. */
@@ -542,19 +627,22 @@ static void test_navigate(void)
     xbox_InputKeyEvent(0x28, 0);
     advance(16);
     poll0();
-    /* Q11: no wrap. Up from the first row stays; Down past the last goes
-     * to the footer, on Cancel with nothing to save, and Up comes back. */
+    /* Q11: no wrap. Up from the first row goes to the rail (D7), Esc
+     * back; Down past the last goes to the footer, on Cancel with nothing
+     * to save, and Up comes back. */
     CHECK(enhance_menu_select_row("Render scale"));
     tap(0x26);
     CHECK(!strcmp(selected_label(), "Render scale"));
-    CHECK(enhance_menu_focus() == 0);
-    CHECK(enhance_menu_select_row("Overlay fit"));
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    tap(0x1B);
+    CHECK(enhance_menu_focus() == 0 && !strcmp(selected_label(), "Render scale"));
+    CHECK(enhance_menu_select_row("AO radius"));
     tap(0x28);
     CHECK(enhance_menu_focus() == 2 && enhance_menu_footer_selected() == 0);
-    CHECK(!strcmp(selected_label(), "Overlay fit"));
+    CHECK(!strcmp(selected_label(), "AO radius"));
     tap(0x26);
     CHECK(enhance_menu_focus() == 0 && enhance_menu_footer_selected() == -1);
-    CHECK(!strcmp(selected_label(), "Overlay fit"));
+    CHECK(!strcmp(selected_label(), "AO radius"));
 
     /* Right on Render scale: 1 -> 2, at the flip; unsaved. */
     CHECK(enhance_menu_select_row("Render scale"));
@@ -564,7 +652,7 @@ static void test_navigate(void)
     tap(0x27);
     tap(0x27);
     tap(0x27);
-    CHECK(!strcmp(row_value("Render scale"), "4"));     /* clamped */
+    CHECK(!strcmp(row_value("Render scale"), "4"));     /* the GPU's top */
     tap(0x0D);                                          /* OK wraps */
     CHECK(!strcmp(row_value("Render scale"), "1"));
     CHECK(enhance_menu_unsaved() == 0);
@@ -576,17 +664,22 @@ static void test_navigate(void)
     tap(0x27);
     CHECK(!strcmp(row_value("Scaling filter"), "nearest"));
 
-    /* Esc is B (D9a): the first goes to the toolbar, the one there asks
-     * first. The A held here stepped the filter, so the dialog comes up
-     * and N leaves without saving. The title gets nothing while the keys
-     * are down, and the pad button held through the close stays the
-     * host's to its release. */
+    /* Esc is B (D6): the first goes to the rail, the one there back to
+     * the rows, never out. Shift+Esc (Cancel) asks first: the A held
+     * here stepped the filter, so the dialog comes up and N leaves
+     * without saving. The title gets nothing while the keys are down, and
+     * the pad button held through the close stays the host's to its
+     * release. */
     hold_a(1);
     advance(16);
     poll0();
     tap(0x1B);
     CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
     CHECK(enhance_menu_dialog() < 0);
+    tap(0x1B);
+    CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    CHECK(enhance_menu_dialog() < 0);
+    xbox_InputKeyEvent(0x10, 1);
     xbox_InputKeyEvent(0x1B, 1);
     advance(16);
     st = poll0();
@@ -594,6 +687,7 @@ static void test_navigate(void)
     CHECK(enhance_menu_dialog() == 2);
     CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_A] == 0);
     xbox_InputKeyEvent(0x1B, 0);
+    xbox_InputKeyEvent(0x10, 0);
     advance(160);
     poll0();
     xbox_InputKeyEvent('N', 1);
@@ -628,6 +722,7 @@ static void test_navigate(void)
     CHECK(enhance_menu_is_open());
     open_menu();
     CHECK(!enhance_menu_is_open());
+    nv2a_host_set_max_dim(0);                           /* the default again */
 }
 
 /* ---- 3. Mods ------------------------------------------------------------- */
@@ -760,6 +855,268 @@ static void test_mods_desc_toggle(void)
     open_menu();
 }
 
+/* Third-party packages (mod API 14): mods."<id>" is off until set, so the
+ * Mods page shows them off with no key, its toggle writes that key (true
+ * on, removed off), the State row says the key is not set, and Reset
+ * leaves them off even when the enable setting defaults on. */
+static const struct xbox_mod_setting k_tp_set[] = {
+    { "enabled", "tpmod.enabled", NULL, NULL, "TP mod", NULL, NULL,
+      XBOX_SET_BOOL, ENHANCE_LIVE, XBOX_SET_ENABLE, 1, 0, 0, 0, NULL },
+};
+static const struct xbox_mod_desc k_tp_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "TP mod", NULL, NULL, NULL, k_tp_set, 1, NULL, 0
+};
+static const struct xbox_mod k_tp = { "tpmod", dm_init, NULL, &k_tp_desc };
+static const struct xbox_mod k_tpv2 = { "tpv2", NULL, NULL, NULL };
+static const struct xbox_mod *const k_tpmods[] = { &k_tp, &k_tpv2, NULL };
+static const unsigned char k_tp_third[] = { 1, 1 };
+
+/* A third-party mod whose enable follows display.aspect: the setting is
+ * forced, its toggle is mods."<id>" alone and stays switchable. */
+static const struct xbox_mod_setting k_ta_set[] = {
+    { "enable", "tamod.enable", NULL, NULL, "TA mod", NULL, NULL, XBOX_SET_ENUM,
+      ENHANCE_LIVE, XBOX_SET_ENABLE | XBOX_SET_FOLLOWS_ASPECT, 1, 0, 0, 0, k_dm_offon },
+};
+static const struct xbox_mod_desc k_ta_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "TA mod", NULL, NULL, NULL, k_ta_set, 1, NULL, 0
+};
+static const struct xbox_mod k_ta = { "tamod", dm_init, NULL, &k_ta_desc };
+static const struct xbox_mod *const k_tamods[] = { &k_ta, NULL };
+
+/* The same switch on a mod without on_enable: a switch applies at restart. */
+static int tb_init(const struct xbox_mod_api *api) { (void)api; return 0; }
+static const struct xbox_mod_setting k_tb_set[] = {
+    { "enable", "tbmod.enable", NULL, NULL, "TB mod", NULL, NULL, XBOX_SET_ENUM,
+      ENHANCE_LIVE, XBOX_SET_ENABLE | XBOX_SET_FOLLOWS_ASPECT, 1, 0, 0, 0, k_dm_offon },
+};
+static const struct xbox_mod_desc k_tb_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "TB mod", NULL, NULL, NULL, k_tb_set, 1, NULL, 0
+};
+static const struct xbox_mod k_tb = { "tbmod", tb_init, NULL, &k_tb_desc };
+static const struct xbox_mod *const k_tbmods[] = { &k_tb, NULL };
+
+/* An enable bound to an env row (any row of the table will do). */
+static const struct xbox_mod_setting k_te_set[] = {
+    { "enabled", NULL, "RECOMP_HEAP_RECLAIM", NULL, "TE mod", NULL, NULL,
+      XBOX_SET_BOOL, ENHANCE_LIVE, XBOX_SET_ENABLE, 0, 0, 0, 0, NULL },
+};
+static const struct xbox_mod_desc k_te_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "TE mod", NULL, NULL, NULL, k_te_set, 1, NULL, 0
+};
+static const struct xbox_mod k_te = { "temod", dm_init, NULL, &k_te_desc };
+static const struct xbox_mod *const k_temods[] = { &k_te, NULL };
+
+static void open_detail(const char *mod);
+
+static void test_mods_third_party(void)
+{
+    const char *f;
+    char dpath[4096];
+
+    xbox_mod_register_origins(k_tp_third);
+    /* No key: off, whatever the enable setting's default says. */
+    start_with(ARMED, k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(row_value("TP mod") && !strcmp(row_value("TP mod"), "false"));
+    CHECK(row_value("tpv2") && !strcmp(row_value("tpv2"), "false"));
+    CHECK(enhance_menu_unsaved() == 0);
+    CHECK(enhance_menu_select_row("TP mod"));
+    tap(0x0D);
+    CHECK(row_value("State") && !strcmp(s_val, "Off (mods.\"tpmod\" not set)"));
+    tap(0x08);
+
+    /* On: mods."<id>" = true for both; the enable row at its stock goes. */
+    CHECK(enhance_menu_select_row("TP mod"));
+    tap(0x27);
+    xbox_mod_frame();
+    CHECK(enhance_menu_select_row("tpv2"));
+    tap(0x27);
+    CHECK(pending_has("mods.tpmod", "true"));
+    CHECK(pending_has("tpmod.enabled", NULL));
+    CHECK(pending_has("mods.tpv2", "true"));
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "tpmod = true") != NULL && strstr(f, "tpv2 = true") != NULL);
+    open_menu();
+
+    /* Off: the key goes (absence is off), not mods."<id>" = false. */
+    start_with(ARMED "[mods]\ntpmod = true\ntpv2 = true\n", k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("TP mod"), "true") && !strcmp(row_value("tpv2"), "true"));
+    CHECK(enhance_menu_select_row("TP mod"));
+    tap(0x25);
+    xbox_mod_frame();
+    CHECK(enhance_menu_select_row("tpv2"));
+    tap(0x25);
+    CHECK(pending_has("mods.tpmod", NULL));
+    CHECK(pending_has("mods.tpv2", NULL));
+    CHECK(!pending_has("mods.tpmod", "false"));
+    open_menu();
+
+    /* Reset everything: both back off, their keys removed. */
+    start_with(ARMED "[mods]\ntpmod = true\ntpv2 = true\n", k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    reset_yes();
+    xbox_mod_frame();
+    CHECK(pending_has("mods.tpmod", NULL) && pending_has("mods.tpv2", NULL));
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("TP mod"), "false") && !strcmp(row_value("tpv2"), "false"));
+    open_menu();
+
+    /* Reset with nothing set leaves them off: it never writes mods."<id>"
+     * = true from the enable setting's default on. */
+    start_with(ARMED, k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    reset_yes();
+    xbox_mod_frame();
+    CHECK(!pending_any("mods.tpmod") && !pending_any("mods.tpv2"));
+    CHECK(!xbox_mod_enabled(0) && !xbox_mod_enabled(1));
+    open_menu();
+
+    /* The defaults file turning one on makes that its stock: Reset puts
+     * it back on, and no key is written. */
+    snprintf(dpath, sizeof dpath, "%s/config.default.toml", recomp_exe_dir());
+    write_file(dpath, "[mods]\ntpv2 = true\n");
+    start_with(ARMED, k_tpmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("tpv2"), "true"));
+    CHECK(enhance_menu_select_row("tpv2"));
+    tap(0x25);
+    CHECK(pending_has("mods.tpv2", "false"));
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    reset_yes();
+    CHECK(!pending_any("mods.tpv2"));
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("tpv2"), "true"));
+    open_menu();
+    remove(dpath);
+
+    /* An enable that follows display.aspect is forced, but the toggle is
+     * mods."<id>": at 16:9 the player switches the mod on from the menu
+     * (for the next start: it was never inited), and only that key is
+     * written, never the forced setting. */
+    xbox_mod_register_origins(k_tp_third);
+    start_with(ARMED "[display]\naspect = \"16:9\"\n", k_tamods);
+    open_menu();
+    CHECK(xbox_mod_setting_forced(0, 0));
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(row_value("TA mod") && !strcmp(row_value("TA mod"), "false"));
+    CHECK(enhance_menu_select_row("TA mod"));
+    tap(0x27);
+    CHECK(!strcmp(row_value("TA mod"), "true"));
+    CHECK(xbox_mod_state(0) == XBOX_MOD_RESTART);
+    CHECK(pending_has("mods.tamod", "true"));
+    CHECK(!pending_any("tamod.enable"));
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "tamod = true") != NULL && strstr(f, "[tamod]") == NULL);
+    open_menu();
+
+    /* At 4:3 the setting holds it off, but the key still switches: off
+     * removes it. */
+    start_with(ARMED "[mods]\ntamod = true\n", k_tamods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("TA mod"), "true"));
+    CHECK(!xbox_mod_enabled(0));
+    CHECK(enhance_menu_select_row("TA mod"));
+    tap(0x25);
+    CHECK(!strcmp(row_value("TA mod"), "false"));
+    CHECK(pending_has("mods.tamod", NULL));
+    CHECK(!pending_any("tamod.enable"));
+    open_menu();
+
+    /* The State names what holds the mod off, whatever the toggle says:
+     * 4:3 with the key set, and 4:3 with the key just switched on. */
+    start_with(ARMED "[mods]\ntamod = true\n", k_tamods);
+    open_menu();
+    open_detail("TA mod");
+    CHECK(row_value("State") && !strcmp(s_val, "Off (display.aspect)"));
+    open_menu();
+    start_with(ARMED, k_tamods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(enhance_menu_select_row("TA mod"));
+    tap(0x27);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF);
+    CHECK(!strcmp(row_value("TA mod"), "true"));
+    tap(0x0D);
+    CHECK(row_value("State") && !strcmp(s_val, "Off (display.aspect)"));
+    open_menu();
+
+    /* Started at 16:9 with on_enable: off and on again are live. */
+    start_with(ARMED "[display]\naspect = \"16:9\"\n[mods]\ntamod = true\n", k_tamods);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(enhance_menu_select_row("TA mod"));
+    tap(0x25);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF);
+    xbox_mod_frame();
+    tap(0x27);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    xbox_mod_frame();
+    CHECK(!pending_any("mods.tamod") && !pending_any("tamod.enable"));
+    open_menu();
+
+    /* Without on_enable: off applies at restart. */
+    start_with(ARMED "[display]\naspect = \"16:9\"\n[mods]\ntbmod = true\n", k_tbmods);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(enhance_menu_select_row("TB mod"));
+    tap(0x25);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_RESTART);
+    tap(0x0D);
+    CHECK(row_value("State") && !strcmp(s_val, "Off at restart"));
+    tap(0x08);
+    CHECK(enhance_menu_select_row("TB mod"));
+    tap(0x27);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);    /* back to how it started */
+    open_menu();
+
+    /* An env row forcing the enable on: the toggle still switches the
+     * key, live; forcing it off: the State names the row. */
+    set_env("RECOMP_HEAP_RECLAIM", "1");
+    start_with(ARMED "[mods]\ntemod = true\n", k_temods);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(enhance_menu_select_row("TE mod"));
+    tap(0x25);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF);
+    xbox_mod_frame();
+    CHECK(pending_has("mods.temod", NULL) && !pending_any("temod.enabled"));
+    tap(0x27);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON);
+    xbox_mod_frame();
+    open_menu();
+    set_env("RECOMP_HEAP_RECLAIM", "0");
+    start_with(ARMED "[mods]\ntemod = true\n", k_temods);
+    CHECK(xbox_mod_state(0) == XBOX_MOD_OFF);
+    open_menu();
+    open_detail("TE mod");
+    CHECK(row_value("State") && !strcmp(s_val, "Off (RECOMP_HEAP_RECLAIM)"));
+    open_menu();
+    set_env("RECOMP_HEAP_RECLAIM", NULL);
+    xbox_mod_register_origins(NULL);
+}
+
 /* A mod's switch shows its enable setting's help as the tooltip, on the
  * Mods list and on the mod page's Enabled row; a switch with no help (the
  * descriptor mod above) keeps an empty one. */
@@ -776,6 +1133,87 @@ static const struct xbox_mod k_hm = { "hmod", dm_init, NULL, &k_hm_desc };
 static const struct xbox_mod *const k_hmods[] = { &k_hm, &k_dm, NULL };
 
 static int row_index(const char *label);
+
+/* ---- a hidden mod (mod API v16) ---------------------------------------- */
+
+/* XBOX_MOD_HIDDEN: the game's glue. It inits and runs whatever
+ * mods."<id>" says, and no page, panel or dump lists it; with a
+ * descriptor, or from a third-party package, it fails and is listed. */
+static int s_hid_frames, s_hid_action;
+static const struct xbox_mod k_hid;
+static void hid_frame(void *u) { (void)u; s_hid_frames++; }
+static const struct enhance_item k_hid_item = {
+    .key = "hidmod.knob", .label = "Hidden knob", .kind = ENHANCE_ITEM_TOGGLE,
+    .def = "false" };
+static int hid_init(const struct xbox_mod_api *api)
+{
+    static const char *const defs[] = { "F8", NULL };
+    api->on_frame(hid_frame, NULL);
+    /* No player input: no page could free or rebind its key. */
+    s_hid_action = api->action_register("hidmod.nudge", "Nudge", defs);
+    api->menu_add(&k_hid_item);
+    api->status(&k_hid, "Hidden panel");
+    return 0;
+}
+static const struct xbox_mod k_hid = { "hidmod", hid_init, NULL, NULL, 0, NULL, XBOX_MOD_HIDDEN };
+static const struct xbox_mod k_hidd = { "hidd", dm_init, NULL, &k_dm_desc, 0, NULL,
+                                        XBOX_MOD_HIDDEN };
+static const struct xbox_mod k_hidt = { "hidt", pm_init, NULL, NULL, 0, NULL, XBOX_MOD_HIDDEN };
+
+static void test_mods_hidden(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_hid, &k_pm, &k_hidd, NULL };
+    static const struct xbox_mod *const tp[] = { &k_hidt, NULL };
+    static const unsigned char third[] = { 1 };
+    const char *out, *json;
+    char st[64];
+
+    s_hid_frames = 0;
+    s_hid_action = 0;
+    out = start_with(ARMED "[mods]\nhidmod = false\n", mods);
+    CHECK(strstr(out, "[MOD] hidmod: hidden; mods.hidmod = false ignored\n") != NULL);
+    CHECK(strstr(out, "[MOD] hidmod: off") == NULL);
+    CHECK(s_hid_action == -1);
+    CHECK(strstr(out, "[MOD] hidmod: action hidmod.nudge refused: a hidden mod has no player"
+                      " input\n") != NULL);
+    CHECK(enhance_action_find("hidmod.nudge") < 0);
+    CHECK(strstr(out, "[MOD] hidd: hidden with a descriptor; left out\n") != NULL);
+    CHECK(xbox_mod_hidden(0) && !xbox_mod_hidden(1) && !xbox_mod_hidden(2));
+    CHECK(xbox_mod_state(0) == XBOX_MOD_ON && xbox_mod_state(2) == XBOX_MOD_FAILED);
+    CHECK(!strcmp(xbox_mod_fail_reason(2), "hidden with a descriptor"));
+    xbox_mod_frame();
+    CHECK(s_hid_frames == 1);
+    /* No switch: the toggle entry changes nothing, and it still runs. */
+    CHECK(xbox_mod_set_enabled(0, 0) == XBOX_MOD_ON && xbox_mod_enabled(0));
+    xbox_mod_frame();
+    CHECK(s_hid_frames == 2);
+    /* Its status call landed, but there is no panel. */
+    xbox_mod_status_text(0, st, sizeof st);
+    CHECK(st[0] == 0);
+
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(row_index("hidmod") < 0 && row_index("Hidden knob") < 0);
+    CHECK(row_value("plainmod") != NULL);
+    CHECK(row_index("hidd") >= 0);   /* refused: listed, as failed */
+    CHECK(enhance_menu_set_page("Controls"));
+    CHECK(row_index("hidmod") < 0 && row_index("Nudge") < 0);
+    CHECK(!pending_any("mods.hidmod"));
+    open_menu();
+
+    CHECK(xbox_mod_describe_write("hidden.json") == 0);
+    json = read_file("hidden.json");
+    CHECK(strstr(json, "\"plainmod\"") != NULL && strstr(json, "\"hidd\"") != NULL);
+    CHECK(strstr(json, "hidmod") == NULL);
+    remove("hidden.json");
+
+    /* A player's package stays theirs to turn on: hidden is refused. */
+    xbox_mod_register_origins(third);
+    out = start_with(ARMED "[mods]\nhidt = true\n", tp);
+    xbox_mod_register_origins(NULL);
+    CHECK(strstr(out, "[MOD] hidt: hidden from a third-party package; left out\n") != NULL);
+    CHECK(!xbox_mod_hidden(0) && xbox_mod_state(0) == XBOX_MOD_FAILED);
+}
 
 static void test_mods_toggle_help(void)
 {
@@ -850,6 +1288,31 @@ static void test_capture_owned(void)
 
 /* ---- 4. Controls: capture, refusal, clear; 5. Save ----------------------- */
 
+/* The Render scale row is the player's value, not the GPU's fit of it:
+ * a 30 that runs lower here reads 30, is not an edit, and a
+ * save of another key leaves it 30 in the file. */
+static void test_scale_asked(void)
+{
+    const char *f;
+    nv2a_host_set_max_dim(2560);
+    start_with(ARMED "[render]\nscale = 30\n", k_mods);
+    CHECK(nv2a_host_render_scale() < 30 && nv2a_host_render_scale_asked() == 30);
+    open_menu();
+    CHECK(row_value("Render scale") && !strcmp(s_val, "30"));
+    CHECK(enhance_menu_unsaved() == 0);
+    CHECK(enhance_menu_select_row("Scaling filter"));
+    tap(0x27);
+    CHECK(enhance_menu_unsaved() == 1);
+    tap(VK_F5);
+    CHECK(enhance_menu_unsaved() == 0);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "scale = 30") != NULL);
+    CHECK(strstr(f, "scale = 4") == NULL && strstr(f, "scale = 2\n") == NULL);
+    open_menu();
+    nv2a_host_set_max_dim(0);
+    start_with(ARMED, k_mods);
+}
+
 static void test_capture_and_save(void)
 {
     const char *f;
@@ -882,7 +1345,7 @@ static void test_capture_and_save(void)
     hold_btn(XBOX_GAMEPAD_BACK, 1);
     advance(16);
     poll0();
-    hold_btn(XBOX_GAMEPAD_LEFT_THUMB, 1);
+    hold_btn(XBOX_GAMEPAD_RIGHT_THUMB, 1);
     advance(16);
     poll0();
     advance(200);
@@ -891,8 +1354,8 @@ static void test_capture_and_save(void)
     advance(250);
     poll0();
     CHECK(!enhance_menu_capturing());
-    CHECK(!strcmp(row_value("Poke"), "F6, F7, back+left_stick_click@400"));
-    hold_btn(XBOX_GAMEPAD_BACK | XBOX_GAMEPAD_LEFT_THUMB, 0);
+    CHECK(!strcmp(row_value("Poke"), "F6, F7, back+right_stick_click@400"));
+    hold_btn(XBOX_GAMEPAD_BACK | XBOX_GAMEPAD_RIGHT_THUMB, 0);
     advance(16);
     poll0();
 
@@ -901,7 +1364,7 @@ static void test_capture_and_save(void)
     tap(0x77);  /* F8 */
     CHECK(!enhance_menu_capturing());
     CHECK(strstr(enhance_menu_status(), "F8 refused") != NULL);
-    CHECK(!strcmp(row_value("Poke"), "F6, F7, back+left_stick_click@400"));
+    CHECK(!strcmp(row_value("Poke"), "F6, F7, back+right_stick_click@400"));
     /* Esc cancels. */
     tap(0x0D);
     tap(0x1B);
@@ -912,7 +1375,7 @@ static void test_capture_and_save(void)
     CHECK(enhance_menu_select_row("Open the menu"));
     tap(0x2E);
     CHECK(strstr(enhance_menu_status(), "keeps a binding") != NULL);
-    CHECK(!strcmp(row_value("Open the menu"), "F10, guide+a, paddle1"));
+    CHECK(!strcmp(row_value("Open the menu"), "F10, guide+a, paddle1, back+left_thumb@400"));
 
     /* An item, then one moved and moved back: neither that nor the
      * untouched keys reach the file. */
@@ -929,14 +1392,14 @@ static void test_capture_and_save(void)
         CHECK(n >= 1 && !strcmp(keys[0], "present.filter") && vals[0]
               && !strcmp(vals[0], "\"linear\""));
         CHECK(n >= 2 && !strcmp(keys[1], "input.actions.testmod.poke") && vals[1]
-              && !strcmp(vals[1], "[\"F6\", \"F7\", \"back+left_stick_click@400\"]"));
+              && !strcmp(vals[1], "[\"F6\", \"F7\", \"back+right_stick_click@400\"]"));
     }
     tap(VK_F5);
     CHECK(strstr(enhance_menu_status(), "Saved 2 changes") != NULL);
     CHECK(enhance_menu_unsaved() == 0);
     f = read_file("config/config.toml");
     CHECK(strstr(f, "filter = \"linear\"") != NULL);
-    CHECK(strstr(f, "\"testmod.poke\" = [\"F6\", \"F7\", \"back+left_stick_click@400\"]") != NULL);
+    CHECK(strstr(f, "\"testmod.poke\" = [\"F6\", \"F7\", \"back+right_stick_click@400\"]") != NULL);
     CHECK(strstr(f, "scale") == NULL);
     CHECK(strstr(f, "walk_key = \"F8\"") != NULL);
     tap(VK_F5);
@@ -947,7 +1410,7 @@ static void test_capture_and_save(void)
     start_with(read_file("config/config.toml"), k_mods);
     open_menu();
     CHECK(enhance_menu_set_page("Controls"));
-    CHECK(row_value("Poke") && !strcmp(row_value("Poke"), "F6, F7, back+left_stick_click@400"));
+    CHECK(row_value("Poke") && !strcmp(row_value("Poke"), "F6, F7, back+right_stick_click@400"));
     CHECK(enhance_menu_set_page("Render"));
     CHECK(row_value("Scaling filter") && !strcmp(row_value("Scaling filter"), "linear"));
 
@@ -964,8 +1427,7 @@ static void test_capture_and_save(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     CHECK(strstr(enhance_menu_status(), "Reset to defaults") != NULL);
     tap(VK_F5);
     f = read_file("config/config.toml");
@@ -1180,7 +1642,10 @@ static void test_snapshot(void)
     nv2a_tex_pack_snapshot();
     CHECK(nv2a_tex_pack_misses_snapshot(m, 4) == 2);
     CHECK(m[0].hash == 0x2222 && m[0].count == 2 && m[1].hash == 0x1111);
-    CHECK(row_value("No pack loaded") != NULL);
+    CHECK(row_value("Pack") && !strcmp(row_value("Pack"), "none"));
+    /* Absolute: a launcher's cwd (a logs folder) says nothing to a player. */
+    CHECK(row_value("Packs folder") && is_cwd_path(row_value("Packs folder"), "textures"));
+    CHECK(row_value("Use the pack") == NULL);
     CHECK(row_value("Misses") && !strcmp(row_value("Misses"), "3"));
     CHECK(row_value("0000000000002222") != NULL
           && strstr(row_value("0000000000002222"), "128x32") != NULL);
@@ -1189,6 +1654,256 @@ static void test_snapshot(void)
     nv2a_tex_pack_miss(0x3333, 8, 8, 0x0C, 1);
     nv2a_tex_pack_snapshot();
     CHECK(nv2a_tex_pack_misses_snapshot(m, 4) == 2);
+}
+
+/* ---- 7b. the pack picker ------------------------------------------------- */
+
+/* A one-entry v1 pack, an art entry: a 1x1 texel at scale 2. */
+static void write_menu_pack(const char *path)
+{
+    unsigned char b[68];
+    FILE *f;
+    memset(b, 0, sizeof b);
+    memcpy(b, NV2A_TEX_PACK_MAGIC, 4);
+    b[4] = 1;                           /* version */
+    b[8] = 1;                           /* count */
+    b[12] = 2;                          /* scale */
+    b[16] = 32;                         /* index offset */
+    b[32] = 0x5A;                       /* hash */
+    b[40] = 1; b[44] = 1; b[48] = 1;    /* 1x1, one level */
+    b[56] = 64;                         /* texel offset */
+    b[64] = 0xFF; b[67] = 0xFF;
+    f = fopen(path, "wb");
+    if (!f) { fprintf(stderr, "cannot write %s\n", path); exit(2); }
+    fwrite(b, 1, sizeof b, f);
+    fclose(f);
+}
+
+static void shot(const char *name, int w, int h);
+
+/* The picker lists the .pack files of <root>/textures, and only the
+ * choice loads one: at the next flip, on the walker. "Pack art" is the
+ * art kind's own bit. "none" drops the pack. */
+static void test_pack_picker(void)
+{
+    unsigned gen;
+    MKDIR("textures");
+    write_menu_pack("textures/b.pack");
+    write_menu_pack("textures/a.pack");
+    write_file("textures/notes.txt", "not a pack");
+    start_with(ARMED, NULL);
+    CHECK(nv2a_tex_pack_count() == 0);              /* present, never loaded */
+    open_menu();
+    CHECK(enhance_menu_set_page("Pack"));
+    CHECK(row_value("Pack") && !strcmp(row_value("Pack"), "none"));
+    CHECK(enhance_menu_select_row("Pack"));
+    gen = nv2a_tex_pack_gen();
+    tap(0x27);
+    CHECK(!strcmp(row_value("Pack"), "a.pack"));
+    flip();
+    CHECK(nv2a_tex_pack_count() == 1);
+    CHECK(nv2a_tex_pack_gen() != gen);              /* every texture uploads again */
+    CHECK(enhance_menu_unsaved() == 1);
+    CHECK(row_value("File") && !strcmp(row_value("File"), "a.pack"));
+    CHECK(row_value("Version") && !strcmp(row_value("Version"), "1"));
+    CHECK(row_value("Use the pack") && !strcmp(row_value("Use the pack"), "true"));
+    CHECK(row_value("Pack art") && !strcmp(row_value("Pack art"), "on"));
+    CHECK(row_value("Hide tile repeats")
+          && !strcmp(row_value("Hide tile repeats"), "no tiles marked in this pack"));
+    if (s_ref_out)
+        shot("1080p-compact-pack", 1920, 1080);
+    /* The keys a player uses after a pick: the rows the load added are
+     * reachable from the picker. */
+    tap(0x28);
+    CHECK(!strcmp(selected_label(), "Use the pack"));
+    tap(0x28);
+    CHECK(!strcmp(selected_label(), "Pack art"));
+    CHECK(enhance_menu_select_row("Pack"));
+    /* The next choice, then a wrap back to none past the end. */
+    tap(0x27);
+    flip();
+    CHECK(!strcmp(row_value("Pack"), "b.pack") && nv2a_tex_pack_count() == 1);
+    CHECK(!strcmp(row_value("File"), "b.pack"));
+    tap(0x25);
+    flip();
+    CHECK(!strcmp(row_value("Pack"), "a.pack"));
+
+    /* Pack art off: the bit, live at the flip; on again. */
+    CHECK(enhance_menu_select_row("Pack art"));
+    tap(0x27);
+    flip();
+    CHECK(!strcmp(row_value("Pack art"), "off"));
+    CHECK(nv2a_host_opts()->pack_off & NV2A_PACK_OFF_ART);
+    tap(0x27);
+    flip();
+    CHECK(!(nv2a_host_opts()->pack_off & NV2A_PACK_OFF_ART));
+
+    /* none: dropped at the flip. */
+    CHECK(enhance_menu_select_row("Pack"));
+    tap(0x25);
+    flip();
+    CHECK(!strcmp(row_value("Pack"), "none"));
+    CHECK(nv2a_tex_pack_count() == 0);
+    CHECK(row_value("File") == NULL);
+    open_menu();
+    remove("textures/a.pack");
+    remove("textures/b.pack");
+    remove("textures/notes.txt");
+    start_with(ARMED, NULL);
+    nv2a_tex_pack_unload();
+}
+
+/* The packs folder sits beside the config folder, not in the cwd: the
+ * macOS bundle and the SteamOS launcher run from a logs folder, so a
+ * RECOMP_CONFIG elsewhere and another cwd must still find the pack. */
+static void test_pack_beside_config(void)
+{
+    char home[1024], cfg[1200], want[1200];
+    CHECK(getcwd(home, sizeof home) != NULL);
+    MKDIR("pk_user");
+    MKDIR("pk_user/config");
+    MKDIR("pk_user/textures");
+    MKDIR("pk_user/textures/dir.pack");     /* a folder is no pack */
+    MKDIR("pk_run");
+    write_menu_pack("pk_user/textures/c.pack");
+    write_menu_pack("pk_user/textures/D.PACK");
+    snprintf(cfg, sizeof cfg, "%s/pk_user/config/config.toml", home);
+    write_file(cfg, ARMED);
+    set_env("RECOMP_CONFIG", cfg);
+    CHECK(chdir("pk_run") == 0);
+    start_with(NULL, NULL);                         /* the menu armed by cfg */
+    open_menu();
+    CHECK(enhance_menu_set_page("Pack"));
+    snprintf(want, sizeof want, "%s/pk_user/textures", home);
+    CHECK(row_value("Packs folder") && shown_path(row_value("Packs folder"), want));
+    CHECK(enhance_menu_select_row("Pack"));
+    tap(0x27);
+    CHECK(!strcmp(row_value("Pack"), "D.PACK"));    /* any case of .pack */
+    tap(0x27);
+    CHECK(!strcmp(row_value("Pack"), "c.pack"));
+    flip();
+    CHECK(nv2a_tex_pack_count() == 1);
+    tap(0x27);
+    CHECK(!strcmp(row_value("Pack"), "none"));      /* dir.pack not listed */
+    flip();
+    CHECK(nv2a_tex_pack_count() == 0);
+    open_menu();
+    CHECK(chdir(home) == 0);
+    set_env("RECOMP_CONFIG", NULL);
+    remove("pk_user/textures/c.pack");
+    remove("pk_user/textures/D.PACK");
+    remove("pk_user/config/config.toml");
+    rmdir("pk_user/textures/dir.pack");
+    rmdir("pk_user/textures");
+    rmdir("pk_user/config");
+    rmdir("pk_user");
+    remove("pk_run/menu_stderr.txt");               /* start_with's capture */
+    rmdir("pk_run");
+    start_with(ARMED, NULL);
+    nv2a_tex_pack_unload();
+}
+
+/* A configured path longer than a slot holds: picking another pack and
+ * then the configured one again loads the whole path, not a cut one. */
+static void test_pack_long_path(void)
+{
+    char home[1024], dir[200], path[260], toml[1600];
+    int i;
+    CHECK(getcwd(home, sizeof home) != NULL);
+    for (i = 0; home[i]; i++)                       /* a TOML string: no escapes */
+        if (home[i] == '\\')
+            home[i] = '/';
+    snprintf(dir, sizeof dir, "pk_long_");
+    for (i = 0; i < 12; i++)
+        strncat(dir, "abcdefghij", sizeof dir - strlen(dir) - 1);
+    MKDIR(dir);
+    MKDIR("textures");
+    snprintf(path, sizeof path, "%s/long.pack", dir);
+    write_menu_pack(path);
+    write_menu_pack("textures/a.pack");
+    snprintf(toml, sizeof toml, ARMED "[textures]\npack = \"%s/%s\"\n", home, path);
+    CHECK(strlen(home) + 1 + strlen(path) >= 96);
+    start_with(toml, NULL);
+    CHECK(nv2a_tex_pack_count() == 1);
+    open_menu();
+    CHECK(enhance_menu_set_page("Pack"));
+    CHECK(row_value("File") && !strcmp(row_value("File"), "long.pack"));
+    CHECK(enhance_menu_select_row("Pack"));
+    tap(0x25);                                      /* back to a.pack */
+    flip();
+    CHECK(!strcmp(row_value("File"), "a.pack"));
+    tap(0x27);                                      /* the configured one */
+    flip();
+    CHECK(nv2a_tex_pack_count() == 1);
+    CHECK(row_value("File") && !strcmp(row_value("File"), "long.pack"));
+    CHECK(enhance_menu_unsaved() == 0);
+    open_menu();
+    remove(path);
+    remove("textures/a.pack");
+    rmdir(dir);
+    start_with(ARMED, NULL);
+    nv2a_tex_pack_unload();
+}
+
+/* A configured absolute path to a pack in the textures folder is that
+ * pack's name: the row shows the name, not a path drawn over its label,
+ * and the list has no second slot for the same file. The
+ * Deck's launch.env names it so in RECOMP_TEXTURES_PACK: the same name,
+ * and the row is read-only (a step is refused, Save writes no pack). */
+static int row_at(const char *label);
+
+static void test_pack_abs_path(void)
+{
+    char home[1024], toml[1400];
+    int i;
+    CHECK(getcwd(home, sizeof home) != NULL);
+    for (i = 0; home[i]; i++)
+        if (home[i] == '\\')
+            home[i] = '/';
+    MKDIR("textures");
+    write_menu_pack("textures/a.pack");
+    write_menu_pack("textures/b.pack");
+    snprintf(toml, sizeof toml, ARMED "[textures]\npack = \"%s/textures/a.pack\"\n", home);
+    start_with(toml, NULL);
+    CHECK(nv2a_tex_pack_count() == 1);
+    open_menu();
+    CHECK(enhance_menu_set_page("Pack"));
+    CHECK(row_value("Pack") && !strcmp(row_value("Pack"), "a.pack"));
+    CHECK(enhance_menu_select_row("Pack"));
+    tap(0x27);                                      /* b.pack, the next name */
+    flip();
+    CHECK(!strcmp(row_value("Pack"), "b.pack"));
+    tap(0x25);                                      /* back: a.pack, once */
+    flip();
+    CHECK(!strcmp(row_value("Pack"), "a.pack"));
+    tap(0x25);
+    flip();
+    CHECK(!strcmp(row_value("Pack"), "none"));
+    open_menu();
+
+    snprintf(toml, sizeof toml, "%s/textures/a.pack", home);
+    set_env("RECOMP_TEXTURES_PACK", toml);
+    start_with(ARMED, NULL);
+    CHECK(nv2a_tex_pack_count() == 1);
+    open_menu();
+    CHECK(enhance_menu_set_page("Pack"));
+    CHECK(row_value("Pack") && !strcmp(row_value("Pack"), "a.pack"));
+    CHECK(enhance_menu_row_state(row_at("Pack")) & ENHANCE_ROW_FORCED);
+    CHECK(enhance_menu_select_row("Pack"));
+    tap(0x27);
+    flip();
+    CHECK(!strcmp(row_value("Pack"), "a.pack"));
+    CHECK(!strncmp(enhance_menu_status(), "Set by ", 7));
+    CHECK(enhance_menu_unsaved() == 0);
+    tap(VK_F5);
+    CHECK(strstr(read_file("config/config.toml"), "pack =") == NULL);
+    CHECK(nv2a_tex_pack_count() == 1);
+    set_env("RECOMP_TEXTURES_PACK", NULL);
+    open_menu();
+    remove("textures/a.pack");
+    remove("textures/b.pack");
+    start_with(ARMED, NULL);
+    nv2a_tex_pack_unload();
 }
 
 /* ---- 8. each page's draw list -------------------------------------------- */
@@ -1484,25 +2199,21 @@ static void test_link_row(void)
     remove("config/config.toml");
 }
 
-/* About wraps at the word that no longer fits, at any panel width: the
- * lines put back together are the summary, and a narrower panel takes
- * more of them. */
+/* About is one paragraph row (D11.2) that wraps at the word that no
+ * longer fits, at any panel width: its text is the summary whole, and a
+ * narrower panel takes as many lines or more. */
 static int wrap_lines(int w, char *joined, size_t n)
 {
-    int i, lines = 0;
-    size_t at = 0;
+    int i, lines;
     char l[96];
     nv2a_overlay_set_placement(0, 0, w, 1080);
     open_menu();
     open_detail("B mod");
     i = row_index("About");
     joined[0] = 0;
-    for (; i >= 0 && enhance_menu_row(i, l, sizeof l, s_val, sizeof s_val, NULL); i++) {
-        if (lines && l[0])
-            break;
-        at += (size_t)snprintf(joined + at, n - at, "%s%s", lines ? " " : "", s_val);
-        lines++;
-    }
+    if (i >= 0)
+        enhance_menu_row(i, l, sizeof l, joined, n, NULL);
+    lines = enhance_menu_row_lines(i);
     open_menu();
     return lines;
 }
@@ -1515,7 +2226,7 @@ static void test_detail_wrap(void)
     la = wrap_lines(1920, a, sizeof a);
     lb = wrap_lines(1400, b, sizeof b);
     lc = wrap_lines(1100, c, sizeof c);
-    CHECK(la >= 2 && lb > la && lc > lb);
+    CHECK(la >= 2 && lb > la && lc >= lb);
     CHECK(!strcmp(a, BM_SUMMARY) && !strcmp(b, BM_SUMMARY) && !strcmp(c, BM_SUMMARY));
     nv2a_overlay_set_placement(0, 0, 1920, 1080);
 }
@@ -1784,6 +2495,79 @@ static void test_ctl_swap(void)
 
 /* The Controls page: the toolkit's actions, then each mod's under its
  * title, a dormant mod's group saying so; Mouse last. */
+/* The touch controls' keys and rows (touch-controls D7, D9): silent in a
+ * stock run on a desktop, where the Controls page has no Touch rows (no
+ * screen answered); [touch] read, refused with file and line, the layer
+ * armed; the three Controls rows live once the key is set. */
+static void test_touch(void)
+{
+    const char *out;
+    const struct xbox_touch_config *c;
+    char v[32];
+
+    out = start_with(ARMED, NULL);
+    CHECK(!strstr(out, "[TOUCH]"));
+    c = xbox_TouchConfig();
+    CHECK(c && c->mode == XBOX_TOUCH_MODE_AUTO && !c->enabled);
+    CHECK(!nv2a_overlay_layer_armed(NV2A_OVL_TOUCH));
+    open_menu();
+    CHECK(enhance_menu_set_page("Controls"));
+    if (xbox_TouchOffered()) {
+        /* A phone or tablet host, or touch_test in the environment. */
+        CHECK(row_value("Touch controls") && !strcmp(s_val, "auto"));
+        CHECK(row_value("Touch opacity") && atof(s_val) == 0.5);
+        CHECK(row_value("Touch size") && atof(s_val) == 1.0);
+    } else {
+        CHECK(row_index("Touch controls") < 0 && row_index("Touch size") < 0);
+    }
+    open_menu();
+
+    out = start_with(ARMED "[touch]\ncontrols = \"on\"\nopacity = 5\nscale = 1.5\n"
+                           "hide = [\"black\", \"turbo\", \"menu\"]\n"
+                           "[touch.layout]\nface = [0.5, 0.25]\nstart = [2, 0.5]\nbogus = [0.1, 0.1]\n",
+                     NULL);
+    c = xbox_TouchConfig();
+    CHECK(c && c->mode == XBOX_TOUCH_MODE_ON && c->enabled);
+    CHECK(c && c->opacity == 1.0f && c->scale == 1.5f);
+    CHECK(strstr(out, "[TOUCH] touch.opacity=5 held to 1"));
+    CHECK(strstr(out, "[TOUCH] touch.controls=on (on): opacity 1.00, scale 1.50, 1 hidden, 1 moved"));
+    /* Refusals name the file and line. */
+    CHECK(strstr(out, "[TOUCH] config error: ") && strstr(out, "config.toml:7: ")
+          && strstr(out, "turbo"));
+    /* The menu button stays: the touch player's way into the menu. */
+    CHECK(strstr(out, "'menu' stays"));
+    CHECK(c && !(c->hidden >> XBOX_TOUCH_MENU & 1u));
+    CHECK(strstr(out, "config.toml:10: ") && strstr(out, "start"));
+    CHECK(strstr(out, "config.toml:11: unknown control 'bogus'"));
+    CHECK(c && c->place[XBOX_TOUCH_FACE].set && !c->place[XBOX_TOUCH_START].set);
+    CHECK(c && (c->hidden >> XBOX_TOUCH_BLACK & 1u));
+    /* No "unknown key" warning for the layout table: it is read. */
+    CHECK(!strstr(out, "touch.layout.face"));
+    CHECK(nv2a_overlay_layer_armed(NV2A_OVL_TOUCH));
+
+    /* The rows, live. */
+    open_menu();
+    CHECK(enhance_menu_set_page("Controls"));
+    CHECK(row_value("Touch controls") && !strcmp(s_val, "on"));
+    enhance_touch_set("touch.controls", "off");
+    CHECK(!xbox_TouchConfig()->enabled && xbox_TouchConfig()->mode == XBOX_TOUCH_MODE_OFF);
+    CHECK(!strcmp(enhance_touch_get("touch.controls", v, sizeof v), "off"));
+    enhance_touch_set("touch.scale", "0.75");
+    CHECK(xbox_TouchConfig()->scale == 0.75f);
+    enhance_touch_set("touch.opacity", "0.05");
+    CHECK(xbox_TouchConfig()->opacity == 0.1f);
+    enhance_touch_set("touch.controls", "maybe");   /* refused: unchanged */
+    CHECK(xbox_TouchConfig()->mode == XBOX_TOUCH_MODE_OFF);
+    CHECK(enhance_touch_get("touch.other", v, sizeof v) == NULL);
+    /* Back to auto on a desktop: the rows stay under the cursor. */
+    enhance_touch_set("touch.controls", "auto");
+    CHECK(xbox_TouchConfig()->mode == XBOX_TOUCH_MODE_AUTO);
+    CHECK(row_index("Touch controls") >= 0 && row_index("Touch size") >= 0);
+    open_menu();
+    xbox_TouchReset();
+    start_with(ARMED, NULL);
+}
+
 static void test_controls_groups(void)
 {
     char l[96];
@@ -1932,8 +2716,7 @@ static void test_shaders(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     tap(VK_F5);
     f = read_file("config/config.toml");
     CHECK(strstr(f, "FSR_SHARPENING") == NULL);
@@ -2014,7 +2797,8 @@ static void test_param_kinds(void)
 static void shader_files(void)
 {
     static const char *const k_names[] = { "crt-lottes", "crt-lottes-fast", "crt-hyllian", "fsr",
-                                           "stage_a", "stage_b", "broken_one", NULL };
+                                           "smaa", "cas", "stage_a", "stage_b", "broken_one",
+                                           NULL };
     char path[128];
     MKDIR("shaders");
     write_file("shaders/x.slang", "#version 450\n");
@@ -2027,7 +2811,8 @@ static void shader_files(void)
 static void shader_files_remove(void)
 {
     static const char *const k_names[] = { "crt-lottes", "crt-lottes-fast", "crt-hyllian", "fsr",
-                                           "stage_a", "stage_b", "broken_one", NULL };
+                                           "smaa", "cas", "stage_a", "stage_b", "broken_one",
+                                           NULL };
     char path[128];
     for (int i = 0; k_names[i]; i++) {
         snprintf(path, sizeof path, "shaders/%s.slangp", k_names[i]);
@@ -2129,13 +2914,17 @@ static void test_profiles(void)
     open_menu();
     CHECK(enhance_menu_set_page("Shaders"));
     n0 = shader_edit_count();
-    CHECK(n0 == 8);
+    CHECK(n0 == 10);
     CHECK(!strcmp(row_value("Profile"), "Off"));
     CHECK(enhance_menu_select_row("Profile"));
     CHECK(enhance_menu_row_live(enhance_menu_selected()) == ENHANCE_LIVE);
     for (int i = 0; i < 4; i++)
         tap(0x27);
     CHECK(!strcmp(row_value("Profile"), "fsr"));
+    tap(0x27);
+    CHECK(!strcmp(row_value("Profile"), "smaa"));
+    tap(0x27);
+    CHECK(!strcmp(row_value("Profile"), "cas"));
     tap(0x27);
     CHECK(!strcmp(row_value("Profile"), "Mine"));
     tap(0x27);
@@ -2385,8 +3174,7 @@ static void test_profiles(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     CHECK(enhance_menu_set_page("Shaders"));
     CHECK(!strcmp(row_value("Profile"), "Off"));
     CHECK(read_file(PROFILES "/later.toml")[0] != 0);
@@ -2647,7 +3435,7 @@ static uint32_t premul_of(mu_Color c)
 
 static void test_profiles_long_error(void)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     const struct nv2a_ovl_list *l;
     uint32_t bad = premul_of(t->bad), accent = premul_of(t->accent);
     float bad_y = 1e9f, bad_x = 1e9f, label_x = -1e9f;
@@ -2701,19 +3489,38 @@ static uint32_t sum_of(const struct nv2a_ovl_list *l)
 
 static void test_pages(void)
 {
-    /* Render, Shaders, Pack, Game, Mods, Stats, Controls, Debug, Saves,
-     * Files. Saves with no title yet: its rows hold no dates. */
-    static const uint32_t k_sum[10] = {
-        0xD2D6070Cu, 0xF5E5A2AAu, 0xD56F9851u, 0xF9F4DC86u, 0x39FA9CFAu,
-        0x0813383Bu, 0x05CA29ACu, 0xF83B0097u, 0x7B5D7063u, 0x7778B546u };
-    /* Files shows Open exports folder only off Game Mode. */
+    /* Render, Shaders, Pack, Audio, Game, Mods, Stats, Controls, Debug,
+     * Saves, Recordings, Files. Saves with no title yet: its rows hold no dates;
+     * Recordings with no folder yet: no file rows. RECOMP_PB_BACKEND is
+     * unset, so the backend is this build's default, cpu (pb_backend.h):
+     * Render's AO rows say they do nothing, Pack says ignored, Debug names
+     * cpu. Debug lists every RECOMP_TRACE channel, so a new channel moves
+     * its sum alone (overlay-menu-rework P4's `overlay`, gles-backend P0's
+     * `pb_census`, the glyph pages' `glyphs`). P4's Menu colours
+     * row lengthens Render: its scrollbar's thumb is shorter. Files gains the
+     * launch page's switch (prelaunch-screen). The Start section shows only
+     * while the launch page runs: not drawn here. Pack's Hits row names the
+     * level-0 hits too. Debug gains tilt-steering's `tilt`
+     * channel, then input-wheel's `joy`. Controls is unchanged: with no
+     * joystick listed and none bound, its wheels group is not shown. */
+    static const uint32_t k_sum[12] = {
+        0xACCF3EE9u, 0x06666EC1u, 0xA370B5ABu, 0x99F831DCu, 0xA10034E3u, 0xEC9163ACu,
+        0xA245D296u, 0x6C8FE4B8u, 0x0C2EEDB8u, 0x7150CC35u, 0xCEA46CABu, 0xA37A84AEu };
+    /* Files shows Open exports folder only off Game Mode. Pack with a pack
+     * loaded: with none it names the packs folder, an absolute path that
+     * moves with the build folder. */
     set_env("RECOMP_HOST_GAMESCOPE", NULL);
-    start_with(ARMED, k_mods);
+    MKDIR("textures");
+    write_menu_pack("textures/sum.pack");
+    start_with(ARMED "[textures]\npack = \"sum.pack\"\n", k_mods);
     open_menu();
     CHECK(enhance_menu_is_open());
     for (int p = 0; p < enhance_menu_page_count(); p++) {
         const struct nv2a_ovl_list *l;
-        uint32_t want = p < 10 ? k_sum[p] : 0;  /* an eleventh page lands unpinned */
+        uint32_t want = p < 12 ? k_sum[p] : 0;  /* a page after Start lands unpinned */
+        /* Start shows only while the launch page runs (test_prelaunch). */
+        if (!enhance_menu_page_shown(p))
+            continue;
         CHECK(enhance_menu_set_page(enhance_menu_page_name(p)));
         enhance_menu_draw(100000);
         l = nv2a_overlay_acquire(NV2A_OVL_MENU);
@@ -2735,6 +3542,9 @@ static void test_pages(void)
     }
     open_menu();
     CHECK(!(nv2a_overlay_visible() & (1u << NV2A_OVL_MENU)));
+    remove("textures/sum.pack");
+    start_with(ARMED, NULL);
+    nv2a_tex_pack_unload();
 }
 
 /* The library in force for every other test: the stand-in, loaded once,
@@ -2810,6 +3620,127 @@ static void test_shaders_hidden(void)
     CHECK(!enhance_menu_set_page("Shaders"));
     open_menu();
 
+    shaders_supported();
+}
+
+/* Opening the menu never loads librashader: it runs on the title's pad
+ * thread, and under Proton the Deck's pad went dead once the library
+ * loaded at the first open. The page shows while the file is
+ * there; the library loads when a shader is chosen, and a file that then
+ * fails to load hides the page from the next open. */
+static void test_shaders_no_load_on_open(void)
+{
+    char bad[1024];
+    const char *out;
+    FILE *f;
+    int sp = page_index("Shaders");
+
+    nv2a_present_chain_lib_reset_for_test();
+    nv2a_present_chain_host("test");
+    start_with(ARMED "[present]\nshader_lib = \"" FAKE_LRS_PARAMS "\"\n", NULL);
+    capture_begin();
+    open_menu();
+    CHECK(enhance_menu_set_page("Shaders"));
+    open_menu();
+    open_menu();
+    out = capture_end();
+    CHECK(enhance_menu_page_shown(sp));
+    CHECK(!strstr(out, "librashader ABI"));
+    CHECK(!strstr(out, "Shaders page is hidden"));
+    open_menu();
+    /* The same library, asked for by a backend, does load (and says so). */
+    capture_begin();
+    CHECK(nv2a_present_chain_lib() != NULL);
+    out = capture_end();
+    CHECK(strstr(out, "librashader ABI") != NULL);
+
+    /* A file that is there but no library: shown until a load fails. A
+     * relative shader_lib is under the exe's folder. */
+    snprintf(bad, sizeof bad, "%s/not_librashader.bin", recomp_exe_dir());
+    f = fopen(bad, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("not a library\n", f);
+        fclose(f);
+    }
+    nv2a_present_chain_lib_reset_for_test();
+    nv2a_present_chain_host("test");
+    start_with(ARMED "[present]\nshader_lib = \"not_librashader.bin\"\n", NULL);
+    capture_begin();
+    open_menu();
+    out = capture_end();
+    CHECK(enhance_menu_page_shown(sp));
+    CHECK(!strstr(out, "present.shader off"));
+    open_menu();
+    capture_begin();
+    CHECK(nv2a_present_chain_lib() == NULL);
+    open_menu();
+    out = capture_end();
+    CHECK(strstr(out, "Shaders page is hidden: librashader failed to load") != NULL);
+    CHECK(!enhance_menu_page_shown(sp));
+    open_menu();
+    remove(bad);
+
+    shaders_supported();
+}
+
+/* Choosing a profile before the library has loaded loads nothing on the
+ * menu's (the pad's) thread: the request waits for the present thread,
+ * whose first describe loads it, then the chain and its names are there. */
+static void test_shaders_pick_no_load(void)
+{
+    const char *out;
+
+    MKDIR(PROFILES);
+    MKDIR(CACHE);
+    MKDIR(CACHE "/slangp");
+    s_cache_root = CACHE;
+    write_file(PROFILES "/mine.toml", "version = 1\nname = \"Mine\"\n"
+                                      "stages = [\"user:stage_a\", \"user:stage_b\"]\n"
+                                      "[params.stage_a]\nA1 = 1.5\n");
+    nv2a_present_chain_lib_reset_for_test();
+    nv2a_present_chain_host("test");
+    start_with(CFG_PROF, NULL);
+    capture_begin();
+    open_menu();
+    CHECK(enhance_menu_set_page("Shaders"));
+    CHECK(enhance_menu_select_row("Profile"));
+    tap(0x27);   /* a bundled preset, then back */
+    tap(0x25);
+    tap(0x25);   /* Off wraps to Mine */
+    CHECK(!strcmp(row_value("Profile"), "Mine"));
+    CHECK(enhance_menu_select_row("1  user:stage_a"));
+    tap(0x0D);   /* the stage's list reads its names */
+    tap(0x1B);
+    out = capture_end();
+    CHECK(!strstr(out, "librashader ABI"));
+    CHECK(nv2a_present_chain_lib_state() == 0);
+    CHECK(nv2a_present_chain_wanted());
+
+    /* The present thread: its next present runs the request, which loads. */
+    capture_begin();
+    nv2a_present_chain_gen();
+    out = capture_end();
+    CHECK(strstr(out, "librashader ABI") != NULL);
+    CHECK(nv2a_present_chain_lib_state() == 1);
+    chain_up();
+    CHECK(row_value("Chain") && !strcmp(row_value("Chain"), "2 passes"));
+    CHECK(row_value("a one") == NULL);   /* stage_a's names are known now */
+    CHECK(row_value("orphan") != NULL);
+    open_menu();
+    if (enhance_menu_is_open() && enhance_menu_dialog() >= 0) {
+        advance(160);
+        tap(0x0D);
+    }
+
+    remove(PROFILES "/mine.toml");
+    rmdir(PROFILES);
+    remove(CACHE "/slangp/mine.slangp");
+    remove(CACHE "/slangp/~unsaved.slangp");
+    rmdir(CACHE "/slangp");
+    rmdir(CACHE);
+    s_cache_root = NULL;
+    nv2a_present_chain_params_clear();
     shaders_supported();
 }
 
@@ -2987,8 +3918,7 @@ static void test_code_default(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     CHECK(enhance_menu_set_page("Render"));
     CHECK(!strcmp(row_value("Frame pacing"), "spin"));
     CHECK(s_pacing == 0);
@@ -3019,8 +3949,7 @@ static void test_code_default_bool(void)
     CHECK(enhance_menu_set_page("Files"));
     CHECK(enhance_menu_select_row("Reset to defaults"));
     tap(0x0D);
-    CHECK(enhance_menu_select_row("Reset everything? A / Enter: yes"));
-    tap(0x0D);
+    reset_yes();
     CHECK(enhance_menu_set_page("Render"));
     CHECK(!strcmp(row_value("Fullscreen"), "true"));
     tap(VK_F5);
@@ -3384,9 +4313,11 @@ static void test_dialog(void)
     shift_esc();
     CHECK(!enhance_menu_is_open());
     open_menu();
-    pad_b();                                    /* to the toolbar (C.2b) */
+    pad_b();                                    /* to the rail (D6) */
     CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    pad_b();                                    /* there: the leave */
+    pad_b();                                    /* there: back, never out */
+    CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    pad_tap(XBOX_GAMEPAD_START);                /* Start (Menu): Close, on its release */
     CHECK(!enhance_menu_is_open());
     open_menu();
     pad_tap(XBOX_GAMEPAD_BACK);                 /* View, on its release */
@@ -3411,18 +4342,22 @@ static void test_dialog(void)
     CHECK(!strcmp(enhance_menu_page_name(enhance_menu_page()), "Render"));
     CHECK(enhance_menu_selected() == sel);
     CHECK(enhance_menu_unsaved() == 1);
-    /* Go Back leaves the focus where the leave came from: the toolbar. */
-    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    tap(0x27);
+    /* Go Back leaves the focus where the leave came from: the rows. */
     CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
 
     pad_b();
     CHECK(enhance_menu_dialog() < 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    pad_b();
+    pad_tap(XBOX_GAMEPAD_START);                /* from the rail too */
     CHECK(enhance_menu_dialog() == 2);
     advance(160);
     pad_b();
     CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    pad_tap(XBOX_GAMEPAD_START);                /* Start in the dialog: Go Back */
+    advance(160);
+    pad_tap(XBOX_GAMEPAD_START);
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    pad_b();
 
     pad_tap(XBOX_GAMEPAD_BACK);
     CHECK(enhance_menu_dialog() == 2);
@@ -3753,51 +4688,45 @@ static void test_size_guards(void)
     CHECK(enhance_menu_size() == 0);
 }
 
-/* Q10: the toolbar unfolds while it has the focus, and for PEEK_MS after
- * LB/RB; the hook draws once more when the peek runs out. */
+/* D1: the rail keeps its width with the focus on it (it used to unfold
+ * over the rows), only its ring shows the focus; LB/RB leave no timed
+ * redraw behind (the peek is gone: the breadcrumb names the page). */
 static void test_toolbar_fold(void)
 {
     const struct nv2a_ovl_list *l;
-    uint32_t folded, open, peek;
+    const struct menu_layout *lay;
+    uint32_t content, rail;
+    int bar_w, view_x;
     uint64_t gen;
     start_with(ARMED, k_mods);
     open_menu();
-    CHECK(!enhance_menu_toolbar_open(f_clock()));
     enhance_menu_draw(f_clock());
     l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    folded = l ? l->sum : 0;
+    content = l ? l->sum : 0;
+    lay = enhance_menu_last_layout();
+    CHECK(lay != NULL);
+    bar_w = lay ? lay->bar.w : -1;
+    view_x = lay ? lay->viewport.x : -1;
     enhance_menu_set_toolbar_focus(1);
-    CHECK(enhance_menu_toolbar_open(f_clock()));
     enhance_menu_draw(f_clock());
     l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    open = l ? l->sum : 0;
-    CHECK(open != folded);
+    rail = l ? l->sum : 0;
+    CHECK(rail != content);                     /* the ring moved */
+    lay = enhance_menu_last_layout();
+    CHECK(lay && lay->bar.w == bar_w && lay->viewport.x == view_x);
     enhance_menu_set_toolbar_focus(0);
-    CHECK(!enhance_menu_toolbar_open(f_clock()));
 
     tap(0x22);                                  /* PageDown: the next section */
     tap(0x21);                                  /* and back */
-    CHECK(enhance_menu_toolbar_open(f_clock()));
-    l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    peek = l ? l->sum : 0;
-    advance(1400);
-    poll0();
-    CHECK(enhance_menu_toolbar_open(f_clock()));
-    advance(200);
-    CHECK(!enhance_menu_toolbar_open(f_clock()));
     poll0();
     l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    CHECK(l && l->sum != peek);                 /* the hook folded it */
     gen = l ? l->gen : 0;
-    advance(100);
+    advance(1600);
     poll0();
     l = nv2a_overlay_acquire(NV2A_OVL_MENU);
-    CHECK(l && l->gen == gen);                  /* once, not every poll */
+    CHECK(l && l->gen == gen);                  /* nothing timed to redraw */
     open_menu();
     CHECK(!enhance_menu_is_open());
-    open_menu();
-    CHECK(!enhance_menu_toolbar_open(f_clock()));   /* a fresh open has no peek */
-    open_menu();
 }
 
 /* The header names the game the window title carries. */
@@ -3834,6 +4763,76 @@ static void test_header_game(void)
 
 /* The overlay scale and fit rows: live, quarter steps, a step
  * sets the scale at once and Cancel puts it back. */
+/* overlay.theme (overlay-menu-rework D9): the Render page's "Menu colours"
+ * row. With no source (this build has no preset, no overlay.accent, no
+ * theme.toml) it is unavailable: dimmed, forced, the reason in its help
+ * and in the status when a change is refused, the theme stock. With an
+ * accent it switches live: game puts a theme in force at once, stock and
+ * Cancel put stock back. */
+static void test_theme_row(void)
+{
+    int i;
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(row_value("Menu colours") && !strcmp(row_value("Menu colours"), "stock"));
+    i = row_at("Menu colours");
+    CHECK(enhance_menu_row_state(i) & ENHANCE_ROW_FORCED);
+    CHECK(strstr(enhance_menu_row_help(i), "no colour theme") != NULL);
+    CHECK(enhance_menu_select_row("Menu colours"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(!strcmp(row_value("Menu colours"), "stock"));
+    CHECK(strstr(enhance_menu_status(), "no colour theme") != NULL);
+    CHECK(nv2a_ovl_theme() == nv2a_ovl_theme_stock());
+    CHECK(enhance_menu_unsaved() == 0);
+    open_menu();
+
+    /* Unavailable off its default (game in the file, no source): X and
+     * Reset to defaults leave it, refused as a step is. */
+    start_with(ARMED "[overlay]\ntheme = \"game\"\n", k_mods);
+    CHECK(nv2a_ovl_theme() == nv2a_ovl_theme_stock());
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(row_value("Menu colours") && !strcmp(row_value("Menu colours"), "game"));
+    CHECK(enhance_menu_select_row("Menu colours"));
+    tap(0x2E);
+    CHECK(!strcmp(row_value("Menu colours"), "game"));
+    CHECK(strstr(enhance_menu_status(), "no colour theme") != NULL);
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    reset_yes();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(!strcmp(row_value("Menu colours"), "game"));
+    open_menu();
+
+    start_with(ARMED "[overlay]\naccent = \"#E0533A\"\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    i = row_at("Menu colours");
+    CHECK(!(enhance_menu_row_state(i) & ENHANCE_ROW_FORCED));
+    CHECK(enhance_menu_row_live(i) == ENHANCE_LIVE);
+    CHECK(strstr(enhance_menu_row_help(i), "game's") != NULL);
+    CHECK(enhance_menu_select_row("Menu colours"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(!strcmp(row_value("Menu colours"), "game"));
+    CHECK(nv2a_ovl_theme() != nv2a_ovl_theme_stock());
+    {
+        struct nv2a_ovl_theme want;
+        nv2a_ovl_theme_solve(&want, 0xE0533A, 0xE0533A, NULL, NULL);
+        CHECK(!memcmp(nv2a_ovl_theme(), &want, sizeof want));
+    }
+    press(XBOX_GAMEPAD_DPAD_LEFT);
+    CHECK(!strcmp(row_value("Menu colours"), "stock"));
+    CHECK(nv2a_ovl_theme() == nv2a_ovl_theme_stock());
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(nv2a_ovl_theme() != nv2a_ovl_theme_stock());
+    enhance_menu_revert();
+    CHECK(nv2a_ovl_theme() == nv2a_ovl_theme_stock());
+    open_menu();
+    start_with(ARMED, k_mods);
+}
+
 static void test_ui_scale_row(void)
 {
     start_with(ARMED, k_mods);
@@ -3856,6 +4855,207 @@ static void test_ui_scale_row(void)
     CHECK(nv2a_ovl_ui_scale(1080) == 1.0f);
     nv2a_overlay_set_ui_fit(1);
     open_menu();
+}
+
+/* audio.volume: the Audio page's one row, live, 5% steps; a
+ * step sets the APU's level at once, Cancel puts it back, Save writes the
+ * key alone, and the start reads it back and clamps it. */
+static void test_volume_row(void)
+{
+    const char *f;
+    start_with(ARMED, k_mods);
+    CHECK(apu_master_volume() == 100);
+    open_menu();
+    CHECK(enhance_menu_set_page("Audio"));
+    CHECK(row_value("Master volume") && !strcmp(row_value("Master volume"), "100"));
+    for (int i = 0; i < enhance_menu_rows(); i++) {
+        char lb[96];
+        enhance_menu_row(i, lb, sizeof lb, NULL, 0, NULL);
+        if (!strcmp(lb, "Master volume"))
+            CHECK(enhance_menu_row_live(i) == ENHANCE_LIVE);
+    }
+    CHECK(enhance_menu_select_row("Master volume"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);   /* at the top already */
+    CHECK(!strcmp(row_value("Master volume"), "100"));
+    press(XBOX_GAMEPAD_DPAD_LEFT);
+    CHECK(!strcmp(row_value("Master volume"), "95"));
+    CHECK(apu_master_volume() == 95);
+    enhance_menu_revert();
+    CHECK(apu_master_volume() == 100);
+    CHECK(enhance_menu_is_open());   /* Cancel keeps the menu up */
+    CHECK(enhance_menu_select_row("Master volume"));
+    press(XBOX_GAMEPAD_DPAD_LEFT);
+    press(XBOX_GAMEPAD_DPAD_LEFT);
+    CHECK(apu_master_volume() == 90);
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "[audio]\nvolume = 90") != NULL);
+
+    /* Back to 100 and saved: stock again, so the key leaves the file. */
+    start_with(ARMED "[audio]\nvolume = 90\n", k_mods);
+    CHECK(apu_master_volume() == 90);
+    open_menu();
+    CHECK(enhance_menu_set_page("Audio"));
+    CHECK(enhance_menu_select_row("Master volume"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(apu_master_volume() == 100);
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "volume") == NULL);
+
+    start_with(ARMED "[audio]\nvolume = 40\n", k_mods);
+    CHECK(apu_master_volume() == 40);
+    start_with(ARMED "[audio]\nvolume = 250\n", k_mods);
+    CHECK(apu_master_volume() == 100);
+    /* Below the range: silence, with a warning, never a wrap. */
+    f = start_with(ARMED "[audio]\nvolume = -20\n", k_mods);
+    CHECK(apu_master_volume() == 0);
+    CHECK(strstr(f, "audio.volume=-20 out of range") != NULL);
+
+    /* The environment over the file: the row shows it and is read-only. */
+    set_env("RECOMP_AUDIO_VOLUME", "30");
+    start_with(ARMED "[audio]\nvolume = 80\n", k_mods);
+    CHECK(apu_master_volume() == 30);
+    CHECK(enhance_cfg_source_of("audio.volume") == ENHANCE_SRC_ENV);
+    open_menu();
+    CHECK(enhance_menu_set_page("Audio"));
+    CHECK(row_value("Master volume") && !strcmp(s_val, "30"));
+    CHECK(enhance_menu_row_state(row_at("Master volume")) & ENHANCE_ROW_FORCED);
+    CHECK(enhance_menu_select_row("Master volume"));
+    press(XBOX_GAMEPAD_DPAD_LEFT);
+    CHECK(!strcmp(row_value("Master volume"), "30"));
+    CHECK(apu_master_volume() == 30);
+    CHECK(!strncmp(enhance_menu_status(), "Set by ", 7));
+
+    /* A value that is not a number is refused, and the file decides. */
+    set_env("RECOMP_AUDIO_VOLUME", "abc");
+    f = start_with(ARMED "[audio]\nvolume = 80\n", k_mods);
+    CHECK(strstr(f, "RECOMP_AUDIO_VOLUME=abc is not an integer; ignored") != NULL);
+    CHECK(apu_master_volume() == 80);
+    set_env("RECOMP_AUDIO_VOLUME", NULL);
+
+    start_with(ARMED, k_mods);
+    CHECK(apu_master_volume() == 100);
+}
+
+/* present.vsync: a live row on the Render page; stock is each
+ * presenter's own answer (nv2a_host_vsync passes it through), on and off
+ * replace it. RECOMP_PRESENT_VSYNC is the env tier and keeps its 1 and 0;
+ * a code default (a Deck build's "on") is the menu's stock and the start's. */
+static void test_vsync_row(void)
+{
+    const char *f;
+    start_with(ARMED, k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_STOCK);
+    CHECK(nv2a_host_vsync(1) == 1 && nv2a_host_vsync(0) == 0);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(row_value("VSync") && !strcmp(s_val, "stock"));
+    CHECK(enhance_menu_row_live(row_at("VSync")) == ENHANCE_LIVE);
+    CHECK(enhance_menu_select_row("VSync"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(!strcmp(row_value("VSync"), "on"));
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_ON);
+    CHECK(nv2a_host_vsync(0) == 1);   /* D3D11's stock off becomes on */
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(!strcmp(row_value("VSync"), "off"));
+    CHECK(nv2a_host_vsync(1) == 0);   /* the SDL window's stock on becomes off */
+    enhance_menu_revert();
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_STOCK);
+    CHECK(enhance_menu_select_row("VSync"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "[present]\nvsync = \"off\"") != NULL);
+
+    /* Read back at the start, logged when not stock; stock saved drops the
+     * key, and a stock start logs nothing about it. */
+    f = start_with(ARMED "[present]\nvsync = \"off\"\n", k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_OFF);
+    CHECK(strstr(f, "present.vsync=off") != NULL);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(enhance_menu_select_row("VSync"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);   /* wraps to stock */
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_STOCK);
+    tap(VK_F5);
+    CHECK(strstr(read_file("config/config.toml"), "vsync") == NULL);
+    f = start_with(ARMED, k_mods);
+    CHECK(strstr(f, "present.vsync") == NULL);
+    f = start_with(ARMED "[present]\nvsync = \"maybe\"\n", k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_STOCK);
+
+    /* The environment: the older 1 and 0, and the words; forced in the menu. */
+    set_env("RECOMP_PRESENT_VSYNC", "1");
+    start_with(ARMED "[present]\nvsync = \"off\"\n", k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_ON);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(row_value("VSync") && !strcmp(s_val, "on"));
+    CHECK(enhance_menu_row_state(row_at("VSync")) & ENHANCE_ROW_FORCED);
+    CHECK(enhance_menu_select_row("VSync"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_ON);
+    set_env("RECOMP_PRESENT_VSYNC", "0");
+    start_with(ARMED, k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_OFF);
+    set_env("RECOMP_PRESENT_VSYNC", "stock");
+    start_with(ARMED "[present]\nvsync = \"on\"\n", k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_STOCK);
+    /* An older spelling beside a file value: the env still wins, and each
+     * presenter reads it by its own older rule (SDL and D3D11 alike). */
+    set_env("RECOMP_PRESENT_VSYNC", "yes");
+    f = start_with(ARMED "[present]\nvsync = \"off\"\n", k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_STOCK);
+    CHECK(strstr(f, "present.vsync=") == NULL);
+    CHECK(nv2a_host_vsync(nv2a_host_vsync_stock("yes", 1)) == 1);
+    CHECK(nv2a_host_vsync(nv2a_host_vsync_stock("yes", 0)) == 1);
+    set_env("RECOMP_PRESENT_VSYNC", "00");
+    start_with(ARMED "[present]\nvsync = \"on\"\n", k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_STOCK);
+    CHECK(nv2a_host_vsync(nv2a_host_vsync_stock("00", 1)) == 0);
+    CHECK(nv2a_host_vsync_stock("", 1) == 0 && nv2a_host_vsync_stock(NULL, 1) == 1);
+    set_env("RECOMP_PRESENT_VSYNC", NULL);
+
+    /* A host's Deck default (xbox_host_is_deck, no SDL): SteamDeck=1 says
+     * so; otherwise the SMBIOS board, which no test host is. */
+    set_env("SteamDeck", "1");
+    CHECK(xbox_host_is_deck());
+    if (xbox_host_is_deck())
+        CHECK(enhance_cfg_set_code_default("present.vsync", "on"));
+    start_with(ARMED, k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_ON);
+    CHECK(enhance_cfg_set_code_default("present.vsync", NULL));
+    set_env("SteamDeck", NULL);
+    CHECK(xbox_host_is_deck() == xbox_host_deck_board());
+#if defined(__APPLE__)
+    CHECK(!xbox_host_is_deck());
+#endif
+
+    /* The default hook: a game or host's code default is the start's value
+     * and the menu's stock, so Reset and Save treat "on" as the default. */
+    CHECK(enhance_cfg_set_code_default("present.vsync", "on"));
+    f = start_with(ARMED, k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_ON);
+    CHECK(strstr(f, "present.vsync=on") != NULL);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(row_value("VSync") && !strcmp(s_val, "on"));
+    CHECK(enhance_menu_select_row("VSync"));
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    press(XBOX_GAMEPAD_DPAD_RIGHT);
+    press(XBOX_GAMEPAD_DPAD_RIGHT);   /* off, stock, on */
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_ON);
+    tap(VK_F5);
+    CHECK(strstr(read_file("config/config.toml"), "vsync") == NULL);
+    start_with(ARMED "[present]\nvsync = \"stock\"\n", k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_STOCK);
+    CHECK(enhance_cfg_set_code_default("present.vsync", NULL));
+
+    start_with(ARMED, k_mods);
+    CHECK(nv2a_host_vsync_mode() == NV2A_VSYNC_STOCK);
 }
 
 /* system.language: no Language row for a game that names no
@@ -3954,6 +5154,8 @@ static void test_shots(void)
     shot("1080p-compact-controls", 1920, 1080);
     CHECK(enhance_menu_set_page("Stats"));
     shot("1080p-compact-stats", 1920, 1080);
+    CHECK(enhance_menu_set_page("Recordings"));
+    shot("1080p-compact-recordings", 1920, 1080);
     open_menu();
     /* The Deck's panel: baked and drawn at its 800 lines. */
     {
@@ -3967,6 +5169,19 @@ static void test_shots(void)
         shot("deck-compact-folded", 1280, 800);
         CHECK(enhance_menu_set_page("Controls"));
         shot("deck-compact-controls", 1280, 800);
+        open_menu();
+        nv2a_overlay_reset_for_test();
+    }
+    /* The Deck's 4:3 surface at ui 2: the label room. */
+    {
+        struct nv2a_ovl_display deck = { 1280, 800, 1.0f, 0, 0 };
+        nv2a_overlay_display_mark_deck(&deck, "1");
+        s_display = &deck;
+        start_with(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+        s_display = NULL;
+        open_menu();
+        enhance_menu_set_toolbar_focus(0);
+        shot("deck43-ui2-render", 1067, 800);
         open_menu();
         nv2a_overlay_reset_for_test();
     }
@@ -3997,7 +5212,7 @@ static void test_help(void)
         CHECK(enhance_menu_page_intro_text(p) && enhance_menu_page_intro_text(p)[0]);
     CHECK(enhance_menu_page_intro("Game", "Options this title adds."));
     CHECK(!enhance_menu_page_intro("Nope", "x"));
-    CHECK(!strcmp(enhance_menu_page_intro_text(3), "Options this title adds."));
+    CHECK(!strcmp(enhance_menu_page_intro_text(4), "Options this title adds."));
     open_menu();
     CHECK(!enhance_menu_is_open());
 }
@@ -4015,8 +5230,10 @@ static void test_owner_table(void)
     CHECK(g && sec && !(g & sec));
     for (int i = 0; i < n; i++) {
         int global = ev[i].ev == ENHANCE_EV_SAVE || ev[i].ev == ENHANCE_EV_CANCEL
+                     || ev[i].ev == ENHANCE_EV_CLOSE
                      || ev[i].ev == ENHANCE_EV_HINTS || ev[i].ev == ENHANCE_EV_SIZE
-                     || ev[i].ev == ENHANCE_EV_PAGE_PREV || ev[i].ev == ENHANCE_EV_PAGE_NEXT;
+                     || ev[i].ev == ENHANCE_EV_PAGE_PREV || ev[i].ev == ENHANCE_EV_PAGE_NEXT
+                     || ev[i].ev == ENHANCE_EV_SCROLL_UP || ev[i].ev == ENHANCE_EV_SCROLL_DOWN;
         int own = menu_button_owner(ev[i].src);
         if (own != (global ? MENU_OWN_GLOBAL : MENU_OWN_SECTION)) {
             fprintf(stderr, "pad event %d on src %d: owner %d\n", ev[i].ev, ev[i].src, own);
@@ -4030,11 +5247,27 @@ static void test_owner_table(void)
     CHECK(menu_focus_cycle(MENU_FOCUS_CONTENT, 1) == MENU_FOCUS_FOOTER);
     CHECK(menu_focus_cycle(MENU_FOCUS_FOOTER, 1) == MENU_FOCUS_TOOLBAR);
     CHECK(menu_focus_cycle(MENU_FOCUS_TOOLBAR, -1) == MENU_FOCUS_FOOTER);
-    CHECK(menu_focus_cycle(MENU_FOCUS_HEADER, 1) == MENU_FOCUS_FOOTER);
+    /* D7's new buttons: LT/RT the focused region's, Start global on its
+     * release, RS global and repeating; only directions repeat. */
+    for (int i = 0; i < n; i++) {
+        if (ev[i].src == INPUT_SRC_LEFT_TRIGGER)
+            CHECK(ev[i].ev == ENHANCE_EV_PAGE_UP && !ev[i].on_release);
+        if (ev[i].src == INPUT_SRC_RIGHT_TRIGGER)
+            CHECK(ev[i].ev == ENHANCE_EV_PAGE_DOWN && !ev[i].on_release);
+        if (ev[i].src == INPUT_SRC_START)
+            CHECK(ev[i].ev == ENHANCE_EV_CLOSE && ev[i].on_release);
+        if (ev[i].src == INPUT_SRC_RSTICK_UP)
+            CHECK(ev[i].ev == ENHANCE_EV_SCROLL_UP && ev[i].repeat);
+        CHECK(!ev[i].repeat
+              || (ev[i].ev >= ENHANCE_EV_UP && ev[i].ev <= ENHANCE_EV_RIGHT)
+              || ev[i].ev == ENHANCE_EV_SCROLL_UP || ev[i].ev == ENHANCE_EV_SCROLL_DOWN);
+    }
 }
 
+static const struct menu_layout *lay_now(void);
+
 /* Q11 and Q12 on the pad: Down past the last row is the footer, B at the
- * top is the toolbar, and a B there leaves. */
+ * top is the rail, and a B there comes back (D6). */
 static void test_pad_regions(void)
 {
     int last;
@@ -4068,45 +5301,85 @@ static void test_pad_regions(void)
     CHECK(enhance_menu_unsaved() == 0);
     CHECK(enhance_menu_is_open());
 
-    /* The toolbar: B at the top, Up and Down walk the sections, A or Right
-     * enters. */
+    /* The rail (D6): B at a section's root goes there, on the shown
+     * section. Up and Down move its cursor and only preview: the page and
+     * the header stay, the pane names the cursor's section. A or Right
+     * commits; B goes back to the rows with the page unchanged. */
     press(XBOX_GAMEPAD_DPAD_UP);
     CHECK(enhance_menu_set_page("Render"));
     pad_b();
     CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    CHECK(enhance_menu_toolbar_open(f_clock()));
     press(XBOX_GAMEPAD_DPAD_DOWN);
-    CHECK(enhance_menu_page() == 1 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
-    press(XBOX_GAMEPAD_DPAD_UP);
-    CHECK(enhance_menu_page() == 0);
-    press(XBOX_GAMEPAD_DPAD_RIGHT);
-    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    {
+        char all[2048], shown[2048];
+        int cue;
+        lay_now();
+        CHECK(enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue) > 0);
+        CHECK(!strncmp(all, enhance_menu_page_name(1), strlen(enhance_menu_page_name(1))));
+        CHECK(strstr(all, "preview only") != NULL);
+    }
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    pad_b();                                   /* the preview drops */
+    CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_CONTENT);
     pad_b();
+    press(XBOX_GAMEPAD_DPAD_UP);               /* wraps: the last section */
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    CHECK(enhance_menu_page() == 0);
+    press(XBOX_GAMEPAD_DPAD_RIGHT);            /* commits the cursor's: the next */
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT && enhance_menu_page() == 1);
+    pad_b();
+    press(XBOX_GAMEPAD_DPAD_UP);
     press_a();
     CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT && enhance_menu_page() == 0);
+    /* LT and RT in the rail: the first and last section, still a
+     * preview; LB and RB commit and stay in the rail. */
+    pad_b();
+    press_analog(XBOX_BUTTON_RTRIGGER);
+    CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    press_a();
+    /* The last shown: Start is the launch page's only. */
+    CHECK(enhance_menu_page() == page_of("Files"));
+    pad_b();
+    press_analog(XBOX_BUTTON_BLACK);        /* wraps to the first */
+    CHECK(enhance_menu_page() == 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    pad_b();
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
     /* Tab from the content goes to the footer, Shift+Tab back. */
     tap(0x09);
     CHECK(enhance_menu_focus() == MENU_FOCUS_FOOTER);
     shift_tap_vk(0x09);
     CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    /* LB/RB from the footer: the section, and the focus to its rows. */
+    tap(0x28);
+    for (int i = 0; i < 60 && enhance_menu_focus() == MENU_FOCUS_CONTENT; i++)
+        press(XBOX_GAMEPAD_DPAD_DOWN);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_FOOTER);
+    press_analog(XBOX_BUTTON_BLACK);
+    CHECK(enhance_menu_page() == 1 && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    press_analog(XBOX_BUTTON_WHITE);
     pad_b();
     pad_b();
+    CHECK(enhance_menu_is_open());             /* B, B never leaves (D6) */
+    pad_tap(XBOX_GAMEPAD_START);
     CHECK(!enhance_menu_is_open());
 
-    /* B, B with a change: the dialog, and its B is Go Back to the toolbar. */
+    /* Start with a change: the dialog, and its B is Go Back to the rows. */
     open_menu();
     change_scale();
     pad_b();
-    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
     pad_b();
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    pad_tap(XBOX_GAMEPAD_START);
     CHECK(enhance_menu_dialog() == 2);
     advance(160);
     pad_b();
     CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
-    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
     CHECK(enhance_menu_unsaved() == 1);
     enhance_menu_revert();
-    pad_b();
+    pad_tap(XBOX_GAMEPAD_START);
     CHECK(!enhance_menu_is_open());
 }
 
@@ -4230,6 +5503,67 @@ static void test_pointer_motion(void)
     open_menu();
     CHECK(xbox_InputMouseTakeCounts(&dx, &dy) == 1);
     enhance_input_capture(0);
+}
+
+/* D3 under Proton: the game holds the mouse, and Wine sends the
+ * window no move while it does, so the pointer still holds a stale place
+ * when F10 opens the menu. The release that follows leaves the cursor at
+ * the window's centre and Wine posts a move there: the resting cursor, not
+ * the player's motion. Neither takes the selection or the device; a real
+ * move after it does. */
+static void test_pointer_placed_on_open(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r3;
+    int thr, x, y, sel;
+    start_with(ARMED, k_mods);
+    xbox_InputPointerMove(3, 4);            /* the place before the capture */
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    l = lay_now();
+    r3 = l ? vrow(l, 3) : NULL;
+    CHECK(r3 != NULL);
+    if (!l || !r3)
+        return;
+    thr = menu_pointer_threshold(l->s);
+    x = CX(r3->r);
+    y = CY(r3->r);
+    sel = enhance_menu_selected();
+    CHECK(sel != 3);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_KEYBOARD);
+    xbox_InputPointerPlace(x, y);           /* the host's release */
+    ptr_step();
+    xbox_InputPointerMove(x, y);            /* Wine's move after it */
+    ptr_step();
+    CHECK(enhance_menu_selected() == sel);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_KEYBOARD);
+    /* Placed and echoed between two steps, then a still mouse. */
+    xbox_InputPointerPlace(x, y + 1);
+    xbox_InputPointerMove(x, y + 1);
+    ptr_step();
+    ptr_step();
+    CHECK(enhance_menu_selected() == sel);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_KEYBOARD);
+    /* The player's motion counts from there. */
+    ptr_move(x + thr, y + 1);
+    CHECK(enhance_menu_selected() == 3);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_MOUSE);
+    open_menu();
+    CHECK(!enhance_menu_is_open());
+    /* The warp's place told before the open, its move late after it (the
+     * Deck: the window grew, the move to the new centre came with F10). */
+    xbox_InputPointerMove(320, 240);
+    xbox_InputPointerPlace(x, y);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    tap(0x24);                              /* Home: the first row, by key */
+    sel = enhance_menu_selected();
+    CHECK(sel != 3);
+    xbox_InputPointerMove(x, y);
+    ptr_step();
+    CHECK(enhance_menu_selected() == sel);
+    CHECK(enhance_menu_device() == ENHANCE_DEV_KEYBOARD);
+    open_menu();
 }
 
 /* Binding rows carry a glyph form next to the plain text (F.2). */
@@ -4466,7 +5800,7 @@ static void test_pointer_clicks(void)
     ptr_click(XBOX_POINTER_LEFT, CX(l->dlg_btn[0]), CY(l->dlg_btn[0]));   /* Exit without saving */
     CHECK(!enhance_menu_is_open());
 
-    /* The right button is the pad's B: the toolbar, then out. */
+    /* The right button is the pad's B: the rail, then back (D6). */
     open_menu();
     l = lay_now();
     r = vrow(l, 1);
@@ -4475,7 +5809,10 @@ static void test_pointer_clicks(void)
         ptr_click(XBOX_POINTER_RIGHT, CX(r->r), CY(r->r));
         CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
         ptr_click(XBOX_POINTER_RIGHT, CX(r->r), CY(r->r));
+        CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
     }
+    CHECK(enhance_menu_is_open());
+    open_menu();
     CHECK(!enhance_menu_is_open());
 }
 
@@ -4513,8 +5850,6 @@ static void test_pointer_wheel(void)
     l = lay_now();
     CHECK(l->scroll == max);
     CHECK(enhance_menu_selected() == sel);
-    if (sel < l->scroll)
-        CHECK(!enhance_menu_tooltip(f_clock() + 10000));   /* no card for a row out of view */
     tap(0x28);                                  /* re-anchors */
     l = lay_now();
     CHECK(enhance_menu_selected() >= l->scroll && enhance_menu_selected() < l->scroll + l->vis);
@@ -4645,55 +5980,102 @@ static void test_pointer_taps(void)
     open_menu();
 }
 
-/* D11's card: 350 ms after a key or pad selection settles, 500 ms after the
- * pointer rests; none while hints are inline or off, or the toolbar holds
- * the focus. */
+/* D1, D5: help lives in the detail pane the layout reserves,
+ * never over a row, under the key and the pointer alike; inline and off
+ * give the pane's room back to the rows. */
+static int rect_meet(struct menu_rect a, struct menu_rect b)
+{
+    return a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0 && a.x < b.x + b.w && b.x < a.x + a.w
+        && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+/* The menu's list after time passes with nothing pressed: the same. The
+ * card once seen came 350 to 500 ms after a selection settled, drawn
+ * over the rows from the draw itself, outside the layout's rects. */
+static int list_settles(void)
+{
+    const struct nv2a_ovl_list *ol;
+    uint32_t sum;
+    enhance_menu_draw(f_clock());
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    if (!ol)
+        return 0;
+    sum = ol->sum;
+    for (int t = 0; t < 4; t++) {
+        advance(200);
+        poll0();
+        enhance_menu_draw(f_clock());
+        ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+        if (!ol || ol->sum != sum)
+            return 0;
+    }
+    return 1;
+}
+
 static void test_tooltip(void)
 {
     const struct menu_layout *l;
     const struct menu_layout_row *r;
-    uint64_t t;
+    int vh;
     start_with(ARMED, k_mods);
     open_menu();
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
     CHECK(enhance_menu_set_page("Render"));
     tap(0x28);
-    t = f_clock() - 16;                         /* the press's poll */
-    CHECK(!enhance_menu_tooltip(t + MENU_TIP_SETTLE_MS - 1));
-    CHECK(enhance_menu_tooltip(t + MENU_TIP_SETTLE_MS));
+    CHECK(enhance_menu_row_help(enhance_menu_selected())[0] != 0);
+    CHECK(list_settles());                      /* the key's selection: no timed card */
     l = lay_now();
+    CHECK(l->detail.h > 0 && l->detail_lines >= 1);
+    for (int i = 0; i < l->nvrow; i++)
+        CHECK(!rect_meet(l->row[i].r, l->detail));
+    CHECK(!rect_meet(l->viewport, l->detail));
+    vh = l->viewport.h;
     r = vrow(l, 3);
     CHECK(r != NULL);
     if (r) {
+        struct menu_hit h;
         ptr_move(CX(r->r), CY(r->r));
-        t = f_clock();
         CHECK(enhance_menu_selected() == 3);
-        CHECK(!enhance_menu_tooltip(t + MENU_TIP_SETTLE_MS));
-        CHECK(!enhance_menu_tooltip(t + MENU_TIP_HOVER_MS - 1));
-        CHECK(enhance_menu_tooltip(t + MENU_TIP_HOVER_MS));
+        CHECK(list_settles());                  /* the pointer resting on it: none */
+        l = lay_now();
+        for (int i = 0; i < l->nvrow; i++)
+            CHECK(!rect_meet(l->row[i].r, l->detail));
+        h = menu_hit(l, l->detail.x + 1, l->detail.y + 1);
+        CHECK(h.region == MENU_HIT_DETAIL);
     }
-    pad_b();
-    CHECK(!enhance_menu_tooltip(f_clock() + 10000));
+    pad_b();                                    /* the rail: the pane stays */
+    l = lay_now();
+    CHECK(l->detail.h > 0);
     press_a();
     tap(0x70);                                  /* F1: inline */
     CHECK(enhance_menu_hints_inline());
-    CHECK(!enhance_menu_tooltip(f_clock() + 10000));
+    l = lay_now();
+    CHECK(l->detail.h == 0 && l->viewport.h > vh);   /* the pane's room is the rows' */
+    tap(0x70);                                  /* off */
+    CHECK(enhance_menu_hints() == MENU_HINTS_OFF);
+    CHECK(lay_now()->detail.h == 0);
     tap(0x70);
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
     open_menu();
 
     start_with(ARMED "[overlay]\nmenu_hints = \"off\"\n", k_mods);
     CHECK(enhance_menu_hints() == MENU_HINTS_OFF);
     open_menu();
     tap(0x28);
-    CHECK(!enhance_menu_tooltip(f_clock() + 10000));
+    CHECK(lay_now()->detail.h == 0);
     open_menu();
+    /* The pane's old name, from a config written before it. */
+    start_with(ARMED "[overlay]\nmenu_hints = \"tooltip\"\n", k_mods);
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
 }
 
-/* overlay.menu_hints: F1, L3 on its release and the header's ? flip it, it
- * is written alone at once, and RECOMP_CONFIG=none writes nothing. */
+/* overlay.menu_hints: F1, L3 on its release and the header's ? cycle
+ * detail, inline and off; it is written alone at once, and
+ * RECOMP_CONFIG=none writes nothing. */
 static void test_hints_key(void)
 {
     start_with(ARMED, k_mods);
-    CHECK(enhance_menu_hints() == MENU_HINTS_TOOLTIP);
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
     open_menu();
     change_scale();
     tap(0x70);
@@ -4709,9 +6091,13 @@ static void test_hints_key(void)
     hold_btn(XBOX_GAMEPAD_LEFT_THUMB, 0);
     advance(16);
     poll0();
-    CHECK(enhance_menu_hints() == MENU_HINTS_TOOLTIP);
+    CHECK(enhance_menu_hints() == MENU_HINTS_OFF);
     read_file("config/config.toml");
-    CHECK(strstr(s_file, "menu_hints = \"tooltip\"") != NULL);
+    CHECK(strstr(s_file, "menu_hints = \"off\"") != NULL);
+    tap(0x70);
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);
+    read_file("config/config.toml");
+    CHECK(strstr(s_file, "menu_hints = \"detail\"") != NULL);
     tap(0x70);
     enhance_menu_revert();
     open_menu();
@@ -4722,7 +6108,7 @@ static void test_hints_key(void)
     set_env("RECOMP_MENU", "1");
     start_with(ARMED "[overlay]\nmenu_hints = \"off\"\n", k_mods);
     open_menu();
-    CHECK(enhance_menu_hints() == MENU_HINTS_TOOLTIP);   /* the file is not read */
+    CHECK(enhance_menu_hints() == MENU_HINTS_DETAIL);   /* the file is not read */
     tap(0x70);
     CHECK(enhance_menu_hints() == MENU_HINTS_INLINE);
     read_file("config/config.toml");
@@ -4733,9 +6119,9 @@ static void test_hints_key(void)
 }
 
 /* The on-screen keyboard's model, geometry and hit test (D4). */
-/* Esc and Backspace are B (D9a): from a section's rows they go up to the
- * toolbar; on the toolbar they leave, through the dialog when a change is
- * unsaved. */
+/* Esc and Backspace are B (D6): from a section's rows they go up to the
+ * rail and from the rail back, never out; with Shift, Esc is Cancel,
+ * through the dialog when a change is unsaved. */
 static void test_back_keys(void)
 {
     static const unsigned keys[] = { 0x1B, 0x08 };
@@ -4750,6 +6136,8 @@ static void test_back_keys(void)
         tap(keys[k]);
         CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
         tap(keys[k]);
+        CHECK(enhance_menu_is_open() && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+        esc_leave();
         CHECK(!enhance_menu_is_open());
 
         open_menu();
@@ -4762,6 +6150,8 @@ static void test_back_keys(void)
         tap(keys[k]);
         CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR && enhance_menu_dialog() < 0);
         tap(keys[k]);
+        CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT && enhance_menu_dialog() < 0);
+        esc_leave();
         CHECK(enhance_menu_is_open() && enhance_menu_dialog() == 2);
         advance(160);
         tap('N');
@@ -4838,8 +6228,1792 @@ static void test_pointer_wheel_steps(void)
         CHECK(r != NULL);
         if (r)
             wheel_check((r->prev.x + r->prev.w + r->next.x) / 2, CY(r->next), index);
+        /* Over "<" in the row's top margin, off the arrow's 6u box: the
+         * wheel still steps (it scrolled), and a click steps back as the
+         * pad's Left does (no part was OK, a step forward). */
+        r = vrow(lay_now(), index);
+        CHECK(r != NULL && r->prev.y > r->r.y);
+        if (r) {
+            char v0[128], v1[128];
+            int px = CX(r->prev), py = r->r.y + 1;
+            wheel_check(px, py, index);
+            snprintf(v0, sizeof v0, "%s", row_val(index));
+            ptr_move(px, py);
+            ptr_click(XBOX_POINTER_LEFT, px, py);
+            snprintf(v1, sizeof v1, "%s", row_val(index));
+            CHECK(strcmp(v1, v0) != 0);
+            CHECK(enhance_menu_selected() == index);
+            /* The pad's Right undoes it and its Left does it again. */
+            tap(0x27);
+            CHECK(!strcmp(row_val(index), v0));
+            tap(0x25);
+            CHECK(!strcmp(row_val(index), v1));
+            tap(0x27);
+        }
     }
     open_menu();
+}
+
+/* The Deck at its floor (s 4/3) and at ui 2, as the player has it. */
+static void deck_start(const char *toml, const struct xbox_mod *const *mods)
+{
+    static struct nv2a_ovl_display deck = { 1280, 800, 1.0f, 0, 0 };
+    nv2a_overlay_display_mark_deck(&deck, "1");
+    s_display = &deck;
+    start_with(toml, mods);
+    s_display = NULL;
+    nv2a_overlay_set_placement(0, 0, 1280, 800);
+}
+
+/* A mod's name as its page's header is fitted (D11.7): cased and drawn
+ * whole it ran under the scrollbar and out of the panel, with no
+ * ellipsis. On the Deck at ui 2, as the player has it. */
+static const struct xbox_mod_desc k_hfm_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "Wide Mod Name Running Well Past The Header Edge Of Its Own Page",
+    "Long.", NULL, "1.0", NULL, 0, NULL, 0
+};
+static const struct xbox_mod k_hfm = { "hfmod", bm_init, NULL, &k_hfm_desc };
+static const struct xbox_mod *const k_hfmods[] = { &k_hfm, NULL };
+
+static void test_header_fit(void)
+{
+    const struct nv2a_ovl_list *l;
+    const struct menu_layout *ly;
+    const struct menu_layout_row *r;
+    uint32_t accent = premul_of(nv2a_ovl_theme()->header_text);
+    float right = -1e9f;
+    int n = 0;
+
+    deck_start(ARMED, k_hfmods);
+    open_menu();
+    open_detail("Wide Mod Name Running Well Past The Header Edge Of Its Own Page");
+    enhance_menu_draw(100000);
+    l = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    ly = enhance_menu_last_layout();
+    r = vrow(ly, 0);
+    CHECK(l != NULL && r != NULL);
+    for (uint32_t i = 0; l && r && i < l->nvtx; i++) {
+        const struct nv2a_ovl_vtx *v = &l->vtx[i];
+        if (v->rgba != accent || v->y < (float)r->line.y || v->y > (float)(r->line.y + r->line.h))
+            continue;
+        n++;
+        if (v->x > right)
+            right = v->x;
+    }
+    CHECK(n > 0);
+    CHECK(r && right <= (float)(r->line.x + r->line.w) + 0.5f);
+    open_menu();
+}
+
+/* The Files reset's dialog at ui 2 on the Deck's 4:3 (the game's
+ * 1067x800 inside 1280x800). Its two sentences were drawn one line each,
+ * cut at the dialog's edge ("Every setting, binding and sh..."): the body
+ * wraps to the dialog's width, as the leave dialog's would, and the box
+ * grows to its lines. */
+static void test_dialog_body_wraps(void)
+{
+    const struct menu_layout *l;
+    const char *shown, *body;
+    char joined[1024];
+    size_t n = 0;
+    int lines = 1;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    nv2a_overlay_set_placement(106, 0, 1067, 800);
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    CHECK(enhance_menu_dialog() == 1);
+    l = lay_now();
+    CHECK(l != NULL && l->dlg_on);
+    shown = enhance_menu_dialog_shown();
+    body = enhance_menu_dialog_text();
+    CHECK(strstr(shown, "\xE2\x80\xA6") == NULL);         /* no line cut */
+    for (const char *c = shown; *c && n + 1 < sizeof joined; c++) {
+        lines += *c == '\n';
+        joined[n++] = *c == '\n' ? ' ' : *c;
+    }
+    joined[n] = 0;
+    {
+        char want[1024];
+        size_t m = 0;
+        for (const char *c = body; *c && m + 1 < sizeof want; c++)
+            want[m++] = *c == '\n' ? ' ' : *c;
+        want[m] = 0;
+        CHECK(!strcmp(joined, want));                      /* every word drawn */
+    }
+    CHECK(lines > 2);                                      /* it wrapped */
+    /* The box holds every line, the hint and the buttons inside it. */
+    if (l && l->dlg_on) {
+        CHECK(l->dlg_line_y + (lines + 1) * l->dlg_line_h <= l->dlg_btn[0].y);
+        CHECK(l->dlg.y >= l->panel.y && l->dlg.y + l->dlg.h <= l->panel.y + l->panel.h);
+    }
+    esc_leave();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* A paragraph taller than the viewport goes on in rows that each fit it,
+ * so the wheel reaches every line: at ui 2 on the Deck an About is two
+ * lines a row; as one row its tail was out of reach (one row is the
+ * scroll's step). */
+/* A paragraph row's lines are drawn lh[PARA] apart. The glyph
+ * quads inside the row's text box, grouped into lines by their tops (a gap
+ * over half a line starts the next); each line's highest top is its
+ * tallest glyph's (a capital's or an ascender's, a few pixels apart), so
+ * line to line they step by the pitch within a quarter unit; at the body's
+ * pitch they would step a unit short. Returns the lines seen,
+ * -1 off the pitch. */
+static int para_pitch_ok(const struct menu_layout *l, const struct menu_layout_row *vr)
+{
+    const struct nv2a_ovl_list *ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    float tops[512], line[16];
+    int nt = 0, nl = 0, lh = l->lh[MENU_ROLE_PARA];
+    for (uint32_t i = 0; ol && i + 3 < ol->nvtx && nt < 512; i += 4) {
+        float y0 = ol->vtx[i].y, y1 = y0, x0 = ol->vtx[i].x;
+        for (int k = 1; k < 4; k++) {
+            float y = ol->vtx[i + k].y;
+            y0 = y < y0 ? y : y0;
+            y1 = y > y1 ? y : y1;
+            x0 = ol->vtx[i + k].x < x0 ? ol->vtx[i + k].x : x0;
+        }
+        if (y1 - y0 >= lh || x0 < vr->text.x || x0 >= vr->text.x + vr->text.w
+            || y0 < vr->text.y - 1 || y1 > vr->text.y + vr->text.h + 1)
+            continue;
+        tops[nt++] = y0;
+    }
+    for (int i = 1; i < nt; i++)   /* insertion sort: a few hundred tops */
+        for (int k = i; k > 0 && tops[k] < tops[k - 1]; k--) {
+            float t = tops[k];
+            tops[k] = tops[k - 1];
+            tops[k - 1] = t;
+        }
+    for (int i = 0; i < nt && nl < 16; i++)
+        if (!nl || tops[i] - line[nl - 1] > lh / 2)
+            line[nl++] = tops[i];
+    for (int i = 1; i < nl; i++) {
+        float d = line[i] - line[i - 1];
+        if (d < lh - l->u / 4.0f || d > lh + l->u / 4.0f) {
+            printf("para line %d at %.1f, %.1f under the last; want %d\n", i, line[i], d, lh);
+            return -1;
+        }
+    }
+    return nl;
+}
+
+static void test_para_reach(void)
+{
+    const struct menu_layout *l;
+    int about, last, seen[64] = {0}, off = 0, pitched = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_bmods);
+    open_menu();
+    open_detail("B mod");
+    about = row_index("About");
+    CHECK(about >= 0);
+    if (about < 0) {
+        open_menu();
+        nv2a_overlay_reset_for_test();
+        return;
+    }
+    l = lay_now();
+    CHECK(l->u == 11);
+    /* About, then its further rows: no label, each its slice of the text. */
+    for (last = about; last + 1 < enhance_menu_rows() && last + 1 < 64; last++) {
+        char lb[96], v[128];
+        enhance_menu_row(last + 1, lb, sizeof lb, v, sizeof v, NULL);
+        if (lb[0] || enhance_menu_row_lines(last + 1) < 1)
+            break;
+        off = (int)(strstr(BM_SUMMARY + off, v) ? strstr(BM_SUMMARY + off, v) - BM_SUMMARY : -1);
+        CHECK(off > 0);
+        if (off < 0)
+            break;
+    }
+    CHECK(last > about);
+    {
+        int total = 0;
+        for (int i = about; i <= last; i++)
+            total += enhance_menu_row_lines(i);
+        CHECK(total >= 4);
+    }
+    /* Over the labels' column, where the wheel scrolls: up to the top
+     * (the selection's follow left the page scrolled to it), then down a
+     * row a notch to the end. */
+    ptr_move(l->viewport.x + 2 * l->u, l->viewport.y + 4);
+    xbox_InputPointerWheel(100);
+    ptr_step();
+    CHECK(lay_now()->scroll == 0);
+    for (int step = 0; step < 64; step++) {
+        l = lay_now();
+        for (int i = 0; i < l->nvrow; i++) {
+            const struct menu_layout_row *vr = &l->row[i];
+            if (vr->index >= about && vr->index <= last) {
+                CHECK(vr->r.h <= l->viewport.h);
+                if (!vr->clipped) {
+                    int nl = para_pitch_ok(l, vr);
+                    seen[vr->index] = 1;
+                    CHECK(nl == enhance_menu_row_lines(vr->index));
+                    pitched += nl > 1;
+                }
+            }
+        }
+        if (l->scroll >= l->max_scroll)
+            break;
+        xbox_InputPointerWheel(-1);
+        ptr_step();
+    }
+    for (int i = about; i <= last; i++)
+        CHECK(seen[i]);
+    CHECK(pitched > 0);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* D12: the Deck's footer with the pairs the menu draws, measured as it
+ * draws them (key caps and all), for the pad, the keys and the mouse:
+ * the buttons keep their glyphs and two pairs at least stay. */
+static void test_footer_deck(void)
+{
+    const struct menu_layout *l;
+    deck_start(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    for (int d = 0; d < 3; d++) {
+        if (d == 0)
+            press(XBOX_GAMEPAD_DPAD_DOWN);
+        else if (d == 1)
+            tap(0x28);
+        else {
+            ptr_move(300, 300);
+            ptr_move(340, 320);
+        }
+        CHECK(enhance_menu_device() == (d == 0 ? ENHANCE_DEV_PAD : d == 1 ? ENHANCE_DEV_KEYBOARD
+                                                                         : ENHANCE_DEV_MOUSE));
+        l = lay_now();
+        CHECK(l->u == 5);
+        CHECK(l->foot_glyph && !l->foot_shrunk && l->nhint >= 2);
+        if (l->nhint > 2)
+            CHECK(l->summary.w > 0);
+        printf("Deck footer, device %d: %d pairs, summary %s, Cancel %d, Save %d\n", d, l->nhint,
+               l->summary.w ? "shown" : "dropped", l->fbtn[0].w, l->fbtn[1].w);
+    }
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* D11.7 under hints = inline: a help longer than its two lines ends in an
+ * ellipsis, never cut silently mid-sentence. */
+static void test_inline_hint_cut(void)
+{
+    static const char *const pages[] = { "Render", "Pack", "Controls", "Debug" };
+    int cut = 0, whole = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\nmenu_hints = \"inline\"\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_hints() == MENU_HINTS_INLINE);
+    for (size_t p = 0; p < sizeof pages / sizeof pages[0]; p++) {
+        const struct menu_layout *l;
+        if (!enhance_menu_set_page(pages[p]))
+            continue;
+        l = lay_now();
+        for (int k = 0; k < l->nvrow; k++) {
+            char d[1024], flat[1024];
+            const char *help = enhance_menu_row_help(l->row[k].index);
+            int n = enhance_menu_row_hint_drawn(l->row[k].index, d, sizeof d);
+            size_t len;
+            if (n < 0 || !help)
+                continue;
+            CHECK(n >= 1 && n <= 2);
+            snprintf(flat, sizeof flat, "%s", d);
+            for (char *c = flat; *c; c++)
+                if (*c == '\n')
+                    *c = ' ';
+            len = strlen(flat);
+            if (!strcmp(flat, help)) {
+                whole++;
+            } else {
+                CHECK(len >= 3 && !strcmp(flat + len - 3, "\xE2\x80\xA6"));
+                cut++;
+            }
+        }
+    }
+    CHECK(cut > 0 && whole > 0);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* D5, D11.7: a help longer than the 160 bytes a row once held
+ * reaches the pane whole; the pane shows what fits and ends in the
+ * overflow cue, never a sentence cut short with no cue. */
+#define LM_HELP "Draws each character's model at its full detail at every distance, where " \
+                "the game swaps in a coarser one past a few metres. Costs some speed in busy " \
+                "stages; the change shows at the next stage load."
+#define LM_ON_HELP "Sharper characters: {ctl:go} swaps the models."
+#define LM_ABOUT "Keeps the characters at their best model. The game keeps three models of " \
+                 "each character and picks one by the distance to the camera, so a character " \
+                 "a few metres off is drawn with a fraction of its polygons. This mod pins " \
+                 "the finest one. It costs some speed in the busiest stages, more so with " \
+                 "the render scale up, and none at all in the menus. Turn it off to compare, " \
+                 "or if a stage slows down on a handheld."
+static const struct xbox_mod_setting k_lm_set[] = {
+    { "enabled", "lmod.enabled", NULL, NULL, "Enabled", LM_ON_HELP, NULL,
+      XBOX_SET_BOOL, ENHANCE_LIVE, XBOX_SET_ENABLE, 1, 0, 0, 0, NULL },
+    { "detail", "lmod.detail", NULL, NULL, "Character detail", LM_HELP, NULL,
+      XBOX_SET_BOOL, ENHANCE_LIVE, 0, 0, 0, 0, 0, NULL },
+    /* A unit as long as a row: the value takes the label's whole room. */
+    { "spin", "lmod.spin", NULL, NULL, "Spin", NULL,
+      " turns a second about the vertical axis, for each character on screen",
+      XBOX_SET_INT, ENHANCE_LIVE, 0, 0, 0, 10, 1, NULL },
+};
+static const char *const k_lm_go_def[] = { "F6", NULL };
+/* The Free camera's HUD and flight keys, labels, "while flying" and
+ * bindings as they filled a ui 2 row on the Deck's 4:3 surface. */
+static const char *const k_lm_hud_def[] = { "F7", NULL };
+static const char *const k_lm_fly_def[] = { "F4", "guide+y", NULL };
+static const struct xbox_mod_control k_lm_ctl[] = {
+    { "go", "Swap models", NULL, NULL, XBOX_CTL_ACTION, k_lm_go_def, NULL, NULL },
+    { "hud", "Toggle HUD", NULL, "while flying", XBOX_CTL_ACTION, k_lm_hud_def, NULL, NULL },
+    { "fly", "Toggle flight", NULL, NULL, XBOX_CTL_ACTION, k_lm_fly_def, NULL, NULL },
+};
+static const struct xbox_mod_desc k_lm_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "Long mod", LM_ABOUT, NULL, NULL, k_lm_set, 3, k_lm_ctl, 3
+};
+static const struct xbox_mod k_lm = { "lmod", bm_init, NULL, &k_lm_desc };
+static const struct xbox_mod *const k_lmods[] = { &k_lm, NULL };
+
+/* The pane's lines joined back into the text they wrap: a break eats the
+ * spaces before it, one here. */
+static void unwrap(char *s)
+{
+    for (; *s; s++)
+        if (*s == '\n')
+            *s = ' ';
+}
+
+static void detail_long_at(int deck)
+{
+    char all[2048], shown[2048];
+    const struct menu_layout *l;
+    int n, cue;
+    if (deck)
+        deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    else
+        start_with(ARMED, k_lmods);
+    open_menu();
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Character detail"));
+    enhance_menu_set_toolbar_focus(0);
+    CHECK(strlen(LM_HELP) > 160);
+    CHECK(enhance_menu_row_help(enhance_menu_selected())
+          && !strcmp(enhance_menu_row_help(enhance_menu_selected()), LM_HELP));
+    l = lay_now();
+    n = enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue);
+    CHECK(l && n >= 2 && l->detail_lines >= 1);
+    if (l && n >= 2) {
+        /* Every line the help wraps to, then the meta: the whole text. */
+        unwrap(all);
+        CHECK(!strncmp(all, LM_HELP, strlen(LM_HELP)));
+        /* The cue exactly when lines are left over, and then the shown
+         * text stops short of the help on a prefix of it. */
+        CHECK(cue == (n > l->detail_lines));
+        if (deck)
+            CHECK(cue && l->detail_lines < n);
+        unwrap(shown);
+        if (cue)
+            CHECK(strlen(shown) < strlen(LM_HELP) && !strncmp(LM_HELP, shown, strlen(shown)));
+        printf("long help (%s): %d lines, %d shown, cue %d\n", deck ? "Deck ui 2" : "1080p", n,
+               l->detail_lines, cue);
+    }
+    open_menu();
+    if (deck)
+        nv2a_overlay_reset_for_test();
+}
+
+static void test_detail_long_help(void)
+{
+    detail_long_at(0);
+    detail_long_at(1);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* The colour the reference raster gives the pixel at x, y of the menu. */
+static uint32_t menu_px(int w, int h, int x, int y)
+{
+    const struct nv2a_ovl_list *ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    uint32_t *px, c;
+    if (!ol || x < 0 || y < 0 || x >= w || y >= h)
+        return 0;
+    px = calloc((size_t)w * h, 4);
+    if (!px)
+        return 0;
+    nv2a_ovl_ref_draw(px, w, h, ol, nv2a_overlay_atlas());
+    c = px[(size_t)y * w + x];
+    free(px);
+    return c;
+}
+
+/* An RGB at most d from want's in each channel (the raster's bytes are
+ * R, G, B, A in memory). */
+static int px_near(uint32_t c, uint32_t want_rgb, int d)
+{
+    const unsigned char *p = (const unsigned char *)&c;
+    for (int k = 0; k < 3; k++) {
+        int w = (int)(want_rgb >> (16 - 8 * k) & 0xff);
+        if (p[k] - w > d || w - p[k] > d)
+            return 0;
+    }
+    return 1;
+}
+
+/* D6: the selected row has its 1u accent bar and ring only
+ * while the rows have the focus; with the rail's or the footer's, the
+ * selection fill alone marks the remembered row. */
+static void test_sel_row_marks(void)
+{
+    static const uint32_t k_accent = 0x4FB3FF, k_sel = 0x243A4E;
+    start_with(ARMED, k_mods);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    for (int f = 0; f < 3; f++) {
+        const struct menu_layout *l;
+        const struct menu_layout_row *r;
+        uint32_t bar, mid;
+        if (f == 0)
+            enhance_menu_set_toolbar_focus(0);
+        else if (f == 1)
+            enhance_menu_set_toolbar_focus(1);
+        else {
+            enhance_menu_set_toolbar_focus(0);
+            for (int i = 0; i < 60 && enhance_menu_focus() == MENU_FOCUS_CONTENT; i++)
+                press(XBOX_GAMEPAD_DPAD_DOWN);
+            CHECK(enhance_menu_focus() == MENU_FOCUS_FOOTER);
+        }
+        l = lay_now();
+        r = l ? vrow(l, enhance_menu_selected()) : NULL;
+        CHECK(r != NULL);
+        if (!r)
+            continue;
+        /* The bar's middle (also the ring's left edge), and the fill. */
+        bar = menu_px(1920, 1080, r->r.x + l->u / 2, r->r.y + r->r.h / 2);
+        mid = menu_px(1920, 1080, r->r.x + 3 * l->u, r->r.y + l->ring + 1);
+        if (f == 0) {
+            CHECK(px_near(bar, k_accent, 8));
+        } else {
+            CHECK(!px_near(bar, k_accent, 40) && px_near(bar, k_sel, 8));
+            CHECK(px_near(mid, k_sel, 8));
+        }
+    }
+    open_menu();
+}
+
+/* D2: a value draws in tabular digits, whose zero is plain:
+ * Anisotropic filtering's "0" was drawn in the body font and showed the
+ * face's slashed one. Found by its glyphs' atlas texels in the list. */
+static void test_value_zero(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    const struct nv2a_ovl_list *ol;
+    struct nv2a_ovl_quad qt, qf;
+    float x = 0;
+    int plain = 0, slashed = 0, i;
+    start_with(ARMED, k_mods);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(row_value("Anisotropic filtering") && !strcmp(s_val, "0"));
+    i = row_index("Anisotropic filtering");
+    l = lay_now();
+    r = l ? vrow(l, i) : NULL;
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    CHECK(r && ol && r->value.w > 0);
+    if (!r || !ol) {
+        open_menu();
+        return;
+    }
+    nv2a_ovl_font_glyph(nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1), '0', &x, 0, &qt);
+    x = 0;
+    nv2a_ovl_font_glyph(nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0), '0', &x, 0, &qf);
+    CHECK(qt.u0 != qf.u0 || qt.v0 != qf.v0);
+    for (uint32_t k = 0; k < ol->nvtx; k++) {
+        const struct nv2a_ovl_vtx *v = &ol->vtx[k];
+        if (v->x < (float)r->value.x - 1 || v->x > (float)(r->value.x + r->value.w) + 1
+            || v->y < (float)r->r.y || v->y > (float)(r->r.y + r->r.h))
+            continue;
+        plain += v->u == qt.u0 && v->v == qt.v0;
+        slashed += v->u == qf.u0 && v->v == qf.v0;
+    }
+    CHECK(plain > 0 && slashed == 0);
+    open_menu();
+}
+
+/* The selected row's label, "" for none. */
+static const char *sel_label(void)
+{
+    static char lb[96];
+    lb[0] = 0;
+    enhance_menu_row(enhance_menu_selected(), lb, sizeof lb, NULL, 0, NULL);
+    return lb;
+}
+
+/* A split About's rows come and go with the hints and the size,
+ * and the selection is a row index; it stays on the setting selected
+ * (one below the About), or OK and Left/Right would act on another. */
+static void test_sel_keeps_row(void)
+{
+    int rows0, changed = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    open_menu();
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Character detail"));
+    enhance_menu_set_toolbar_focus(0);
+    lay_now();
+    rows0 = enhance_menu_rows();
+    CHECK(!strcmp(sel_label(), "Character detail"));
+    for (int k = 0; k < 5; k++) {
+        const struct menu_layout *l = lay_now();
+        if (k < 3) {
+            tap(0x70);          /* F1: hints detail -> inline -> off -> detail */
+        } else {
+            /* The header's Size, there and back. */
+            ptr_click(XBOX_POINTER_LEFT, CX(l->hbtn[MENU_HB_SIZE]), CY(l->hbtn[MENU_HB_SIZE]));
+            CHECK(enhance_menu_size() == (k == 3));
+        }
+        l = lay_now();
+        changed |= enhance_menu_rows() != rows0;
+        CHECK(!strcmp(sel_label(), "Character detail"));
+        CHECK(l && vrow(l, enhance_menu_selected()) != NULL);
+    }
+    CHECK(changed);             /* the About did split differently */
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* D3's focusable rows: with the first focusable row selected
+ * the rows above it (the header and the About) show from the top. At ui 2
+ * on the Deck the header, the About and Enabled are taller than the
+ * viewport; Enabled stays in view and the scroll goes no further than it
+ * needs. At ui 1 they fit: the scroll is the top. Both on opening and
+ * after Down and Up back. */
+static void first_row_top_at(float ui)
+{
+    char toml[128];
+    const struct menu_layout *l;
+    int first, scroll0 = -1;
+    snprintf(toml, sizeof toml, ARMED "[overlay]\nui_scale = %.1f\n", ui);
+    deck_start(toml, k_bmods);
+    open_menu();
+    open_detail("B mod");
+    enhance_menu_set_toolbar_focus(0);
+    first = row_index("Enabled");
+    CHECK(first >= 0 && enhance_menu_selected() == first);
+    for (int pass = 0; pass < 2; pass++) {
+        const struct menu_layout_row *r;
+        l = lay_now();
+        r = l ? vrow(l, first) : NULL;
+        CHECK(r != NULL && enhance_menu_selected() == first);
+        if (!l || !r)
+            break;
+        if (ui < 1.5f) {
+            int about = row_index("About");
+            CHECK(l->scroll == 0 && l->row[0].index == 0 && !l->row[0].clipped);
+            CHECK(about >= 0 && vrow(l, about) != NULL);
+        } else {
+            /* Enabled is the last row in view: one row less of scroll and
+             * it would not be. */
+            CHECK(l->scroll > 0 && l->row[l->nvrow - 1].index >= first);
+            CHECK(r->r.y + r->r.h <= l->viewport.y + l->viewport.h);
+            if (pass == 0)
+                scroll0 = l->scroll;
+            else
+                CHECK(l->scroll == scroll0);
+        }
+        printf("first row at ui %.1f, pass %d: scroll %d, rows %d..%d\n", ui, pass, l->scroll,
+               l->row[0].index, l->row[l->nvrow - 1].index);
+        press(XBOX_GAMEPAD_DPAD_DOWN);
+        press(XBOX_GAMEPAD_DPAD_DOWN);
+        lay_now();
+        CHECK(enhance_menu_selected() > first);
+        press(XBOX_GAMEPAD_DPAD_UP);
+        press(XBOX_GAMEPAD_DPAD_UP);
+    }
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+static void test_first_row_top(void)
+{
+    first_row_top_at(1.0f);
+    first_row_top_at(2.0f);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* The next focusable row after i, -1 for none. */
+static int next_focusable(int i)
+{
+    for (int k = i + 1; k < enhance_menu_rows(); k++) {
+        int sel = 0;
+        enhance_menu_row(k, NULL, 0, NULL, 0, &sel);
+        if (sel)
+            return k;
+    }
+    return -1;
+}
+
+/* Deck runs: one Down moved two rows on a mod's
+ * page under a split About, the selection showing on the right row for a
+ * frame and then moving on by itself. Each Down, key or pad, moves one
+ * focusable row and stays there over the frames after it; or, where the
+ * jump would pass a row nothing selects without showing it (a section
+ * header over a tall inline-hint row at ui 2), it first scrolls a row
+ * and keeps the selection (D6, menu_layout_move), and the next Down
+ * moves the one row. */
+static void one_step_at(float ui, const char *hints, int pad)
+{
+    char toml[160];
+    int steps = 0;
+    snprintf(toml, sizeof toml, ARMED "[overlay]\nui_scale = %.1f\nmenu_hints = \"%s\"\n", ui,
+             hints);
+    deck_start(toml, k_bmods);
+    open_menu();
+    open_detail("B mod");
+    enhance_menu_set_toolbar_focus(0);
+    lay_now();
+    for (;;) {
+        int from = enhance_menu_selected(), want = next_focusable(from);
+        char a[96], b[96];
+        if (want < 0)
+            break;
+        for (int k = 0; k < 4; k++) {
+            int sc = lay_now()->scroll;
+            if (pad)
+                press(XBOX_GAMEPAD_DPAD_DOWN);
+            else
+                tap(0x28);
+            for (int f = 0; f < 4; f++) {
+                lay_now();
+                advance(16);
+                poll0();
+            }
+            if (enhance_menu_selected() != from)
+                break;
+            /* A read-scroll: the rows moved by one, the selection held. */
+            CHECK(lay_now()->scroll == sc + 1);
+        }
+        enhance_menu_row(want, a, sizeof a, NULL, 0, NULL);
+        enhance_menu_row(enhance_menu_selected(), b, sizeof b, NULL, 0, NULL);
+        if (enhance_menu_selected() != want)
+            printf("ui %.1f %s %s: Down from %d went to %d (%s), want %d (%s)\n", ui, hints,
+                   pad ? "pad" : "key", from, enhance_menu_selected(), b, want, a);
+        CHECK(enhance_menu_selected() == want);
+        if (enhance_menu_selected() != want || ++steps > 40)
+            break;
+    }
+    CHECK(steps >= 4);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* Down held ms, drawn at 60 Hz as the game draws it. */
+static void hold_down_key(int ms)
+{
+    xbox_InputKeyEvent(0x28, 1);
+    for (int t = 0; t < ms; t += 16) {
+        advance(16);
+        poll0();
+        flip();
+        lay_now();
+    }
+    xbox_InputKeyEvent(0x28, 0);
+    for (int f = 0; f < 4; f++) {
+        advance(16);
+        poll0();
+        flip();
+        lay_now();
+    }
+}
+
+/* The Deck run's script held Down 0.1 s on the Mods list and 0.2 s on the
+ * mod's page: the second is past REPEAT_FIRST (150 ms, D4), so the held
+ * key repeated once, the right row showing for a few frames before the
+ * repeat. A hold under it moves one row; one past it, two. */
+static void test_held_down(void)
+{
+    int from, one, two;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_bmods);
+    open_menu();
+    open_detail("B mod");
+    enhance_menu_set_toolbar_focus(0);
+    lay_now();
+    from = enhance_menu_selected();
+    one = next_focusable(from);
+    two = next_focusable(one);
+    CHECK(one > from && two > one);
+    hold_down_key(100);
+    CHECK(enhance_menu_selected() == one);
+    hold_down_key(140);
+    CHECK(enhance_menu_selected() == two);
+    from = two;
+    one = next_focusable(from);
+    two = next_focusable(one);
+    CHECK(one > from && two > one);
+    hold_down_key(200);
+    CHECK(enhance_menu_selected() == two);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+static void test_one_step(void)
+{
+    static const char *const k_hints[] = { "detail", "inline" };
+    for (int u = 0; u < 2; u++)
+        for (int h = 0; h < 2; h++)
+            for (int pad = 0; pad < 2; pad++)
+                one_step_at(u ? 2.0f : 1.0f, k_hints[h], pad);
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* The atlas texels of c in font f, to find its glyphs in the list. */
+static int glyph_quads_in(const struct nv2a_ovl_list *ol, mu_Font f, uint32_t c,
+                          struct menu_rect in)
+{
+    struct nv2a_ovl_quad q;
+    float x = 0;
+    int n = 0;
+    nv2a_ovl_font_glyph(f, c, &x, 0, &q);
+    for (uint32_t k = 0; k < ol->nvtx; k++) {
+        const struct nv2a_ovl_vtx *v = &ol->vtx[k];
+        if (v->x >= (float)in.x && v->x <= (float)(in.x + in.w) && v->y >= (float)in.y
+            && v->y <= (float)(in.y + in.h) && v->u == q.u0 && v->v == q.v0)
+            n++;
+    }
+    return n;
+}
+
+/* Deck runs: the Mods list showed a mod's help with its
+ * {ctl:go} as raw text, in the pane and in an inline hint: the token's
+ * owner was the mod whose page is open, none on the list. The row's own
+ * mod owns it now: no brace is drawn, and the text is as wide as with
+ * the token expanded. */
+/* ---- P2: the pad-first moves ---- */
+
+/* The last focusable row before i, -1 for none. */
+static int prev_focusable(int i)
+{
+    for (int k = i - 1; k >= 0; k--) {
+        int sel = 0;
+        enhance_menu_row(k, NULL, 0, NULL, 0, &sel);
+        if (sel)
+            return k;
+    }
+    return -1;
+}
+
+/* LT and RT page onto the paged view's first and last focusable rows,
+ * each whole in view; Home and End (and the rail's LT and RT) go to the
+ * ends (D7). */
+static void test_page_moves(void)
+{
+    const struct menu_layout *l;
+    int first, last, prev = -1, guard = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    first = next_focusable(-1);
+    last = prev_focusable(enhance_menu_rows());
+    CHECK(first >= 0 && last > first);
+    l = lay_now();
+    CHECK(l->max_scroll > 0);
+    tap(0x23);                                  /* End */
+    l = lay_now();
+    CHECK(enhance_menu_selected() == last && vrow(l, last) && l->scroll == l->max_scroll);
+    tap(0x24);                                  /* Home */
+    l = lay_now();
+    CHECK(enhance_menu_selected() == first && vrow(l, first) && l->scroll == 0);
+    /* RT a page at a time: forward, the selection whole each time, to the
+     * last row. */
+    while (enhance_menu_selected() != prev && guard++ < 40) {
+        int sc = lay_now()->scroll;
+        prev = enhance_menu_selected();
+        press_analog(XBOX_BUTTON_RTRIGGER);
+        l = lay_now();
+        CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+        CHECK(vrow(l, enhance_menu_selected()) != NULL);
+        CHECK(l->scroll >= sc && enhance_menu_selected() >= prev);
+    }
+    CHECK(enhance_menu_selected() == last);
+    tap(0x21);                                  /* PgUp: LT's key */
+    CHECK(enhance_menu_selected() < last && vrow(lay_now(), enhance_menu_selected()));
+    for (int k = 0; k < 40 && enhance_menu_selected() != first; k++)
+        press_analog(XBOX_BUTTON_LTRIGGER);
+    CHECK(enhance_menu_selected() == first && lay_now()->scroll == 0);
+    /* On the rail LT and RT go to the first and last sections, the page
+     * kept until A. */
+    press(XBOX_GAMEPAD_DPAD_UP);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    press_analog(XBOX_BUTTON_RTRIGGER);
+    CHECK(enhance_menu_rail_cursor() != enhance_menu_page());
+    {
+        int cur = enhance_menu_rail_cursor();
+        press_a();
+        CHECK(enhance_menu_page() == cur && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    }
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* RS scrolls the detail pane: a long help at ui 2 on the Deck reads to
+ * its end and back, the selection kept (D5, D7). */
+static void test_rs_pane(void)
+{
+    char all[2048], shown[2048], top[2048];
+    int cue = 0, sel, n;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    open_menu();
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Character detail"));
+    enhance_menu_set_toolbar_focus(0);
+    sel = enhance_menu_selected();
+    lay_now();
+    n = enhance_menu_detail_drawn(all, sizeof all, top, sizeof top, &cue);
+    CHECK(n >= 2 && cue);
+    f_pad[0].Gamepad.sThumbRY = -30000;         /* down */
+    for (int f = 0; f < 120 && cue; f++) {
+        advance(16);
+        poll0();
+        flip();
+        lay_now();
+        enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue);
+    }
+    f_pad[0].Gamepad.sThumbRY = 0;
+    advance(16);
+    poll0();
+    flip();
+    lay_now();
+    enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue);
+    CHECK(!cue && strcmp(shown, top) != 0);
+    /* The pane's foot is the text's: the last shown line is the last (at
+     * ui 2 the pane holds one line). */
+    {
+        const char *e = strrchr(all, '\n'), *f = strrchr(shown, '\n');
+        e = e ? e + 1 : all;
+        f = f ? f + 1 : shown;
+        CHECK(!strcmp(e, f));
+    }
+    CHECK(enhance_menu_selected() == sel && enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    f_pad[0].Gamepad.sThumbRY = 30000;          /* up */
+    for (int f = 0; f < 120; f++) {
+        advance(16);
+        poll0();
+        flip();
+    }
+    f_pad[0].Gamepad.sThumbRY = 0;
+    advance(16);
+    poll0();
+    flip();
+    lay_now();
+    enhance_menu_detail_drawn(all, sizeof all, shown, sizeof shown, &cue);
+    CHECK(!strcmp(shown, top) && cue);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* LB and RB keep each page's place (D6): a mod's page and its selection
+ * come back as left, and B from it then lands on the mod in the list. */
+static void test_page_state(void)
+{
+    int on, mods_page, bm;
+    start_with(ARMED, k_bmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Mods"));
+    mods_page = enhance_menu_page();
+    bm = row_index("B mod");
+    CHECK(bm >= 0 && enhance_menu_select_row("B mod"));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("Enabled"));
+    on = enhance_menu_selected();
+    press_analog(XBOX_BUTTON_BLACK);            /* RB */
+    CHECK(enhance_menu_page() != mods_page);
+    press_analog(XBOX_BUTTON_WHITE);            /* LB */
+    CHECK(enhance_menu_page() == mods_page);
+    CHECK(enhance_menu_selected() == on && row_index("Enabled") == on);
+    pad_b();
+    CHECK(enhance_menu_page() == mods_page && enhance_menu_selected() == bm);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    pad_b();
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    open_menu();
+}
+
+/* The Files reset's dialog: G and B are Go Back, R is Reset (D7). */
+static void test_reset_dialog(void)
+{
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    CHECK(enhance_menu_dialog() == 1);
+    CHECK(enhance_menu_unsaved() == 0);
+    advance(160);
+    tap('G');
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0 && enhance_menu_unsaved() == 0);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    tap(0x0D);
+    advance(160);
+    pad_b();
+    CHECK(enhance_menu_dialog() < 0 && enhance_menu_unsaved() == 0);
+    tap(0x0D);
+    advance(160);
+    tap('R');
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    esc_leave();
+    if (enhance_menu_dialog() >= 0) {
+        advance(160);
+        tap('N');
+    }
+    CHECK(!enhance_menu_is_open());
+}
+
+/* D7's footer: the verb first, then the way back as pair 2 on every row
+ * (Sections at a section's root, Back below it), the rail's own set. */
+static void test_footer_pairs(void)
+{
+    char h[512];
+    int n;
+    start_with(ARMED, k_bmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(enhance_menu_select_row("Scaling filter"));
+    enhance_menu_set_toolbar_focus(0);
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    press(XBOX_GAMEPAD_DPAD_UP);
+    lay_now();
+    n = enhance_menu_footer_hints(h, sizeof h);
+    CHECK(n >= 2);
+    {
+        char *nl = strchr(h, '\n'), *p2 = nl ? nl + 1 : h;
+        CHECK(nl && strstr(p2, "{pad:east}") == p2 && strstr(p2, "Sections") != NULL);
+    }
+    open_detail("B mod");
+    CHECK(enhance_menu_select_row("Enabled"));
+    lay_now();
+    n = enhance_menu_footer_hints(h, sizeof h);
+    {
+        char *nl = strchr(h, '\n'), *p2 = nl ? nl + 1 : h;
+        CHECK(n >= 2 && nl && strstr(p2, "Back") != NULL && strstr(p2, "Sections") == NULL);
+    }
+    enhance_menu_set_toolbar_focus(1);
+    lay_now();
+    n = enhance_menu_footer_hints(h, sizeof h);
+    CHECK(n >= 2 && strstr(h, "Open") != NULL && strstr(h, "Preview") != NULL);
+    open_menu();
+
+    /* A root row with no value control: Left goes to the rail too, its
+     * glyph and B's apart (D7's "◀ Ⓑ Sections"). */
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    enhance_menu_set_toolbar_focus(0);
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    press(XBOX_GAMEPAD_DPAD_UP);
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    lay_now();
+    enhance_menu_footer_hints(h, sizeof h);
+    if (!strstr(h, "{pad:dpad_left} {pad:east} Sections"))
+        printf("footer pairs: %s\n", h);
+    CHECK(strstr(h, "{pad:dpad_left} {pad:east} Sections") != NULL);
+    open_menu();
+
+    /* The rail's cursor is the shown page while the rows have the focus,
+     * after RB as well. */
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    press_analog(XBOX_BUTTON_BLACK);
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    CHECK(enhance_menu_rail_cursor() == enhance_menu_page());
+    open_menu();
+}
+
+/* The pointer's P2 pieces (D7): a header button acts on its release over
+ * it, so a press dragged off does nothing; the scrollbar's thumb drags and
+ * its track pages; a hover on the rail previews its section. */
+static void test_pointer_p2(void)
+{
+    const struct menu_layout *l;
+    struct menu_rect c, th;
+    int sc, page;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    l = lay_now();
+    c = l->hbtn[MENU_HB_CLOSE];
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, CX(c), CY(c));
+    ptr_step();
+    CHECK(enhance_menu_is_open());
+    xbox_InputPointerMove(l->viewport.x + 4, l->viewport.y + 4);
+    ptr_step();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, l->viewport.x + 4, l->viewport.y + 4);
+    ptr_step();
+    CHECK(enhance_menu_is_open());
+
+    /* The thumb dragged to the track's foot: the last scroll; a click on
+     * the track over it pages up by vis - 1. */
+    l = lay_now();
+    CHECK(l->scrollbar && l->max_scroll > 0);
+    th = l->sb_thumb;
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, CX(th), CY(th));
+    ptr_step();
+    xbox_InputPointerMove(CX(th), l->sb_track.y + l->sb_track.h + 40);
+    ptr_step();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, CX(th), l->sb_track.y + l->sb_track.h + 40);
+    ptr_step();
+    l = lay_now();
+    CHECK(l->scroll == l->max_scroll);
+    sc = l->scroll;
+    ptr_click(XBOX_POINTER_LEFT, CX(l->sb_track), l->sb_track.y + 1);
+    l = lay_now();
+    CHECK(l->scroll == (sc - (l->vis > 1 ? l->vis - 1 : 1) > 0 ? sc - (l->vis - 1) : 0));
+
+    /* Hover on another section: the rail's cursor, the page kept. */
+    page = enhance_menu_page();
+    for (int i = 0; i < l->nsec; i++) {
+        if (l->sec[i].h <= 0)
+            continue;
+        ptr_move(CX(l->sec[i]), CY(l->sec[i]));
+        if (enhance_menu_rail_cursor() == page)
+            continue;
+        CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR && enhance_menu_page() == page);
+        {
+            int cur = enhance_menu_rail_cursor();
+            ptr_click(XBOX_POINTER_LEFT, CX(l->sec[i]), CY(l->sec[i]));
+            CHECK(enhance_menu_page() == cur);
+        }
+        break;
+    }
+    CHECK(enhance_menu_page() != page);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* Review of P2: the open menu's keys are its own. Home and End page the
+ * menu and must not also fire a game's binding on them (the free camera's
+ * camera.free.reset and .freeze), nor PgUp, PgDn or Tab; closed, they do. */
+static void test_menu_keys_swallow(void)
+{
+    static const char *const k_home[] = { "Home", NULL }, *const k_end[] = { "End", NULL };
+    static const char *const k_pgup[] = { "PageUp", NULL }, *const k_pgdn[] = { "PageDown", NULL };
+    static const char *const k_tab[] = { "Tab", NULL };
+    static const int vks[] = { 0x24, 0x23, 0x21, 0x22, 0x09 };
+    int id[5];
+    start_with(ARMED, k_bmods);
+    id[0] = enhance_action_register("game.home", "Home", k_home);
+    id[1] = enhance_action_register("game.end", "End", k_end);
+    id[2] = enhance_action_register("game.pgup", "PgUp", k_pgup);
+    id[3] = enhance_action_register("game.pgdn", "PgDn", k_pgdn);
+    id[4] = enhance_action_register("game.tab", "Tab", k_tab);
+    advance(16);
+    poll0();                                         /* the table rebuilt */
+    for (int i = 0; i < 5; i++) {
+        CHECK(id[i] >= 0);
+        enhance_action_pressed(id[i]);
+        tap(vks[i]);
+        CHECK(enhance_action_pressed(id[i]) == 1);   /* closed: the game's */
+    }
+    open_menu();
+    CHECK(enhance_menu_is_open());
+    for (int i = 0; i < 5; i++) {
+        tap(vks[i]);
+        CHECK(!enhance_action_pressed(id[i]));
+    }
+    CHECK(enhance_menu_is_open());
+    open_menu();                                     /* F10 still closes */
+    CHECK(!enhance_menu_is_open());
+    tap(0x24);
+    CHECK(enhance_action_pressed(id[0]) == 1);
+}
+
+/* Review of P2: the pointer off the window's top edge mid-drag (the host
+ * captures it while the button is held). The thumb follows it clamped to
+ * the edge, to the top; the release out there ends the grab and the
+ * header press, so a later press never steers the scroll or clicks Close.
+ * The grab and Close cases cover the off-window release and click()'s
+ * clears together: either one alone keeps them passing, so they fail only
+ * with both reverted. The clamp case is the off-window path's alone. */
+static void test_pointer_off_window(void)
+{
+    const struct menu_layout *l;
+    struct menu_rect th;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    tap(0x23);                                   /* End: the last scroll */
+    l = lay_now();
+    CHECK(l->scrollbar && l->scroll == l->max_scroll && l->max_scroll > 0);
+    th = l->sb_thumb;
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, CX(th), CY(th));
+    ptr_step();
+    xbox_InputPointerMove(CX(th), -40);
+    ptr_step();
+    CHECK(lay_now()->scroll == 0);
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, CX(th), -40);
+    ptr_step();
+    /* At the top, a press on the header's empty band (no control under
+     * it), the pointer's first event back in the window, dragged down to
+     * the rows' foot: with the grab left over, the rows followed it as
+     * the thumb. (Any motion with the button up between clears it.) */
+    tap(0x24);
+    l = lay_now();
+    CHECK(l->scroll == 0);
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, l->crumb.x + 2, CY(l->crumb));
+    ptr_step();
+    xbox_InputPointerMove(l->crumb.x + 2, l->viewport.y + l->viewport.h - 4);
+    ptr_step();
+    CHECK(lay_now()->scroll == 0);
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, l->crumb.x + 2, l->viewport.y + l->viewport.h - 4);
+    ptr_step();
+    /* A header press released off the window does nothing, and leaves no
+     * press behind: a later press on the empty band let go over Close is
+     * not Close's click. */
+    l = lay_now();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, CX(l->hbtn[MENU_HB_CLOSE]),
+                            CY(l->hbtn[MENU_HB_CLOSE]));
+    ptr_step();
+    xbox_InputPointerMove(CX(l->hbtn[MENU_HB_CLOSE]), -10);
+    ptr_step();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, CX(l->hbtn[MENU_HB_CLOSE]), -10);
+    ptr_step();
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    /* The next press straight on a row (a header row: no action of its
+     * own), dragged and let go over Close. */
+    CHECK(l->nvrow > 0);
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, l->row[0].r.x + 4, CY(l->row[0].r));
+    ptr_step();
+    xbox_InputPointerMove(CX(l->hbtn[MENU_HB_CLOSE]), CY(l->hbtn[MENU_HB_CLOSE]));
+    ptr_step();
+    xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, CX(l->hbtn[MENU_HB_CLOSE]),
+                            CY(l->hbtn[MENU_HB_CLOSE]));
+    ptr_step();
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    open_menu();
+    nv2a_overlay_reset_for_test();
+}
+
+/* Review of P2: a rail hover is a preview that never lingers (D6). The
+ * pointer leaving the rail for the rows' column gives the rows the focus
+ * back and the cursor goes home; a pad press first makes the rail the
+ * user's, and then leaving it with the pointer keeps it. */
+static void test_rail_hover_ends(void)
+{
+    const struct menu_layout *l;
+    int page, i, other = -1;
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    page = enhance_menu_page();
+    l = lay_now();
+    for (i = 0; i < l->nsec && other < 0; i++)
+        if (l->sec[i].h > 0 && i != 0) {
+            ptr_move(CX(l->sec[i]), CY(l->sec[i]));
+            if (enhance_menu_rail_cursor() != page)
+                other = i;
+        }
+    CHECK(other >= 0 && enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    /* Into the panel's empty header band: not the rail, not a row. */
+    ptr_move(l->crumb.x + 2, CY(l->crumb));
+    CHECK(enhance_menu_focus() == MENU_FOCUS_CONTENT);
+    CHECK(enhance_menu_rail_cursor() == page && enhance_menu_page() == page);
+    /* Hover again, then a pad Down on the rail: the rail is the user's. */
+    ptr_move(CX(l->sec[other]), CY(l->sec[other]));
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    ptr_move(l->crumb.x + 4, CY(l->crumb));
+    CHECK(enhance_menu_focus() == MENU_FOCUS_TOOLBAR);
+    open_menu();
+}
+
+/* Review of P2: the toggle's frame skips the menu's input step, so a
+ * release button going down in that frame (Start with F10, or a bare
+ * menu.open on such a button where the game leaves it unmapped) was a
+ * fresh press at the next, armed, and its release was Close: Go Back in
+ * the leave dialog the toggle had just opened. What is held at the toggle
+ * is spent. */
+static void test_start_toggle(void)
+{
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_is_open());
+    change_scale();
+    CHECK(enhance_menu_unsaved() == 1);
+    xbox_InputKeyEvent(VK_F10, 1);
+    hold_btn(XBOX_GAMEPAD_START, 1);
+    advance(16);
+    poll0();
+    flip();
+    xbox_InputKeyEvent(VK_F10, 0);
+    for (int i = 0; i < 12; i++) {
+        advance(20);
+        poll0();
+    }
+    CHECK(enhance_menu_dialog() == 2);
+    hold_btn(XBOX_GAMEPAD_START, 0);
+    for (int i = 0; i < 4; i++) {
+        advance(16);
+        poll0();
+    }
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() == 2);
+    tap('N');
+    CHECK(!enhance_menu_is_open());
+}
+
+/* Re-review of P2: a swallowed key press is spent until its release, not
+ * just while the menu reads it. Home held through F10's close, G held
+ * through the dialog's Go Back, and F5 (padrec.stop) held while the pad
+ * closes the menu fire nothing after; let go and pressed again, they
+ * fire. */
+static void key_frames(int n)
+{
+    for (int i = 0; i < n; i++) {
+        advance(16);
+        poll0();
+        flip();
+    }
+}
+
+static void test_menu_keys_held(void)
+{
+    static const char *const k_home[] = { "Home", NULL }, *const k_g[] = { "G", NULL };
+    const char *out;
+    int home, g;
+    start_with(ARMED, k_mods);
+    home = enhance_action_register("game.home", "Home", k_home);
+    g = enhance_action_register("game.g", "G", k_g);
+    CHECK(home >= 0 && g >= 0);
+    key_frames(1);
+
+    /* Home held through F10. */
+    open_menu();
+    xbox_InputKeyEvent(0x24, 1);
+    key_frames(2);
+    open_menu();
+    CHECK(!enhance_menu_is_open());
+    key_frames(30);
+    CHECK(!enhance_action_pressed(home));
+    xbox_InputKeyEvent(0x24, 0);
+    key_frames(2);
+    CHECK(!enhance_action_pressed(home));
+    tap(0x24);
+    CHECK(enhance_action_pressed(home) == 1);
+
+    /* G held through Go Back: the menu reads G only in the dialog. */
+    open_menu();
+    change_scale();
+    esc_leave();
+    CHECK(enhance_menu_dialog() == 2);
+    advance(160);
+    xbox_InputKeyEvent('G', 1);
+    key_frames(2);
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    key_frames(30);
+    CHECK(!enhance_action_pressed(g));
+    xbox_InputKeyEvent('G', 0);
+    key_frames(2);
+    tap('G');
+    CHECK(enhance_action_pressed(g) == 1);
+    enhance_menu_revert();
+    open_menu();
+    CHECK(!enhance_menu_is_open());
+
+    /* F5 held while the pad's Start closes the menu: no padrec.stop. */
+    open_menu();
+    xbox_InputKeyEvent(0x74, 1);
+    key_frames(2);
+    capture_begin();
+    press(XBOX_GAMEPAD_START);
+    key_frames(30);
+    out = capture_end();
+    CHECK(!enhance_menu_is_open());
+    CHECK(strstr(out, "padrec.stop") == NULL);
+    xbox_InputKeyEvent(0x74, 0);
+    key_frames(2);
+    capture_begin();
+    tap(0x74);
+    key_frames(2);
+    out = capture_end();
+    CHECK(strstr(out, "padrec.stop") != NULL);
+}
+
+/* The menu reads S only with Ctrl, or in the leave dialog: a bare S
+ * binding (here with the left stick's S moved off it) fires with the menu
+ * open. An S that went down with Ctrl stays the menu's when Ctrl goes
+ * first. Files' reset dialog reads R and G, not N and S. */
+static void test_menu_bare_s(void)
+{
+    static const char *const k_s[] = { "S", NULL }, *const k_n[] = { "N", NULL };
+    int s, n;
+    start_with(ARMED "[input.bindings]\nleft_stick_down = \"F11\"\n", k_mods);
+    s = enhance_action_register("game.s", "S", k_s);
+    n = enhance_action_register("game.n", "N", k_n);
+    CHECK(s >= 0 && n >= 0);
+    key_frames(1);
+    open_menu();
+    CHECK(enhance_menu_is_open() && enhance_menu_dialog() < 0);
+    tap('S');
+    CHECK(enhance_action_pressed(s) == 1);
+
+    xbox_InputKeyEvent(XBOX_VK_CONTROL, 1);
+    xbox_InputKeyEvent('S', 1);
+    key_frames(2);
+    xbox_InputKeyEvent(XBOX_VK_CONTROL, 0);
+    key_frames(10);
+    CHECK(!enhance_action_pressed(s));
+    xbox_InputKeyEvent('S', 0);
+    key_frames(2);
+    tap('S');
+    CHECK(enhance_action_pressed(s) == 1);
+
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Reset to defaults"));
+    tap(0x0D);
+    CHECK(enhance_menu_dialog() == 1);
+    advance(160);
+    tap('N');
+    CHECK(enhance_action_pressed(n) == 1 && enhance_menu_dialog() == 1);
+    tap('S');
+    CHECK(enhance_action_pressed(s) == 1 && enhance_menu_dialog() == 1);
+    tap('G');
+    CHECK(enhance_menu_dialog() < 0);
+    open_menu();
+}
+
+static void test_mods_list_ctl(void)
+{
+    for (int inl = 0; inl < 2; inl++) {
+        const struct menu_layout *l;
+        const struct menu_layout_row *r;
+        const struct nv2a_ovl_list *ol;
+        mu_Font fs;
+        start_with(inl ? ARMED "[overlay]\nmenu_hints = \"inline\"\n" : ARMED, k_lmods);
+        nv2a_overlay_set_placement(0, 0, 1920, 1080);
+        open_menu();
+        CHECK(enhance_menu_set_page("Mods"));
+        CHECK(enhance_menu_select_row("Long mod"));
+        enhance_menu_set_toolbar_focus(0);
+        CHECK(strstr(enhance_menu_row_help(enhance_menu_selected()), "{ctl:go}") != NULL);
+        l = lay_now();
+        ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+        r = l ? vrow(l, enhance_menu_selected()) : NULL;
+        CHECK(l && ol && r);
+        if (!l || !ol || !r)
+            continue;
+        fs = nv2a_ovl_role_font(OVL_ROLE_SMALL, l->s, 0);
+        if (inl) {
+            CHECK(r->hint.h > 0);
+            CHECK(glyph_quads_in(ol, fs, 'S', r->hint) > 0);    /* the hint is drawn */
+            CHECK(glyph_quads_in(ol, fs, '{', r->hint) == 0);
+        } else {
+            CHECK(l->detail.h > 0);
+            CHECK(glyph_quads_in(ol, fs, 'S', l->detail) > 0);
+            CHECK(glyph_quads_in(ol, fs, '{', l->detail) == 0);
+        }
+        open_menu();
+    }
+}
+
+/* How many of the glyphs of s (in f) the list draws inside r. */
+static int text_quads_in(const struct nv2a_ovl_list *ol, mu_Font f, const char *s,
+                         struct menu_rect r)
+{
+    int n = 0;
+    for (; *s; s++)
+        if (*s != ' ')
+            n += glyph_quads_in(ol, f, (unsigned char)*s, r);
+    return n;
+}
+
+/* Deck runs: at ui 2 on the 4:3 surface (1067x800) the Render
+ * scale slider's value, track and knob sat across its label and the 2D
+ * row's pill over its "scale 2+" note. The track narrows for the label;
+ * a note with no room is dropped; nothing of either is drawn under a
+ * control. */
+static void test_label_room(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    const struct nv2a_ovl_list *ol;
+    mu_Font fb, fs;
+    int i;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    nv2a_overlay_set_placement(0, 0, 1067, 800);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    enhance_menu_set_toolbar_focus(0);
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    CHECK(l && ol && l->u == 11);
+    if (!l || !ol) {
+        open_menu();
+        nv2a_overlay_reset_for_test();
+        return;
+    }
+    fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+    fs = nv2a_ovl_role_font(OVL_ROLE_SMALL, l->s, 0);
+    i = row_index("Render scale");
+    r = vrow(l, i);
+    CHECK(r && r->track.w > 0 && r->value.w > 0);
+    if (r) {
+        CHECK(r->line.x + nv2a_ovl_text_width(fb, "Render scale", -1) + 2 * l->u <= r->value.x);
+        CHECK(r->track.w < 40 * l->u);
+        CHECK(text_quads_in(ol, fb, "Render scale", r->track) == 0);
+        CHECK(text_quads_in(ol, fb, "Render scale", r->value) == 0);
+        CHECK(text_quads_in(ol, fb, "Render scale", r->label) > 0);
+    }
+    i = row_index("2D on guest grid");
+    r = vrow(l, i);
+    CHECK(r && r->pill.w > 0);
+    if (r) {
+        CHECK(r->label.x + r->label.w + 2 * l->u <= r->pill.x);
+        CHECK(text_quads_in(ol, fs, "scale2+", r->pill) == 0);
+        CHECK(text_quads_in(ol, fb, "2D on guest grid", r->pill) == 0);
+    }
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Review: the first-row scroll is an event
+ * of a key or pad move landing there, not a rule of every frame. A hover
+ * onto Enabled with the About scrolled off left the list where it was,
+ * and a click on its pill after a wheel scroll toggles it without the
+ * list moving under the pointer; a pad Up onto it still shows the top. */
+static void test_first_row_pointer(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    int first, sc, top;
+    deck_start(ARMED "[overlay]\nui_scale = 1.5\n", k_lmods);
+    open_menu();
+    open_detail("Long mod");
+    enhance_menu_set_toolbar_focus(0);
+    first = row_index("Enabled");
+    l = lay_now();
+    top = l->scroll;
+    printf("first-row pointer: first %d top %d sel %d\n", first, top, enhance_menu_selected());
+    CHECK(enhance_menu_selected() == first && top > 0 && top < first);
+    /* Down until the list scrolls past the top's, Enabled still in view. */
+    for (int k = 0; k < 8 && lay_now()->scroll <= top; k++)
+        press(XBOX_GAMEPAD_DPAD_DOWN);
+    l = lay_now();
+    sc = l->scroll;
+    printf("first-row pointer: scroll %d sel %d\n", sc, enhance_menu_selected());
+    CHECK(sc > top && sc <= first && enhance_menu_selected() > first);
+    /* The pointer onto Enabled: it takes the selection, the list stays. */
+    r = vrow(l, first);
+    CHECK(r != NULL);
+    if (r) {
+        ptr_move(r->line.x + 3 * l->u, CY(r->r) + 3);
+        ptr_move(r->line.x + 4 * l->u, CY(r->r));
+        l = lay_now();
+        CHECK(enhance_menu_selected() == first && l->scroll == sc);
+        CHECK(lay_now()->scroll == sc);
+    }
+    /* Pad Down then Up onto it: the top again (the selected row wins). */
+    press(XBOX_GAMEPAD_DPAD_DOWN);
+    press(XBOX_GAMEPAD_DPAD_UP);
+    l = lay_now();
+    CHECK(enhance_menu_selected() == first && l->scroll == top);
+    /* The wheel to Enabled at the top, then a click on its pill. */
+    r = vrow(l, first);
+    if (r) {
+        int on;
+        char v[16];
+        ptr_move(r->line.x + 2 * l->u, l->viewport.y + 4);
+        for (int k = 0; k < 8 && lay_now()->scroll <= top; k++) {
+            xbox_InputPointerWheel(-1);
+            ptr_step();
+        }
+        l = lay_now();
+        sc = l->scroll;
+        CHECK(sc > top && sc <= first);
+        r = vrow(l, first);
+        CHECK(r && r->pill.w > 0);
+        if (r) {
+            snprintf(v, sizeof v, "%s", row_val(first));
+            on = !strcmp(v, "true");
+            ptr_click(XBOX_POINTER_LEFT, CX(r->pill), CY(r->pill));
+            l = lay_now();
+            CHECK(l->scroll == sc);
+            CHECK(!strcmp(row_val(first), on ? "false" : "true"));
+            CHECK(lay_now()->scroll == sc);
+        }
+    }
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Review: a crowded range's track narrowed
+ * against the value shown, so it moved as the value went from "1" to
+ * "1.1" and a drag mapped the pointer through a rect its own steps
+ * changed. AO strength at ui 2 on the 4:3 surface: the track holds still
+ * over every value, and a drag held at one x keeps one value. */
+static void test_track_still(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    struct menu_rect t0;
+    int i, n = 0, moved = 0;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_mods);
+    nv2a_overlay_set_placement(0, 0, 1067, 800);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(enhance_menu_select_row("AO strength"));
+    enhance_menu_set_toolbar_focus(0);
+    i = row_index("AO strength");
+    l = lay_now();
+    r = vrow(l, i);
+    CHECK(r && r->track.w > 0 && r->track.w < 40 * l->u);
+    if (!r) {
+        open_menu();
+        nv2a_overlay_reset_for_test();
+        return;
+    }
+    t0 = r->track;
+    for (int k = 0; k < 25; k++)
+        press(XBOX_GAMEPAD_DPAD_LEFT);
+    CHECK(!strcmp(row_val(i), "0"));
+    for (int k = 0; k <= 21; k++) {
+        l = lay_now();
+        r = vrow(l, i);
+        CHECK(r != NULL);
+        if (r && (r->track.x != t0.x || r->track.w != t0.w))
+            moved++;
+        n++;
+        press(XBOX_GAMEPAD_DPAD_RIGHT);
+    }
+    CHECK(!strcmp(row_val(i), "2") && n == 22 && moved == 0);
+    /* A drag held near one x: the same value at every motion event. */
+    l = lay_now();
+    r = vrow(l, i);
+    if (r) {
+        int x = r->track.x + r->track.w * 9 / 20, y = CY(r->track);
+        char v0[32];
+        xbox_InputPointerButton(XBOX_POINTER_LEFT, 1, x, y);
+        ptr_step();
+        snprintf(v0, sizeof v0, "%s", row_val(i));
+        for (int k = 0; k < 6; k++) {
+            xbox_InputPointerMove(x + 1, y);
+            ptr_step();
+            lay_now();
+            xbox_InputPointerMove(x, y);
+            ptr_step();
+            lay_now();
+            CHECK(!strcmp(row_val(i), v0));
+        }
+        xbox_InputPointerButton(XBOX_POINTER_LEFT, 0, x, y);
+        ptr_step();
+    }
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Review: a label with no room left (a
+ * value as wide as the row) drew fit's bare "…" over the value. With
+ * less room than the ellipsis it is not drawn at all: the row holds one
+ * ellipsis, the value's own cut. */
+static void test_label_no_room(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    const struct nv2a_ovl_list *ol;
+    int i;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    nv2a_overlay_set_placement(0, 0, 1067, 800);
+    open_menu();
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Spin"));
+    enhance_menu_set_toolbar_focus(0);
+    i = row_index("Spin");
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    r = l ? vrow(l, i) : NULL;
+    CHECK(r && ol);
+    if (r && ol) {
+        mu_Font fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+        CHECK(r->label.w < nv2a_ovl_text_width(fb, "\xE2\x80\xA6", -1));
+        CHECK(glyph_quads_in(ol, fb, 0x2026, r->r) <= 1);
+        CHECK(text_quads_in(ol, fb, "Sp", r->r) == 0 || r->label.w > 0);
+    }
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Deck runs: at ui 2 on the 4:3 surface a choice's
+ * value ("0" for Anisotropic filtering) and a binding's names ("Toggle HUD
+ * while flying") were cut to a bare ellipsis by a long lead. The value
+ * keeps its own text: a choice's rect holds "0" whole, and the binding row
+ * draws its key's cap, the note giving way first and the label whole. */
+static void test_value_room(void)
+{
+    const struct menu_layout *l;
+    const struct menu_layout_row *r;
+    const struct nv2a_ovl_list *ol;
+    int i;
+    deck_start(ARMED "[overlay]\nui_scale = 2.0\n", k_lmods);
+    nv2a_overlay_set_placement(0, 0, 1067, 800);
+    open_menu();
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(enhance_menu_select_row("Anisotropic filtering"));
+    enhance_menu_set_toolbar_focus(0);
+    i = row_index("Anisotropic filtering");
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    r = l ? vrow(l, i) : NULL;
+    CHECK(r && ol);
+    if (r && ol) {
+        mu_Font fv = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1);
+        CHECK(r->value.w >= nv2a_ovl_text_width(fv, "0", -1));
+        CHECK(glyph_quads_in(ol, fv, '0', r->value) == 1);
+        CHECK(glyph_quads_in(ol, fv, 0x2026, r->value) == 0);
+    }
+    open_detail("Long mod");
+    CHECK(enhance_menu_select_row("Toggle HUD"));
+    enhance_menu_set_toolbar_focus(0);
+    i = row_index("Toggle HUD");
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    r = l ? vrow(l, i) : NULL;
+    CHECK(r && ol);
+    if (r && ol) {
+        mu_Font fv = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1);
+        struct menu_rect right = r->line;
+        right.x += right.w / 2;
+        right.w -= right.w / 2;
+        mu_Font fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+        mu_Font fs = nv2a_ovl_role_font(OVL_ROLE_SMALL, l->s, 0);
+        /* Its key on a cap (caption letters), no ellipsis in the row. */
+        CHECK(text_quads_in(ol, nv2a_ovl_role_font(OVL_ROLE_CAPTION, l->s, 0), "F7", right) == 2);
+        CHECK(glyph_quads_in(ol, fv, 0x2026, r->r) == 0);
+        CHECK(glyph_quads_in(ol, fb, 0x2026, r->r) == 0);
+        /* The label whole, "while flying" dropped for the key. */
+        CHECK(text_quads_in(ol, fb, "HUD", r->line) == 3);
+        CHECK(glyph_quads_in(ol, fs, 'w', r->line) == 0 && glyph_quads_in(ol, fs, 'y', r->line) == 0);
+    }
+    /* Two bindings' names: a third of the line, not half, so the label
+     * stays whole (at half it was "Toggle fli...") and the names are cut
+     * after "F4". */
+    CHECK(enhance_menu_select_row("Toggle flight"));
+    i = row_index("Toggle flight");
+    l = lay_now();
+    ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+    r = l ? vrow(l, i) : NULL;
+    CHECK(r && ol);
+    if (r && ol) {
+        mu_Font fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+        mu_Font fv = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1);
+        struct menu_rect lab = r->line;
+        lab.w = nv2a_ovl_text_width(fb, "Toggle flight", -1) + l->u;
+        CHECK(glyph_quads_in(ol, fb, 0x2026, lab) == 0);
+        CHECK(glyph_quads_in(ol, fb, 't', lab) == 1);   /* flight's last letter */
+        CHECK(text_quads_in(ol, fv, "F4", r->line) == 2);
+    }
+    enhance_menu_revert();
+    open_menu();
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* Review: the Deck's 4:3 surface at ui 2 in
+ * the expanded size. With the pane, "Anisotropic filtering" had 50 px
+ * and fit drew a bare "..." for it; under inline hints a choice's "0" had
+ * 27 px and drew one. A cut label or value now shows its first character
+ * before an ellipsis, or nothing. */
+static void test_expanded_no_bare(void)
+{
+    static const struct { const char *row; char v; } k_rows[] = {
+        {"Anisotropic filtering", '0'}, {"Scaling filter", 'n'}, {"Frame pacing", 's'},
+        {"Present surface", 'a'},
+    };
+    for (int h = 0; h < 2; h++) {
+        deck_start(h ? ARMED "[overlay]\nui_scale = 2.0\nmenu_size = \"expanded\"\n"
+                           "menu_hints = \"inline\"\n"
+                     : ARMED "[overlay]\nui_scale = 2.0\nmenu_size = \"expanded\"\n", k_lmods);
+        nv2a_overlay_set_placement(0, 0, 1067, 800);
+        open_menu();
+        CHECK(enhance_menu_size() == 1);
+        CHECK(enhance_menu_set_page("Render"));
+        enhance_menu_set_toolbar_focus(0);
+        for (size_t k = 0; k < sizeof k_rows / sizeof k_rows[0]; k++) {
+            const struct menu_layout *l;
+            const struct menu_layout_row *r;
+            const struct nv2a_ovl_list *ol;
+            CHECK(enhance_menu_select_row(k_rows[k].row));
+            l = lay_now();
+            ol = nv2a_overlay_acquire(NV2A_OVL_MENU);
+            r = l ? vrow(l, row_index(k_rows[k].row)) : NULL;
+            CHECK(r && ol);
+            if (r && ol) {
+                mu_Font fb = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 0);
+                mu_Font fv = nv2a_ovl_role_font(OVL_ROLE_BODY, l->s, 1);
+                struct menu_rect lead = r->line;
+                lead.w = r->prev.x - r->line.x;
+                if (!k)
+                    printf("expanded hints %s: aniso label %d value %d\n", h ? "inline" : "detail",
+                           r->label.w, r->value.w);
+                if (glyph_quads_in(ol, fb, 0x2026, lead))
+                    CHECK(glyph_quads_in(ol, fb, (unsigned char)k_rows[k].row[0], lead) > 0);
+                if (glyph_quads_in(ol, fv, 0x2026, r->value))
+                    CHECK(glyph_quads_in(ol, fv, (unsigned char)k_rows[k].v, r->value) > 0);
+                /* The short value is whole. */
+                if (k_rows[k].v == '0')
+                    CHECK(glyph_quads_in(ol, fv, '0', r->value) == 1
+                          && glyph_quads_in(ol, fv, 0x2026, r->value) == 0);
+            }
+        }
+        enhance_menu_revert();
+        open_menu();
+    }
+    nv2a_overlay_reset_for_test();
+    nv2a_overlay_set_placement(0, 0, 1920, 1080);
+}
+
+/* A word wider than the line breaks at a character, and the
+ * last line, joined with the rest to be cut with an ellipsis, gets no
+ * space at that break ("Superlongw ordname"). */
+static void test_wrap_mid_word(void)
+{
+    char text[400], out[1200], flat[1200];
+    int n;
+    start_with(ARMED, k_mods);      /* the atlas the widths come from */
+    text[0] = 0;
+    for (int i = 0; i < 20; i++)
+        strcat(text, "abcdefghij");
+    strcat(text, " tail");
+    n = enhance_menu_wrap_for_test(text, 300, 2, 2, out, sizeof out);
+    CHECK(n == 2);
+    /* Joined back with nothing at the break: the text itself. */
+    {
+        size_t o = 0;
+        for (const char *c = out; *c; c++)
+            if (*c != '\n')
+                flat[o++] = *c;
+        flat[o] = 0;
+    }
+    CHECK(!strcmp(flat, text));
+    n = enhance_menu_wrap_for_test(text, 300, 2, 1, out, sizeof out);
+    CHECK(n == 2 && strlen(out) > 3 && !strcmp(out + strlen(out) - 3, "\xE2\x80\xA6"));
+    CHECK(strchr(out, ' ') == NULL);
 }
 
 /* The on-screen keys come up for a rename started by the mouse or a touch
@@ -5071,10 +8245,6 @@ static void test_input_rules(void)
     CHECK(!menu_pointer_moved(10, 10, 11, 9, 1.0f));
     CHECK(menu_pointer_moved(10, 10, 12, 10, 1.0f));
     CHECK(menu_pointer_moved(10, 10, 10, 8, 1.0f));
-    CHECK(!menu_tip_due(ENHANCE_DEV_PAD, 0, 5000));
-    CHECK(menu_tip_due(ENHANCE_DEV_PAD, 1000, 1350));
-    CHECK(!menu_tip_due(ENHANCE_DEV_MOUSE, 1000, 1350));
-    CHECK(menu_tip_due(ENHANCE_DEV_MOUSE, 1000, 1500));
 }
 
 /* ---- Files: import and export (design D6) ------------------------------ */
@@ -5146,6 +8316,47 @@ static void files_unit(void)
         CHECK(strstr(x, "scale = 2\r\n") != NULL);
         free(x);
     }
+}
+
+/* While a name is being typed (the rename field, the on-screen keys)
+ * every key is the text's: name_begin quiets the actions layer, so a
+ * game's key binding, a letter or not, stays quiet, and fires again once
+ * the edit ends ('1' is the guest's left trigger, so only P and F12
+ * bind). */
+static void test_name_keys_swallow(void)
+{
+    static const char *const k_p[] = { "P", NULL }, *const k_f12[] = { "F12", NULL };
+    static const int vks[] = { 'P', 0x7B };
+    int id[2];
+    files_unit();
+    start_with(ARMED, k_mods);
+    id[0] = enhance_action_register("game.p", "P", k_p);
+    id[1] = enhance_action_register("game.f12", "F12", k_f12);
+    advance(16);
+    poll0();                                         /* the table rebuilt */
+    for (int i = 0; i < 2; i++) {
+        CHECK(id[i] >= 0);
+        enhance_action_pressed(id[i]);
+        tap(vks[i]);
+        CHECK(enhance_action_pressed(id[i]) == 1);
+    }
+    open_menu();
+    files_open("Export settings");
+    CHECK(enhance_menu_select_row("Export here as"));
+    tap(0x0D);
+    CHECK(xbox_InputTextActive());
+    for (int i = 0; i < 2; i++) {
+        tap(vks[i]);
+        CHECK(!enhance_action_pressed(id[i]));
+    }
+    tap(0x1B);                                       /* the edit ends */
+    CHECK(!xbox_InputTextActive() && enhance_menu_is_open());
+    for (int i = 0; i < 2; i++) {
+        tap(vks[i]);
+        CHECK(enhance_action_pressed(id[i]) == 1);
+    }
+    open_menu();
+    CHECK(!enhance_menu_is_open());
 }
 
 static void test_files_export(void)
@@ -5248,6 +8459,36 @@ static void test_files_export(void)
     remove(PROFILES "/mine.toml");
     remove(EXPORTS "/prof.toml");
     remove(EXPORTS "/mine.toml");
+}
+
+/* An import names a forced third-party enable setting as set by the
+ * environment and leaves it alone; its mods."<id>" goes through the
+ * toggle, so Save writes it once. */
+static void test_files_import_third_party(void)
+{
+    const char *f;
+    MKDIR("config/exports");
+    write_file(EXPORTS "/tp.toml", "[tamod]\nenable = \"on\"\n[mods]\ntamod = true\n");
+    xbox_mod_register_origins(k_tp_third);
+    start_with(ARMED, k_tamods);
+    open_menu();
+    files_open("Import");
+    CHECK(enhance_menu_select_row("tp.toml"));
+    tap(0x0D);
+    CHECK(row_value("Changes") && !strcmp(s_val, "1"));
+    CHECK(row_value("Set by the environment") && strstr(s_val, "tamod.enable"));
+    CHECK(row_value("Kept as written") && !strcmp(s_val, "0"));
+    CHECK(enhance_menu_select_row("Apply"));
+    tap(0x0D);
+    CHECK(enhance_menu_set_page("Mods"));
+    CHECK(!strcmp(row_value("TA mod"), "true"));
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "tamod = true") != NULL && strstr(f, "[tamod]") == NULL);
+    CHECK(strstr(f, "tamod = true") && !strstr(strstr(f, "tamod = true") + 1, "tamod = true"));
+    files_quit();
+    remove(EXPORTS "/tp.toml");
+    xbox_mod_register_origins(NULL);
 }
 
 static void test_files_import(void)
@@ -5384,6 +8625,19 @@ static void test_files_import(void)
     CHECK(row_value("Skipped") && strstr(s_val, "render.scale"));
     files_quit();
     set_env("RECOMP_PRESENT_FILTER", NULL);
+
+    /* A render.scale past this GPU's top (a file from a larger GPU) is
+     * lowered to the top, as the config path does, not skipped. */
+    write_file(EXPORTS "/big-scale.toml", "[render]\nscale = 99999\n");
+    start_with(ARMED, k_mods);
+    open_menu();
+    files_open("Import");
+    CHECK(enhance_menu_select_row("big-scale.toml"));
+    tap(0x0D);
+    CHECK(row_value("Changes") && !strcmp(s_val, "1"));
+    CHECK(!row_value("Skipped") || !strstr(s_val, "render.scale"));
+    files_quit();
+    remove(EXPORTS "/big-scale.toml");
 
     /* A shader profile: copied under a name not taken, never replacing. */
     MKDIR(PROFILES);
@@ -5748,13 +9002,1371 @@ static void test_saves(void)
     files_quit();
 
     remove(backup);
-    rmdir(EXPORTS "/save-backups");
     remove(EXPORTS "/sv.zip");
     remove(EXPORTS "/bad.zip");
+
+    /* A zip made under other console keys (pad-recording-ui R6): no longer
+     * refused. The save with a recipe file is re-signed for this build by
+     * saves-signing.toml beside the exe, the one with none is skipped, and
+     * the preview says so in plain words. */
+    {
+        static const char *const sign =
+            "format = 1\nsigning = \"resign\"\n[[signed]]\nglob = \"*/progress.bin\"\n"
+            "size = 64\ndata = [0, 40]\ndigest = 40\nkey = \"roamable\"\n";
+        /* Python: hmac.new(bytes(16), bytes((i*13+1)&255 for i in range(40)), sha1) */
+        static const unsigned char want[20] = {
+            0x25, 0xbe, 0x16, 0x65, 0x20, 0x18, 0x5d, 0x50, 0x9e, 0x0f,
+            0xe3, 0x09, 0x54, 0x91, 0x58, 0x59, 0xaf, 0xec, 0x07, 0xfd };
+        struct saves_manifest m = { 0 };
+        struct sz_writer w;
+        unsigned char data[64], *zip, meta[64];
+        char man[512], spath[512], *got = NULL;
+        size_t zl, gl = 0, ml = 0;
+        int mn;
+        for (int i = 0; i < 64; i++)
+            data[i] = (unsigned char)((i * 13 + 1) & 0xff);
+        meta[ml++] = 0xFF; meta[ml++] = 0xFE;
+        for (const char *c = "Name=Slot B"; *c; c++) {
+            meta[ml++] = (unsigned char)*c;
+            meta[ml++] = 0;
+        }
+        m.format = 1;
+        snprintf(m.kind, sizeof m.kind, "saves");
+        m.title_id = 0x4d530065;
+        snprintf(m.title, sizeof m.title, "Test Title");
+        snprintf(m.keys, sizeof m.keys, "0123abcd");
+        m.files = 3;
+        m.bytes = 64 + ml + ml;
+        mn = saves_manifest_write(&m, man, sizeof man);
+        sz_writer_init(&w);
+        sz_add_file(&w, SZ_MANIFEST, man, (size_t)mn, 0);
+        sz_add_file(&w, "hdd/UDATA/4d530065/0123456789AB/SaveMeta.xbx", meta, ml, 0);
+        sz_add_file(&w, "hdd/UDATA/4d530065/0123456789AB/progress.bin", data, 64, 0);
+        sz_add_file(&w, "hdd/UDATA/4d530065/FFFFFFFFFFFF/SaveMeta.xbx", meta, ml, 0);
+        CHECK(sz_finish(&w, &zip, &zl) == 0);
+        CHECK(fb_write_atomic(EXPORTS "/console.zip", zip, zl) == FB_OK);
+        free(zip);
+        snprintf(spath, sizeof spath, "%s/" SAVES_SIGN_FILE, recomp_exe_dir());
+        write_file(spath, sign);
+
+        start_with(ARMED, k_mods);
+        open_menu();
+        CHECK(enhance_menu_set_page("Saves"));
+        CHECK(enhance_menu_select_row("Import saves"));
+        tap(0x0D);
+        CHECK(enhance_menu_select_row("console.zip"));
+        tap(0x0D);
+        CHECK(row_value("Import and quit") != NULL);
+        CHECK(row_value("Console keys") && strstr(s_val, "1 re-signed, 1 skipped"));
+        CHECK(row_value("0123456789AB") && strstr(s_val, "re-signed (keys differed)"));
+        CHECK(row_value("FFFFFFFFFFFF") && strstr(s_val, "skipped: this game's non-roamable"));
+        CHECK(row_value("Skipped") && strstr(s_val, "runs without the skipped saves"));
+        CHECK(enhance_menu_select_row("Import and quit"));
+        tap(0x0D);
+        CHECK(status_has("Saves imported"));
+        CHECK(fb_read_file(SV_SAVE "/progress.bin", 1 << 16, &got, &gl) == FB_OK && gl == 64
+              && !memcmp(got, data, 40) && !memcmp(got + 40, want, 20)
+              && !memcmp(got + 60, data + 60, 4));
+        free(got);
+        CHECK(!fb_exists(SV_U "/4d530065/FFFFFFFFFFFF"));
+        files_quit();
+
+        /* no saves-signing.toml beside the exe: every save is skipped, so
+         * nothing is left to import and the zip is refused at the pick */
+        remove(spath);
+        start_with(ARMED, k_mods);
+        open_menu();
+        CHECK(enhance_menu_set_page("Saves"));
+        CHECK(enhance_menu_select_row("Import saves"));
+        tap(0x0D);
+        CHECK(enhance_menu_select_row("console.zip"));
+        tap(0x0D);
+        CHECK(status_has("Not imported: None of these saves can be re-signed"));
+        files_quit();
+        remove(EXPORTS "/console.zip");
+        remove(SV_SAVE "/SaveMeta.xbx");
+        while ((backup[0] = 0, fb_list_host(EXPORTS "/save-backups", sv_backup_emit, backup,
+                                            NULL) == 0 && backup[0]))
+            remove(backup);
+    }
+
+    rmdir(EXPORTS "/save-backups");
     sv_tree_remove();
     rmdir(EXPORTS);
     s_tid = 0;
     s_save_root[0] = s_save_root[1] = NULL;
+}
+
+/* ---- Recordings (pad-recording-ui R6) ------------------------------------ */
+
+/* padrec_stub.c: the session's menu side, with no pad thread. */
+void padrec_stub_set(const PadrecStatus *st);
+void padrec_stub_env(const char *key);
+void padrec_stub_reset(void);
+const char *padrec_stub_meta_name(void);
+
+#define RECS "config/recordings"
+
+static void recs_clear(void)
+{
+    struct enhance_padrec_file f[ENHANCE_PADREC_FILES];
+    int n = enhance_padrec_list(f, ENHANCE_PADREC_FILES);
+    char path[512];
+    for (int i = 0; i < n; i++) {
+        snprintf(path, sizeof path, RECS "/%s", f[i].name);
+        remove(path);
+    }
+    rmdir(RECS);
+}
+
+static int pr_state(void)
+{
+    PadrecStatus st;
+    padrec_status(&st);
+    return st.state;
+}
+
+static char s_toast[160];
+
+static void toast_seen(const char *line)
+{
+    snprintf(s_toast, sizeof s_toast, "%s", line);
+}
+
+static void test_padrec_page(void)
+{
+    struct enhance_padrec_file f[4];
+    char first[128], row[160];
+    PadrecStatus st;
+
+    padrec_stub_reset();
+    recs_clear();
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    CHECK(row_value("State") && !strcmp(s_val, "Idle"));
+    CHECK(row_value("No recordings yet") != NULL);
+    CHECK(row_value("Record") && !strcmp(s_val, "as the menu closes"));
+    CHECK(row_value("Start point") && !strcmp(s_val, "none"));
+    CHECK(row_value("Start") && !strcmp(s_val, "menu_close"));
+    CHECK(row_value("Clock") && !strcmp(s_val, "auto"));
+    CHECK(row_value("Strip") && !strcmp(s_val, "auto"));
+    CHECK(row_value("Play again") == NULL && row_value("Stop") == NULL);
+
+    /* The start point, typed into the row, goes into the record. */
+    CHECK(enhance_menu_select_row("Start point"));
+    tap(0x0D);
+    CHECK(xbox_InputTextActive());
+    type_text("2-1 start");
+    tap(0x0D);
+    CHECK(!xbox_InputTextActive());
+    CHECK(row_value("Start point") && !strcmp(s_val, "2-1 start"));
+    CHECK(status_has("2-1 start"));
+
+    /* Record, armed: the file is made now, the steps wait for the close. */
+    CHECK(enhance_menu_select_row("Record"));
+    tap(0x0D);
+    CHECK(status_has("Records from when the menu closes"));
+    CHECK(pr_state() == PADREC_ARMED_REC);
+    CHECK(row_value("State") && strstr(s_val, "Records when the menu closes"));
+    CHECK(row_value("Stop recording") != NULL);
+    CHECK(enhance_padrec_list(f, 4) == 1);
+    CHECK(!strncmp(f[0].name, "pad-", 4) && strstr(f[0].name, ".pad"));
+    snprintf(first, sizeof first, "%s", f[0].name);
+    /* The header gets the stem, as the strip and the "playing" row show it. */
+    CHECK(!strncmp(padrec_stub_meta_name(), first, strlen(first) - 4)
+          && padrec_stub_meta_name()[strlen(first) - 4] == 0);
+    /* A opens the file's page; a play, rename, export or delete of the
+     * file being written waits for its stop. */
+    CHECK(row_value(first) != NULL);
+    CHECK(enhance_menu_select_row(first));
+    tap(0x0D);
+    CHECK(row_value("Play") != NULL && row_value("Rename") != NULL);
+    CHECK(enhance_menu_select_row("Play"));
+    tap(0x0D);
+    CHECK(status_has("Stop the record first"));
+    CHECK(enhance_menu_select_row("Rename"));
+    tap(0x0D);
+    CHECK(status_has("Stop the record first"));
+    CHECK(!xbox_InputTextActive());
+    CHECK(enhance_menu_select_row("Export"));
+    tap(0x0D);
+    CHECK(status_has("Stop the record first"));
+    CHECK(enhance_menu_select_row("Delete"));
+    tap(0x0D);
+    CHECK(status_has("Stop the record first"));
+    CHECK(row_value("Yes, delete it") == NULL);
+    CHECK(pr_state() == PADREC_ARMED_REC);
+    tap(0x08);                                    /* B: back to the list */
+    CHECK(row_value("Rename") == NULL && row_value(first) != NULL);
+
+    /* The close starts it; the shortcuts were dropped while open. */
+    tap(VK_F5);
+    CHECK(pr_state() == PADREC_ARMED_REC);
+    open_menu();
+    CHECK(!enhance_menu_is_open());
+    CHECK(pr_state() == PADREC_REC);
+
+    /* F1 with the menu closed: the record ends (a toggle). */
+    tap(VK_F1);
+    CHECK(pr_state() == PADREC_STOPPED);
+
+    /* Play on the file's page, armed; Stop ends it. */
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    CHECK(row_value(first) && strcmp(s_val, "playing"));
+    CHECK(enhance_menu_select_row(first));
+    tap(0x0D);
+    CHECK(row_value("Play") && !strcmp(s_val, "as the menu closes"));
+    CHECK(enhance_menu_select_row("Play"));
+    tap(0x0D);
+    CHECK(status_has("Plays when the menu closes"));
+    CHECK(pr_state() == PADREC_ARMED_PLAY);
+    CHECK(row_value("Play") && !strcmp(s_val, "playing"));
+    tap(0x08);
+    CHECK(row_value(first) && !strcmp(s_val, "playing"));
+    CHECK(row_value("Record") != NULL);
+    CHECK(enhance_menu_select_row("Record"));
+    tap(0x0D);
+    CHECK(status_has("Stop the playback first"));
+    CHECK(row_value("Stop") != NULL);
+    CHECK(enhance_menu_select_row("Stop"));
+    tap(0x0D);
+    CHECK(pr_state() == PADREC_STOPPED);
+    CHECK(row_value("Play again") != NULL);
+    CHECK(enhance_menu_select_row("Play again"));
+    tap(0x0D);
+    CHECK(pr_state() == PADREC_ARMED_PLAY);
+    open_menu();
+    CHECK(pr_state() == PADREC_PLAY);
+
+    /* The counts as the file has them, and a warning. */
+    padrec_status(&st);
+    st.count = 120;
+    st.total = 300;
+    st.step = 2;
+    st.nsteps = 5;
+    snprintf(st.warn, sizeof st.warn, "late anchor");
+    padrec_stub_set(&st);
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    CHECK(row_value("Count") && !strcmp(s_val, "g120 of g300"));
+    CHECK(row_value("Step") && !strcmp(s_val, "2 of 5"));
+    CHECK(row_value("Warning") && !strcmp(s_val, "late anchor"));
+    open_menu();
+
+    /* F2 with the menu closed plays the last file now, not armed. */
+    padrec_stop();
+    tap(VK_F2);
+    CHECK(pr_state() == PADREC_PLAY);
+
+    /* The shortcuts keep the page's guards: F1 over a playback and F2
+     * over a record are refused with the page's text, never a silent
+     * replace or a play of the partial file. */
+    s_toast[0] = 0;
+    nv2a_overlay_toast_hook_for_test(toast_seen, NULL);
+    tap(VK_F1);
+    nv2a_overlay_poll(1);
+    CHECK(pr_state() == PADREC_PLAY);
+    CHECK(strstr(s_toast, "Record: Stop the playback first") != NULL);
+    padrec_stop();
+    tap(VK_F1);
+    CHECK(pr_state() == PADREC_REC);
+    s_toast[0] = 0;
+    tap(VK_F2);
+    nv2a_overlay_poll(1);
+    CHECK(pr_state() == PADREC_REC);
+    CHECK(strstr(s_toast, "Play: Stop the record first") != NULL);
+    nv2a_overlay_toast_hook_for_test(NULL, NULL);
+    tap(VK_F1);
+    CHECK(pr_state() != PADREC_REC);
+    padrec_stop();
+
+    /* An env key drives the pad: the page only reads. */
+    padrec_stub_env("RECOMP_PAD_SCRIPT");
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    CHECK(row_value("Driven by") && !strcmp(s_val, "RECOMP_PAD_SCRIPT"));
+    CHECK(enhance_menu_select_row("Record"));
+    tap(0x0D);
+    CHECK(status_has("Read only"));
+    CHECK(pr_state() == PADREC_STOPPED);
+    /* The file's page still opens, for its header and an export. */
+    snprintf(row, sizeof row, "%s", first);
+    CHECK(enhance_menu_select_row(row));
+    tap(0x0D);
+    CHECK(row_value("Play") != NULL);
+    CHECK(enhance_menu_select_row("Play"));
+    tap(0x0D);
+    CHECK(status_has("Read only"));
+    CHECK(enhance_menu_select_row("Delete"));
+    tap(0x0D);
+    CHECK(status_has("Read only"));
+    CHECK(row_value("Yes, delete it") == NULL);
+    CHECK(pr_state() == PADREC_STOPPED);
+    open_menu();
+    padrec_stub_env(NULL);
+
+    /* padrec.start = "now": the page starts at once. */
+    start_with(ARMED "[padrec]\nstart = \"now\"\n", k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    CHECK(row_value("Record") && !strcmp(s_val, "now"));
+    CHECK(row_value("Start") && !strcmp(s_val, "now"));
+    CHECK(enhance_menu_select_row(first));
+    tap(0x0D);
+    CHECK(row_value("Play") && !strcmp(s_val, "now"));
+    CHECK(enhance_menu_select_row("Play"));
+    tap(0x0D);
+    CHECK(pr_state() == PADREC_PLAY);
+    CHECK(status_has("Playing"));
+    open_menu();
+
+    padrec_stub_reset();
+    recs_clear();
+    remove("config/config.toml");
+}
+
+/* A recording's time in the list, -1 when it is not there. */
+static int64_t recs_mtime(const char *name)
+{
+    struct enhance_padrec_file f[ENHANCE_PADREC_FILES];
+    int n = enhance_padrec_list(f, ENHANCE_PADREC_FILES);
+    for (int i = 0; i < n; i++)
+        if (!strcmp(f[i].name, name))
+            return f[i].mtime;
+    return -1;
+}
+
+int padrec_stub_chain(int i, const char **path, int *trusted, unsigned *flags,
+                      const char **rec);
+
+/* Setups and chains (pad-recording-ui R6, tasks 3.2-3.3): the Setup pick
+ * (shipped ones first, then the player's kind = "setup" files), Play as a
+ * chain, "Play setup, then record", the actions' confirm and the requires
+ * row. The session side is padrec_stub's; tests/pad_session plays them. */
+static void test_padrec_setups(void)
+{
+    static const char hdr[] = "# xbr-export: pad 1\n# xbr-pad: title_id = \"4d530065\"\n"
+                              "# xbr-pad: origin = \"session\"\n# xbr-pad: clock = \"poll\"\n";
+    char dir[1024], shipped[1100], head[160], times[160];
+    const char *path, *rec;
+    int trusted;
+    unsigned flags;
+    PadrecStatus st;
+
+    padrec_stub_reset();
+    recs_clear();
+    s_tid = 0x4d530065;
+    snprintf(dir, sizeof dir, "%s/pad-setups", recomp_exe_dir());
+    MKDIR(dir);
+    snprintf(shipped, sizeof shipped, "%s/stage.pad", dir);
+    {
+        char t[512];
+        snprintf(t, sizeof t, "%s# xbr-pad: kind = \"setup\"\n"
+                              "# xbr-pad: requires = [\"mods.test_need.enable\"]\n"
+                              "g0:!test.open\ng5:@end\n", hdr);
+        write_file(shipped, t);
+    }
+    MKDIR("config");
+    MKDIR(RECS);
+    {
+        char t[512];
+        snprintf(t, sizeof t, "%s# xbr-pad: kind = \"setup\"\ng0:!mine.act\ng3:@end\n", hdr);
+        write_file(RECS "/mine.pad", t);
+        snprintf(t, sizeof t, "%sg1:a\ng2:!run.act\ng3:!mine.act\ng9:@end\n", hdr);
+        write_file(RECS "/run.pad", t);
+    }
+
+    start_with(ARMED, k_mods);
+    nv2a_overlay_set_game("BLiNX 2");
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    CHECK(row_value("Setup") && !strcmp(s_val, "none"));
+    CHECK(row_value("Play setup, then record") == NULL);
+
+    /* Shipped first. */
+    CHECK(enhance_menu_select_row("Setup"));
+    tap(0x0D);
+    CHECK(row_value("Setup") && !strcmp(s_val, "stage.pad"));
+    CHECK(row_value("Play setup, then record") != NULL);
+
+    /* Its requires is off: refused and named. The key is no installed
+     * mod's switch, so the page offers no Turn on and never writes it,
+     * since the file may be someone else's (review 1, F1). */
+    CHECK(enhance_menu_select_row("Play setup, then record"));
+    tap(0x0D);
+    CHECK(status_has("mods.test_need.enable"));
+    CHECK(padrec_stub_chain(0, NULL, NULL, NULL, NULL) == 0);
+    CHECK(pr_state() == PADREC_IDLE);
+    CHECK(row_value("Turn on") == NULL);
+    CHECK(row_value("Needs") && !strcmp(s_val, "mods.test_need.enable"));
+    CHECK(!enhance_menu_select_row("Needs"));
+    {
+        char why[160];
+        const char *f;
+        CHECK(!enhance_padrec_require_turnable("mods.test_need.enable"));
+        CHECK(!enhance_padrec_require_turnable("debug.unsafe"));
+        CHECK(enhance_padrec_require_turnable("mods.testmod"));
+        CHECK(enhance_padrec_require_on("debug.unsafe", why, sizeof why) == -1);
+        CHECK(strstr(why, "not a mod's switch") != NULL);
+        CHECK(enhance_padrec_require_on("mods.test_need.enable", why, sizeof why) == -1);
+        f = read_file("config/config.toml");
+        CHECK(!f || (!strstr(f, "unsafe") && !strstr(f, "test_need")));
+        CHECK(enhance_cfg_bool("mods.test_need.enable", 0) == 0);
+    }
+    /* The rest plays it with that requires gone. */
+    {
+        char t[512];
+        snprintf(t, sizeof t, "%s# xbr-pad: kind = \"setup\"\ng0:!test.open\ng5:@end\n", hdr);
+        write_file(shipped, t);
+    }
+
+    /* A shipped setup's actions fire unasked; the record waits at its end. */
+    CHECK(enhance_menu_select_row("Play setup, then record"));
+    tap(0x0D);
+    CHECK(status_has("then records"));
+    CHECK(padrec_stub_chain(0, &path, &trusted, &flags, &rec) == 1);
+    CHECK(!strcmp(path, shipped) && trusted == 1 && (flags & PADREC_ARMED));
+    CHECK(strstr(rec, "recordings") && strstr(rec, ".pad"));
+    CHECK(fb_exists(rec));
+    CHECK(pr_state() == PADREC_ARMED_PLAY);
+    padrec_stop();
+
+    /* The player's setup next, then none again. */
+    CHECK(enhance_menu_select_row("Setup"));
+    tap(0x0D);
+    CHECK(row_value("Setup") && !strcmp(s_val, "mine.pad"));
+
+    /* Play on run.pad: the setup, then it. Their actions are asked
+     * first, the focus on No; B and No play nothing. */
+    CHECK(enhance_menu_select_row("run.pad"));
+    tap(0x0D);
+    CHECK(row_value("Actions") && !strcmp(s_val, "run.act, mine.act"));
+    CHECK(row_value("Setup") && !strcmp(s_val, "mine.pad"));
+    CHECK(enhance_menu_select_row("Play"));
+    tap(0x0D);
+    CHECK(row_value("Yes, play it") != NULL && row_value("Rename") == NULL);
+    CHECK(row_value("Actions") && !strcmp(s_val, "mine.act, run.act"));
+    tap(0x0D);                                    /* No */
+    CHECK(status_has("Not played"));
+    CHECK(row_value("Rename") != NULL);
+    CHECK(pr_state() == PADREC_STOPPED);
+    CHECK(enhance_menu_select_row("Play"));
+    tap(0x0D);
+    tap(0x08);
+    CHECK(status_has("Not played") && row_value("Rename") != NULL);
+    CHECK(enhance_menu_select_row("Play"));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("Yes, play it"));
+    tap(0x0D);
+    CHECK(status_has("Plays when the menu closes"));
+    CHECK(padrec_stub_chain(0, &path, &trusted, &flags, &rec) == 2);
+    CHECK(strstr(path, "mine.pad") && trusted == 1 && !rec[0]);
+    CHECK(padrec_stub_chain(1, &path, &trusted, NULL, NULL) == 2);
+    CHECK(strstr(path, "run.pad") && trusted == 1);
+    padrec_status(&st);
+    CHECK(st.segs == 2);
+    padrec_stop();
+
+    /* The player's setup's page: its kind in Info. */
+    tap(0x08);
+    CHECK(enhance_menu_select_row("mine.pad"));
+    tap(0x0D);
+    CHECK(row_value("Kind") && !strcmp(s_val, "setup"));
+    tap(0x08);
+
+    /* none again; Play is then the file alone, untrusted with no actions
+     * asked: a file with none plays at once. */
+    CHECK(enhance_menu_select_row("Setup"));
+    tap(0x0D);
+    CHECK(row_value("Setup") && !strcmp(s_val, "none"));
+    CHECK(row_value("Play setup, then record") == NULL);
+    open_menu();
+
+    /* The strip names the chain's place (R4). */
+    memset(&st, 0, sizeof st);
+    st.state = PADREC_PLAY;
+    st.seg = 2;
+    st.segs = 2;
+    st.nsteps = 3;
+    snprintf(st.name, sizeof st.name, "run");
+    enhance_padrec_strip_text(&st, head, sizeof head, times, sizeof times);
+    CHECK(strstr(head, "2/2 run") != NULL);
+    st.segs = 1;
+    enhance_padrec_strip_text(&st, head, sizeof head, times, sizeof times);
+    CHECK(strstr(head, "/") == NULL && strstr(head, "run"));
+
+    padrec_stub_reset();
+    recs_clear();
+    remove(shipped);
+    rmdir(dir);
+}
+
+/* A requires key that is a mod's switch goes through the mod layer: the
+ * enable setting's "off"/"on" choice counts (enhance_cfg_bool alone would
+ * refuse it as not a bool), Turn on writes its literal and switches it live
+ * when the mod can, and a mod that only switches at the next start stays
+ * unmet until then, since its actions would be refused at their step. */
+static int rm_init(const struct xbox_mod_api *api)
+{
+    (void)api;
+    return 0;
+}
+static const struct xbox_mod_setting k_rm_set[] = {
+    { "enable", "rmod.enable", NULL, NULL, "Restart mod", NULL, NULL,
+      XBOX_SET_ENUM, ENHANCE_LIVE, XBOX_SET_ENABLE, 0, 0, 0, 0, k_dm_offon },
+};
+static const struct xbox_mod_desc k_rm_desc = {
+    XBOX_MOD_DESC_VERSION, sizeof(struct xbox_mod_desc),
+    "Restart mod", NULL, NULL, NULL, k_rm_set, 1, NULL, 0
+};
+static const struct xbox_mod k_rm = { "rmod", rm_init, NULL, &k_rm_desc };
+static const struct xbox_mod *const k_rqmods[] = { &k_dm, &k_rm, NULL };
+
+/* The Setup row on stage.pad: the choice outlives a restart of the menu. */
+static void pick_stage_setup(void)
+{
+    CHECK(enhance_menu_select_row("Setup"));
+    for (int k = 0; k < 4 && row_value("Setup") && strcmp(s_val, "stage.pad"); k++)
+        tap(0x0D);
+    CHECK(row_value("Setup") && !strcmp(s_val, "stage.pad"));
+}
+
+static void test_padrec_requires_mod(void)
+{
+    static const char hdr[] = "# xbr-export: pad 1\n# xbr-pad: title_id = \"4d530065\"\n"
+                              "# xbr-pad: origin = \"session\"\n# xbr-pad: clock = \"poll\"\n"
+                              "# xbr-pad: kind = \"setup\"\n";
+    char dir[1024], shipped[1100], t[512];
+    const char *f;
+
+    padrec_stub_reset();
+    recs_clear();
+    s_tid = 0x4d530065;
+    snprintf(dir, sizeof dir, "%s/pad-setups", recomp_exe_dir());
+    MKDIR(dir);
+    snprintf(shipped, sizeof shipped, "%s/stage.pad", dir);
+    snprintf(t, sizeof t, "%s# xbr-pad: requires = [\"dmod.enabled\"]\ng0:!test.open\ng5:@end\n",
+             hdr);
+    write_file(shipped, t);
+    MKDIR("config");
+    MKDIR(RECS);
+
+    /* Already on in the file as the choice text: met. */
+    start_with(ARMED "[dmod]\nenabled = \"on\"\n", k_rqmods);
+    nv2a_overlay_set_game("BLiNX 2");
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    pick_stage_setup();
+    CHECK(enhance_menu_select_row("Play setup, then record"));
+    tap(0x0D);
+    CHECK(status_has("then records"));
+    CHECK(padrec_stub_chain(0, NULL, NULL, NULL, NULL) == 1);
+    padrec_stop();
+    open_menu();
+
+    /* Off: Turn on switches it live and writes "on". */
+    padrec_stub_reset();
+    start_with(ARMED, k_rqmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    pick_stage_setup();
+    CHECK(enhance_menu_select_row("Play setup, then record"));
+    tap(0x0D);
+    CHECK(row_value("Turn on") && !strcmp(s_val, "dmod.enabled"));
+    CHECK(enhance_menu_select_row("Turn on"));
+    tap(0x0D);
+    CHECK(status_has("is on: Play again"));
+    xbox_mod_frame();
+    CHECK(xbox_mod_enabled(0) && xbox_mod_state(0) == XBOX_MOD_ON);
+    f = read_file("config/config.toml");
+    CHECK(f && strstr(f, "[dmod]\nenabled = \"on\"") != NULL);
+    CHECK(enhance_menu_select_row("Play setup, then record"));
+    tap(0x0D);
+    CHECK(status_has("then records"));
+    CHECK(padrec_stub_chain(0, NULL, NULL, NULL, NULL) == 1);
+    padrec_stop();
+    open_menu();
+
+    /* A mod with no live switch: on at the next start, unmet until then. */
+    snprintf(t, sizeof t, "%s# xbr-pad: requires = [\"rmod.enable\"]\ng0:!test.open\ng5:@end\n",
+             hdr);
+    write_file(shipped, t);
+    padrec_stub_reset();
+    start_with(ARMED, k_rqmods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    pick_stage_setup();
+    CHECK(enhance_menu_select_row("Play setup, then record"));
+    tap(0x0D);
+    CHECK(row_value("Turn on") && !strcmp(s_val, "rmod.enable"));
+    CHECK(enhance_menu_select_row("Turn on"));
+    tap(0x0D);
+    CHECK(status_has("at the next start"));
+    CHECK(xbox_mod_state(1) == XBOX_MOD_RESTART);
+    CHECK(enhance_menu_select_row("Play setup, then record"));
+    tap(0x0D);
+    CHECK(status_has("rmod.enable"));
+    CHECK(padrec_stub_chain(0, NULL, NULL, NULL, NULL) == 0);
+    open_menu();
+
+    padrec_stub_reset();
+    recs_clear();
+    remove(shipped);
+    rmdir(dir);
+}
+
+/* Import, Info, rename, export and delete (pad-recording-ui R5, R6): a
+ * recording made on another host, CRLF and all, with the game's title. */
+static void test_padrec_files(void)
+{
+    static const char run[] = "# xbr-export: pad 1\r\n# xbr-pad: title = \"BLiNX 2\"\r\n"
+                              "# xbr-pad: title_id = \"4d530065\"\r\n"
+                              "# xbr-pad: origin = \"session\"\r\n"
+                              "# xbr-pad: name = \"run\"\r\n# xbr-pad: clock = \"flip\"\r\n"
+                              "# xbr-pad: length = 61\r\n# xbr-pad: host_os = \"macos\"\r\n"
+                              "f10:a:5\r\nf40:@open:menu.xpr\r\nf45:b:2\r\nf60:@end\r\n";
+    char kept[sizeof run + 64];
+    const char *f, *steps = strstr(run, "f10:a:5");
+    char why[160];
+    int64_t week = (int64_t)time(NULL) - 7 * 86400;
+    PadrecStatus st;
+    FILE *big;
+
+    padrec_stub_reset();
+    recs_clear();
+    s_tid = 0x4d530065;
+    MKDIR(EXPORTS);
+    write_file(EXPORTS "/other.pad", "# xbr-export: pad 1\n# xbr-pad: title = \"BLiNX\"\n"
+                                     "# xbr-pad: title_id = \"4d530018\"\nf10:a\n");
+    write_file(EXPORTS "/run.pad", run);
+    big = fopen(EXPORTS "/big.pad", "wb");
+    CHECK(big != NULL);
+    if (big) {
+        fseek(big, (5L << 20) - 1, SEEK_SET);
+        fputc('\n', big);
+        fclose(big);
+    }
+    write_file(EXPORTS "/notes.toml", "a = 1\n");
+
+    start_with(ARMED, k_mods);
+    nv2a_overlay_set_game("BLiNX 2");             /* the start resets it */
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    CHECK(enhance_menu_select_row("Import"));
+    tap(0x0D);
+    /* Recordings only, from Exports. */
+    CHECK(row_value("run.pad") != NULL && row_value("notes.toml") == NULL);
+    CHECK(enhance_menu_select_row("other.pad"));
+    tap(0x0D);
+    CHECK(status_has("a recording of BLiNX (4d530018), not of BLiNX 2 (4d530065)"));
+    CHECK(enhance_menu_select_row("big.pad"));
+    tap(0x0D);
+    CHECK(status_has("over 4 MB: not imported"));
+    /* The preview: its Info, then Import. */
+    CHECK(enhance_menu_select_row("run.pad"));
+    tap(0x0D);
+    CHECK(row_value("File") && !strcmp(s_val, "run.pad"));
+    CHECK(row_value("Game") && !strcmp(s_val, "BLiNX 2 (4d530065)"));
+    CHECK(row_value("Another game") == NULL);
+    CHECK(row_value("Made on") && !strcmp(s_val, "macos"));
+    CHECK(row_value("Length") && !strcmp(s_val, "61 flips"));
+    CHECK(row_value("Anchors") && !strcmp(s_val, "1"));
+    CHECK(enhance_menu_select_row("Import"));
+    tap(0x0D);
+    CHECK(status_has("Imported as run.pad"));
+    CHECK(!strcmp(read_file(RECS "/run.pad"), run));    /* byte for byte */
+    CHECK(row_value("run.pad") != NULL && row_value("Record") != NULL);
+    /* Again: a new name, nothing replaced. */
+    CHECK(enhance_menu_select_row("Import"));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("run.pad"));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("Import"));
+    tap(0x0D);
+    CHECK(status_has("Imported as run-2.pad"));
+
+    /* The file's page: its header as Info. */
+    CHECK(enhance_menu_select_row("run.pad"));
+    tap(0x0D);
+    CHECK(row_value("Game") && strstr(s_val, "4d530065"));
+    CHECK(row_value("Origin") && !strcmp(s_val, "recorded in the game"));
+    CHECK(row_value("Steps") != NULL && row_value("Cannot be played") == NULL);
+    CHECK(enhance_menu_row_help(row_index("Play"))[0] && !strstr(
+              enhance_menu_row_help(row_index("Play")), "not of"));
+
+    /* A week-old recording, played once: a rename keeps its date, and
+     * Play again follows it to its new name. */
+    {
+#ifdef _WIN32
+        struct _utimbuf u = { (time_t)week, (time_t)week };
+        CHECK(_utime(RECS "/run.pad", &u) == 0);
+#else
+        struct utimbuf u = { (time_t)week, (time_t)week };
+        CHECK(utime(RECS "/run.pad", &u) == 0);
+#endif
+    }
+    CHECK(enhance_padrec_play_file("run.pad", 0, why, sizeof why) == 0);
+    padrec_stop();
+
+    /* Rename: a refused name keeps the field; the header's name follows. */
+    CHECK(enhance_menu_select_row("Rename"));
+    tap(0x0D);
+    CHECK(xbox_InputTextActive());
+    name_type("CON");
+    CHECK(xbox_InputTextActive());
+    CHECK(enhance_menu_status()[0] != 0);
+    name_type("run-2");
+    CHECK(xbox_InputTextActive());
+    CHECK(status_has("run-2.pad is taken"));
+    name_type("first run");
+    CHECK(!xbox_InputTextActive());
+    CHECK(status_has("Renamed to first run.pad"));
+    CHECK(!fb_exists(RECS "/run.pad"));
+    f = read_file(RECS "/first run.pad");
+    CHECK(strstr(f, "# xbr-pad: name = \"first run\"") != NULL);
+    CHECK(strstr(f, "\"run\"") == NULL);
+    CHECK(strstr(f, steps) != NULL);                     /* the steps, CRLF kept */
+    snprintf(kept, sizeof kept, "%s", f);
+    CHECK(row_value("Rename") != NULL);                  /* still on its page */
+    CHECK(recs_mtime("first run.pad") == week);          /* not today's */
+    CHECK(enhance_padrec_again(0, why, sizeof why) == 0);
+    padrec_status(&st);
+    CHECK(!strcmp(st.name, "first run"));
+    padrec_stop();
+
+    /* Export: its own name, the bytes as they are. */
+    CHECK(enhance_menu_select_row("Export"));
+    tap(0x0D);
+    CHECK(row_value("Export here as") && !strcmp(s_val, "first run.pad"));
+    CHECK(enhance_menu_select_row("Export here as"));
+    tap(0x0D);
+    tap(0x0D);
+    CHECK(status_has("Exported to ") && status_has("first run.pad"));
+    CHECK(!strcmp(read_file(EXPORTS "/first run.pad"), kept));
+    tap(0x08);                                    /* Exports, then the roots */
+    tap(0x08);
+    CHECK(row_value("Rename") != NULL);
+
+    /* Delete asks first, the focus on No: A at once keeps it. */
+    CHECK(enhance_menu_select_row("Delete"));
+    tap(0x0D);
+    CHECK(row_value("Yes, delete it") != NULL && row_value("Rename") == NULL);
+    tap(0x0D);
+    CHECK(status_has("Not deleted"));
+    CHECK(fb_exists(RECS "/first run.pad"));
+    CHECK(row_value("Rename") != NULL);
+    CHECK(enhance_menu_select_row("Delete"));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("Yes, delete it"));
+    tap(0x0D);
+    CHECK(status_has("Deleted first run.pad"));
+    CHECK(!fb_exists(RECS "/first run.pad"));
+    CHECK(row_value("Record") != NULL && row_value("first run.pad") == NULL);
+    why[0] = 0;
+    CHECK(enhance_padrec_again(0, why, sizeof why) < 0 && strstr(why, "nothing played"));
+
+    /* Copied in by hand, past the import: another game's file and one
+     * recorded from boot show, with Play dimmed and refused. */
+    write_file(RECS "/other.pad", "# xbr-export: pad 1\n# xbr-pad: title = \"BLiNX\"\n"
+                                  "# xbr-pad: title_id = \"4d530018\"\n"
+                                  "# xbr-pad: origin = \"session\"\nf10:a\nf20:@end\n");
+    write_file(RECS "/boot.pad", "f10:a\nf20:@end\n");
+    padrec_stub_set(&(PadrecStatus){ .serial = 9, .state = PADREC_STOPPED });
+    CHECK(enhance_menu_select_row("other.pad"));
+    tap(0x0D);
+    CHECK(row_value("Another game") != NULL);
+    CHECK(strstr(enhance_menu_row_help(row_index("Play")),
+                 "a recording of BLiNX (4d530018), not of BLiNX 2 (4d530065)") != NULL);
+    CHECK(enhance_menu_select_row("Play"));
+    tap(0x0D);
+    CHECK(status_has("Play: a recording of BLiNX"));
+    CHECK(pr_state() == PADREC_STOPPED);
+    /* The shortcut and Play again reach padrec_play, which checks the
+     * title too (tests/pad_session). */
+    tap(0x08);
+    CHECK(enhance_menu_select_row("boot.pad"));
+    tap(0x0D);
+    CHECK(strstr(enhance_menu_row_help(row_index("Play")), "Recorded from boot") != NULL);
+    CHECK(enhance_menu_select_row("Play"));
+    tap(0x0D);
+    CHECK(status_has("Play: Recorded from boot"));
+    tap(0x08);
+    remove(RECS "/other.pad");
+    remove(RECS "/boot.pad");
+    padrec_stub_set(&(PadrecStatus){ .serial = 10, .state = PADREC_STOPPED });
+
+    /* An env key: no import, rename or delete; Info and Export stay. */
+    padrec_stub_env("RECOMP_PAD_SCRIPT");
+    CHECK(enhance_menu_select_row("Import"));
+    tap(0x0D);
+    CHECK(status_has("Read only"));
+    CHECK(row_value("Export here as") == NULL);
+    CHECK(enhance_menu_select_row("run-2.pad"));
+    tap(0x0D);
+    CHECK(row_value("Steps") != NULL);
+    CHECK(enhance_menu_select_row("Rename"));
+    tap(0x0D);
+    CHECK(status_has("Read only") && !xbox_InputTextActive());
+    CHECK(enhance_menu_select_row("Export"));
+    tap(0x0D);
+    CHECK(row_value("Export here as") != NULL);
+    files_quit();
+    padrec_stub_env(NULL);
+
+    padrec_stub_reset();
+    recs_clear();
+    remove(EXPORTS "/other.pad");
+    remove(EXPORTS "/run.pad");
+    remove(EXPORTS "/big.pad");
+    remove(EXPORTS "/notes.toml");
+    remove(EXPORTS "/first run.pad");
+    rmdir(EXPORTS);
+    remove("config/config.toml");
+    nv2a_overlay_set_game(NULL);
+    s_tid = 0;
+}
+
+/* A bug report from a recording's page, then imported on another machine:
+ * the recordings copied in first, then the saves through the Saves
+ * preview (pad-recording-ui R6). */
+static int rp_emit(void *ctx, const struct fb_entry *e)
+{
+    char *out = ctx;
+    if (!e->is_dir && strstr(e->name, "-report-") && strstr(e->name, ".zip"))
+        snprintf(out, 160, "%s", e->name);
+    return 0;
+}
+
+/* A report zip by hand: the chain's files under pad/, no saves. */
+static void rp_write(const char *path, const char *pad_name, const char *pad)
+{
+    struct report_manifest *m = calloc(1, sizeof *m);
+    struct sz_writer w;
+    unsigned char *zip;
+    char man[2048];
+    size_t zl;
+    int mn;
+    CHECK(m != NULL);
+    if (!m)
+        return;
+    m->s.format = 1;
+    snprintf(m->s.kind, sizeof m->s.kind, "report");
+    m->s.title_id = 0x4d530065;
+    snprintf(m->s.title, sizeof m->s.title, "Test Title");
+    snprintf(m->s.keys, sizeof m->s.keys, "zero");
+    snprintf(m->game, sizeof m->game, "test-title");
+    snprintf(m->host_os, sizeof m->host_os, "linux");
+    m->nchain = 1;
+    snprintf(m->chain[0], sizeof m->chain[0], "%s", pad_name);
+    mn = report_manifest_write(m, man, sizeof man);
+    CHECK(mn > 0);
+    sz_writer_init(&w);
+    sz_add_file(&w, SZ_REPORT, man, (size_t)mn, 0);
+    sz_add_dir(&w, "pad/", 0);
+    sz_add_file(&w, pad_name, pad, strlen(pad), 0);
+    CHECK(sz_finish(&w, &zip, &zl) == 0);
+    CHECK(fb_write_atomic(path, zip, zl) == FB_OK);
+    free(zip);
+    free(m);
+}
+
+static void test_padrec_report(void)
+{
+    static const char run[] = "# xbr-export: pad 1\n# xbr-pad: title = \"BLiNX 2\"\n"
+                              "# xbr-pad: title_id = \"4d530065\"\n"
+                              "# xbr-pad: origin = \"session\"\n"
+                              "# xbr-pad: name = \"run\"\nf10:a:5\nf60:@end\n";
+    char zipname[160] = "", path[256], backup[160] = "", err[SZ_ERR_MAX];
+    struct report_manifest *m = calloc(1, sizeof *m);
+    struct sz_archive a = { 0 };
+    char *zip = NULL;
+    size_t zl = 0;
+    int trees = 0;
+
+    CHECK(m != NULL);
+    if (!m)
+        return;
+    padrec_stub_reset();
+    recs_clear();
+    s_tid = 0x4d530065;
+    s_save_root[0] = SV_U;
+    s_save_root[1] = SV_T;
+    MKDIR(EXPORTS);
+    sv_tree("first");
+    MKDIR(RECS);
+    write_file(RECS "/run.pad", run);
+
+    /* The note, then the export: the recording and the saves in one zip. */
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    CHECK(enhance_menu_select_row("run.pad"));
+    tap(0x0D);
+    CHECK(row_value("Report note") && !strcmp(s_val, "none"));
+    CHECK(enhance_menu_select_row("Report note"));
+    tap(0x0D);
+    name_type("falls through the floor");
+    CHECK(status_has("The report says"));
+    CHECK(row_value("Report note") && !strcmp(s_val, "falls through the floor"));
+    CHECK(enhance_menu_select_row("Export bug report"));
+    tap(0x0D);
+    CHECK(row_value("Export here as") && !strncmp(s_val, "test-title-report-", 18)
+          && strstr(s_val, ".zip"));
+    CHECK(enhance_menu_select_row("Export here as"));
+    tap(0x0D);
+    tap(0x0D);
+    CHECK(status_has("Exported to "));
+    files_quit();
+    CHECK(fb_list_host(EXPORTS, rp_emit, zipname, NULL) == 0 && zipname[0]);
+    snprintf(path, sizeof path, EXPORTS "/%s", zipname);
+    CHECK(fb_read_file(path, SZ_MAX_ZIP, &zip, &zl) == FB_OK);
+    CHECK(sz_read(zip, zl, &a, err, sizeof err) == 0);
+    CHECK(report_zip_check(&a, 0x4d530065, m, &trees, err, sizeof err) == 0);
+    CHECK(m->nchain == 1 && !strcmp(m->chain[0], "pad/1-run.pad"));
+    CHECK(!strcmp(m->note, "falls through the floor"));
+    CHECK(m->host_os[0] && !strcmp(m->game, "test-title"));
+    CHECK(trees & SAVES_TREE_UDATA);
+    {
+        const struct sz_entry *e = sz_find(&a, "pad/1-run.pad");
+        CHECK(e && e->size == strlen(run) && !memcmp(e->data, run, e->size));
+    }
+    sz_archive_free(&a);
+    free(zip);
+
+    /* Another machine: no recording, other saves. */
+    recs_clear();
+    write_file(SV_SAVE "/progress.bin", "second");
+    rp_write(EXPORTS "/bad.zip", "pad/1-other.pad",
+             "# xbr-export: pad 1\n# xbr-pad: title = \"BLiNX\"\n"
+             "# xbr-pad: title_id = \"4d530018\"\nf10:a\n");
+    rp_write(EXPORTS "/nosaves.zip", "pad/1-solo.pad", run);
+    start_with(ARMED, k_mods);
+    nv2a_overlay_set_game("BLiNX 2");
+    open_menu();
+    CHECK(enhance_menu_set_page("Recordings"));
+    CHECK(enhance_menu_select_row("Import"));
+    tap(0x0D);
+    CHECK(row_value(zipname) != NULL && row_value("bad.zip") != NULL);
+    /* A chain file for another game: the whole report refused. */
+    CHECK(enhance_menu_select_row("bad.zip"));
+    tap(0x0D);
+    CHECK(status_has("Not imported: other.pad: a recording of BLiNX"));
+    CHECK(!fb_exists(RECS "/other.pad"));
+    /* No saves: the recording only. */
+    CHECK(enhance_menu_select_row("nosaves.zip"));
+    tap(0x0D);
+    CHECK(row_value("Recording") && !strcmp(s_val, "solo.pad"));
+    CHECK(row_value("Saves") && strstr(s_val, "none"));
+    CHECK(enhance_menu_select_row("Import"));
+    tap(0x0D);
+    CHECK(status_has("Imported 1 recording; the report has no saves"));
+    CHECK(!strcmp(read_file(RECS "/solo.pad"), run));
+    CHECK(!strcmp(read_file(SV_SAVE "/progress.bin"), "second"));
+    /* The full one: its preview, Cancel changes nothing. */
+    CHECK(enhance_menu_select_row("Import"));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row(zipname));
+    tap(0x0D);
+    CHECK(row_value("Note") && !strcmp(s_val, "falls through the floor"));
+    CHECK(row_value("Recording") && !strcmp(s_val, "run.pad"));
+    CHECK(row_value("Saves") && strstr(s_val, "1 save,"));
+    if (s_ref_out)
+        shot("1080p-compact-report-import", 1920, 1080);
+    CHECK(enhance_menu_select_row("Cancel"));
+    tap(0x0D);
+    CHECK(!fb_exists(RECS "/run.pad"));
+    /* Import: the recording in, then the Saves page's own preview. */
+    CHECK(enhance_menu_select_row(zipname));
+    tap(0x0D);
+    CHECK(enhance_menu_select_row("Import"));
+    tap(0x0D);
+    CHECK(status_has("Imported 1 recording; now the saves"));
+    CHECK(!strcmp(read_file(RECS "/run.pad"), run));
+    CHECK(row_value("Import and quit") != NULL && row_value("Slot A") != NULL);
+    CHECK(!strcmp(read_file(SV_SAVE "/progress.bin"), "second"));
+    CHECK(enhance_menu_select_row("Import and quit"));
+    tap(0x0D);
+    CHECK(status_has("Saves imported"));
+    CHECK(!strcmp(read_file(SV_SAVE "/progress.bin"), "first"));
+    files_quit();
+
+    while ((backup[0] = 0, fb_list_host(EXPORTS "/save-backups", sv_backup_emit, backup,
+                                        NULL) == 0 && backup[0]))
+        remove(backup);
+    rmdir(EXPORTS "/save-backups");
+    remove(path);
+    remove(EXPORTS "/bad.zip");
+    remove(EXPORTS "/nosaves.zip");
+    remove(SV_SAVE "/progress.bin");
+    sv_tree_remove();
+    rmdir(EXPORTS);
+    padrec_stub_reset();
+    recs_clear();
+    remove("config/config.toml");
+    nv2a_overlay_set_game(NULL);
+    s_save_root[0] = s_save_root[1] = NULL;
+    s_tid = 0;
+    free(m);
+}
+
+/* ---- the launch page (enhance_prelaunch.h) -------------------------------- */
+
+/* A row with this label among the page's rows. */
+static int has_row(const char *label)
+{
+    return row_value(label) != NULL;
+}
+
+static void test_prelaunch(void)
+{
+    const char *out, *f, *v;
+    char was[64];
+    int start;
+
+    /* Stock (a desktop): no key, no hook, no line; no Start section. */
+    out = start_with(ARMED, NULL);
+    CHECK(!strstr(out, "prelaunch"));
+    CHECK(!enhance_prelaunch_wanted());
+    start = page_of("Start");
+    CHECK(start >= 0);
+    open_menu();
+    CHECK(!enhance_menu_page_shown(start));
+    CHECK(enhance_menu_page_shown(page_of("Stats")));
+    CHECK(!enhance_menu_set_page("Start") || enhance_menu_page() != start);
+    /* Files keeps the switch, off on a desktop. */
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(row_value("Launch page") && !strcmp(row_value("Launch page"), "false"));
+    esc_leave();
+
+    /* Android's default (the code default the toolkit sets there): on,
+     * logged, the hook set. */
+    CHECK(enhance_cfg_set_code_default("prelaunch.show", "true"));
+    out = start_with(ARMED, NULL);
+    CHECK(strstr(out, "[ENHANCE] prelaunch.show=on: the launch page opens before the game\n"));
+    CHECK(enhance_prelaunch_wanted());
+    /* Without the menu it says why and stays out of the way. */
+    out = start_with(NULL, NULL);
+    CHECK(strstr(out, "prelaunch.show=on but the menu is off (menu.enabled)"));
+    CHECK(!enhance_prelaunch_wanted());
+    CHECK(!enhance_menu_prelaunch_begin(f_clock()));
+
+    /* The menu's lock held (an overlay rebake at boot): begin says so
+     * (-1) for the caller to retry, and opens once it is free. */
+    start_with(ARMED, NULL);
+    CHECK(nv2a_overlay_menu_trylock());
+    CHECK(enhance_menu_prelaunch_begin(f_clock()) == -1);
+    CHECK(!enhance_menu_is_open());
+    nv2a_overlay_menu_unlock();
+
+    /* The page: Start section, Start game focused, its switch already off
+     * and unsaved; no Stats, Debug or Recordings before the game. The CPU
+     * backend (this test's default) draws no scale, aspect, aniso or AO:
+     * named in one row, not offered. */
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()));
+    CHECK(enhance_menu_is_open() && enhance_menu_prelaunch_running());
+    CHECK(enhance_menu_page() == start && enhance_menu_page_shown(start));
+    CHECK(enhance_menu_size() == 1);                /* expanded */
+    CHECK(!strcmp(selected_label(), "Start game"));
+    CHECK(!enhance_menu_page_shown(page_of("Stats")));
+    CHECK(!enhance_menu_page_shown(page_of("Debug")));
+    CHECK(!enhance_menu_page_shown(page_of("Recordings")));
+    CHECK(enhance_menu_page_shown(page_of("Mods")));
+    v = row_value("Show this screen at launch");
+    CHECK(v && !strcmp(v, "false"));
+    CHECK(enhance_menu_unsaved() == 1);
+    CHECK(!has_row("Render scale") && !has_row("Aspect ratio") && !has_row("Ambient occlusion"));
+    v = row_value("Not on this renderer yet");
+    CHECK(v && strstr(v, "Render scale") && strstr(v, "Aspect ratio"));
+    CHECK(has_row("Scaling filter") && has_row("Stats strip") && has_row("Master volume"));
+    CHECK(has_row("Fullscreen"));                   /* a desktop window */
+    CHECK(!has_row("Game"));                        /* no game rows: the group goes */
+    shot("prelaunch-cpu", 1920, 1080);
+
+    /* A setting, then Start game: one Save writes both, the menu closes
+     * once A is let go, and the page's mode ends saved. */
+    CHECK(enhance_menu_select_row("Master volume"));
+    tap(0x25);                                      /* Left: 95 */
+    CHECK(enhance_menu_select_row("Start game"));
+    press_a();
+    poll0();
+    CHECK(!enhance_menu_is_open());
+    CHECK(!enhance_menu_prelaunch_running());
+    CHECK(enhance_menu_prelaunch_end() == 1);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "[prelaunch]") && strstr(f, "show = false"));
+    CHECK(strstr(f, "seen = true"));                /* the first-launch marker */
+    CHECK(strstr(f, "volume = 95"));
+    CHECK(enhance_menu_page() != start);
+    CHECK(enhance_menu_size() == 0);                /* the player's size again */
+
+    /* The next launch: the key says false, so no page and no line. */
+    {
+        char keep[sizeof s_file];
+        snprintf(keep, sizeof keep, "%s", f);
+        out = start_with(keep, NULL);
+    }
+    CHECK(!strstr(out, "prelaunch"));
+    CHECK(!enhance_prelaunch_wanted());
+    /* Files > Launch page back on: the default again, so Save removes it. */
+    open_menu();
+    CHECK(enhance_menu_set_page("Files"));
+    CHECK(enhance_menu_select_row("Launch page"));
+    tap(0x27);
+    CHECK(!strcmp(row_value("Launch page"), "true"));
+    tap(VK_F5);
+    f = read_file("config/config.toml");
+    CHECK(!strstr(f, "show =") && strstr(f, "seen = true"));
+    esc_leave();
+
+    /* Turned back on, it shows at every launch: the marker says this is no
+     * first launch, so the switch opens on and Start game keeps it. */
+    {
+        char keep[sizeof s_file];
+        snprintf(keep, sizeof keep, "%s", f);
+        for (int launch = 0; launch < 2; launch++) {
+            out = start_with(keep, NULL);
+            CHECK(enhance_prelaunch_wanted());
+            CHECK(enhance_menu_prelaunch_begin(f_clock()) == 1);
+            v = row_value("Show this screen at launch");
+            CHECK(v && !strcmp(v, "true"));
+            CHECK(enhance_menu_unsaved() == 0);
+            CHECK(enhance_menu_prelaunch_finish(1) == 0);
+            poll0();
+            enhance_menu_prelaunch_end();
+            f = read_file("config/config.toml");
+            CHECK(!strstr(f, "show =") && strstr(f, "seen = true"));
+        }
+    }
+    /* A player's own file that turns it on (a desktop opt-in) is no first
+     * launch either: the switch opens on. */
+    CHECK(enhance_cfg_set_code_default("prelaunch.show", NULL));
+    start_with(ARMED "[prelaunch]\nshow = true\n", NULL);
+    CHECK(enhance_prelaunch_wanted());
+    CHECK(enhance_menu_prelaunch_begin(f_clock()) == 1);
+    v = row_value("Show this screen at launch");
+    CHECK(v && !strcmp(v, "true"));
+    CHECK(enhance_menu_prelaunch_finish(0) == 0);
+    poll0();
+    enhance_menu_prelaunch_end();
+    CHECK(enhance_cfg_set_code_default("prelaunch.show", "true"));
+
+    /* A config that cannot be written: Start game still starts the game
+     * (the page closes), the save's failure in the log and a toast. */
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()) == 1);
+    remove("config/config.toml");
+    MKDIR("config/config.toml");
+    CHECK(enhance_menu_prelaunch_finish(1) == -1);
+    poll0();
+    CHECK(!enhance_menu_prelaunch_running());
+    /* The folder writable again before the page's end, as when the save
+     * failed elsewhere (a shader profile): nothing was kept, so no marker
+     * either, and the next launch is still the first one. */
+    rmdir("config/config.toml");
+    enhance_menu_prelaunch_end();
+    f = read_file("config/config.toml");
+    CHECK(!strstr(f, "seen"));
+    /* RECOMP_PRELAUNCH on a phone's first launch: the env drives the
+     * switch (read only, not turned off, not saved), so Start game writes
+     * no marker either; the first launch without it is still to come. */
+    set_env("RECOMP_PRELAUNCH", "1");
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()) == 1);
+    v = row_value("Show this screen at launch");
+    CHECK(v && !strcmp(v, "true"));
+    CHECK(enhance_menu_prelaunch_finish(1) == 0);
+    poll0();
+    enhance_menu_prelaunch_end();
+    f = read_file("config/config.toml");
+    CHECK(!strstr(f, "seen"));
+    set_env("RECOMP_PRELAUNCH", NULL);
+    /* RECOMP_CONFIG=none: nothing could be kept, so no page, one line. */
+    set_env("RECOMP_CONFIG", "none");
+    set_env("RECOMP_MENU", "1");    /* no file armed the menu: the env does */
+    out = start_with(ARMED, NULL);
+    CHECK(strstr(out, "prelaunch.show=on but RECOMP_CONFIG=none saves nothing"));
+    CHECK(!enhance_prelaunch_wanted());
+    set_env("RECOMP_CONFIG", NULL);
+    set_env("RECOMP_MENU", NULL);
+
+    /* Cancel saves nothing: the page shows again next launch. */
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()));
+    CHECK(enhance_menu_prelaunch_set("audio.volume", "50"));
+    CHECK(!enhance_menu_prelaunch_set("render.scale", "2"));   /* not on the CPU path */
+    CHECK(!enhance_menu_prelaunch_set("no.such", "1"));
+    CHECK(enhance_menu_prelaunch_finish(0) == 0);
+    poll0();
+    CHECK(!enhance_menu_prelaunch_running());
+    CHECK(enhance_menu_prelaunch_end() == 0);
+    f = read_file("config/config.toml");
+    CHECK(!strstr(f, "prelaunch") && !strstr(f, "volume"));
+
+    /* GLES by its caps (7.1: scale, Hor+, aniso; no AO): scale and aspect
+     * offered, AO named, and the Render section marks AO read only with
+     * the reason. */
+    set_env("RECOMP_PB_BACKEND", "gles");
+    start_with(ARMED, NULL);
+    CHECK(enhance_menu_prelaunch_begin(f_clock()));
+    CHECK(has_row("Render scale") && has_row("Aspect ratio")
+          && has_row("Anisotropic filtering"));
+    v = row_value("Not on this renderer yet");
+    CHECK(v && strstr(v, "Ambient occlusion") && !strstr(v, "Render scale"));
+    shot("prelaunch-gles", 1920, 1080);
+    CHECK(enhance_menu_set_page("Render"));
+    CHECK(enhance_menu_select_row("Ambient occlusion"));
+    CHECK(enhance_menu_row_help(enhance_menu_selected())
+          && strstr(enhance_menu_row_help(enhance_menu_selected()), "OpenGL ES"));
+    snprintf(was, sizeof was, "%s", row_value("Ambient occlusion"));
+    tap(0x27);
+    CHECK(!strcmp(row_value("Ambient occlusion"), was));  /* refused */
+    CHECK(enhance_menu_prelaunch_finish(1) == 0);
+    poll0();
+    enhance_menu_prelaunch_end();
+
+    /* Metal draws them all: offered, no "not on this renderer" row. */
+    set_env("RECOMP_PB_BACKEND", "metal");
+    if (pb_backend_is("metal")) {
+        remove("config/config.toml");
+        start_with(ARMED, NULL);
+        CHECK(enhance_menu_prelaunch_begin(f_clock()));
+        CHECK(has_row("Render scale") && has_row("Aspect ratio") && has_row("Ambient occlusion"));
+        CHECK(!has_row("Not on this renderer yet"));
+        shot("prelaunch-metal", 1920, 1080);
+        CHECK(enhance_menu_prelaunch_set("render.scale", "2"));
+        CHECK(enhance_menu_prelaunch_finish(1) == 0);
+        poll0();
+        CHECK(enhance_menu_prelaunch_end() == 1);
+        f = read_file("config/config.toml");
+        CHECK(strstr(f, "scale = 2"));
+    }
+    set_env("RECOMP_PB_BACKEND", NULL);
+
+    /* RECOMP_PRELAUNCH over the default: forced off, no page. */
+    set_env("RECOMP_PRELAUNCH", "0");
+    start_with(ARMED, NULL);
+    CHECK(!enhance_prelaunch_wanted());
+    set_env("RECOMP_PRELAUNCH", NULL);
+
+    CHECK(enhance_cfg_set_code_default("prelaunch.show", NULL));
+    remove("config/config.toml");
+    start_with(ARMED, NULL);
+}
+
+/* input-wheel D7: the wheels group, a device's page, capture by turning
+ * and pressing, the live apply, X, B and Save. */
+static void joy_frames(int16_t ax0, int16_t ax2, uint64_t ms)
+{
+    f_jraw.axis[0] = ax0;
+    f_jraw.axis[2] = ax2;
+    for (uint64_t t = 0; t < ms; t += 16) {
+        advance(16);
+        poll0();
+    }
+}
+
+static int joy_pending_has(const char *key, const char *val)
+{
+    const char *keys[64], *vals[64];
+    int n = enhance_menu_pending(keys, vals, 64);
+    for (int i = 0; i < n; i++)
+        if (!strcmp(keys[i], key))
+            return val ? vals[i] && !strcmp(vals[i], val) : !vals[i];
+    return 0;
+}
+
+static void test_joy_page(void)
+{
+    const char *f;
+    start_with(ARMED, k_mods);
+    open_menu();
+    CHECK(enhance_menu_set_page("Controls"));
+    CHECK(row_value("Test wheel") == NULL);     /* none listed: no group */
+
+    memset(&f_jraw, 0, sizeof f_jraw);
+    f_jraw.naxes = 6;
+    f_jraw.nbuttons = 16;
+    f_jraw.nhats = 1;
+    f_jraw.axis[2] = 32767;                     /* a pedal resting at + */
+    snprintf(f_jraw.key, sizeof f_jraw.key, "046d_c24f");
+    f_njoy = 1;
+    CHECK(row_value("Test wheel") && !strcmp(row_value("Test wheel"), "not bound"));
+    CHECK(enhance_menu_select_row("Test wheel"));
+    tap(0x0D);
+    CHECK(row_value("Player") && !strcmp(row_value("Player"), "1"));
+    CHECK(row_value("Left stick X") && !strcmp(row_value("Left stick X"), "-"));
+    CHECK(xbox_JoyListening());
+    CHECK(row_value("Id") && !strcmp(row_value("Id"), "046d_c24f"));
+
+    /* Turned right and held: axis 0, full. */
+    CHECK(enhance_menu_select_row("Left stick X"));
+    tap(0x0D);
+    CHECK(enhance_menu_capturing());
+    joy_frames(0, 32767, 352);                  /* the detector's settle */
+    joy_frames(30000, 32767, 480);
+    CHECK(!enhance_menu_capturing());
+    CHECK(row_value("Left stick X") && !strcmp(row_value("Left stick X"), "Axis 0"));
+    CHECK(row_value("Mode") && !strcmp(row_value("Mode"), "Full"));
+    CHECK(row_value("Now") && !strcmp(row_value("Now"), "in 92% -> out 92%"));
+    joy_frames(0, 32767, 32);
+
+    /* The pedal pressed: axis 2, pedal, invert (its rest is the + end). */
+    CHECK(enhance_menu_select_row("Right trigger"));
+    tap(0x0D);
+    joy_frames(0, 32767, 352);
+    joy_frames(0, -32768, 480);
+    CHECK(!enhance_menu_capturing());
+    CHECK(row_value("Right trigger") && !strcmp(row_value("Right trigger"), "Axis 2"));
+    joy_frames(0, 32767, 32);
+
+    /* Esc cancels a capture and binds nothing. */
+    CHECK(enhance_menu_select_row("A"));
+    tap(0x0D);
+    CHECK(enhance_menu_capturing());
+    tap(0x1B);
+    CHECK(!enhance_menu_capturing());
+    CHECK(strstr(enhance_menu_status(), "cancelled") != NULL);
+    CHECK(!strcmp(row_value("A"), "-"));
+
+    /* Unsaved, and the keys Save writes. */
+    CHECK(enhance_menu_unsaved() >= 1);
+    CHECK(joy_pending_has("input.joy.046d_c24f.axis0", "\"left_x\""));
+    CHECK(joy_pending_has("input.joy.046d_c24f.axis2", "\"right_trigger\""));
+    CHECK(joy_pending_has("input.joy.046d_c24f.axis2_mode", "\"pedal\""));
+    CHECK(joy_pending_has("input.joy.046d_c24f.axis2_invert", "true"));
+    CHECK(joy_pending_has("input.joy.046d_c24f.name", "\"Test wheel\""));
+
+    /* X (Delete) clears a target row. */
+    CHECK(enhance_menu_select_row("Right trigger"));
+    tap(0x2E);
+    CHECK(!strcmp(row_value("Right trigger"), "-"));
+    CHECK(!joy_pending_has("input.joy.046d_c24f.axis2", "\"right_trigger\""));
+
+    tap(VK_F5);
+    CHECK(enhance_menu_unsaved() == 0);
+    f = read_file("config/config.toml");
+    CHECK(strstr(f, "axis0 = \"left_x\"") != NULL);
+    CHECK(strstr(f, "right_trigger") == NULL);
+
+    /* B goes back to the page, which listens no more. */
+    tap(0x1B);
+    CHECK(row_value("Test wheel") && !strcmp(row_value("Test wheel"), "player 1, 1 bound"));
+    CHECK(!xbox_JoyListening());
+
+    /* Unplugged but bound: its row (past the listed ones) still opens its
+     * own page, not the listed device at the same index. */
+    f_njoy = 0;
+    CHECK(row_value("046d_c24f") && !strcmp(row_value("046d_c24f"), "unplugged"));
+    CHECK(enhance_menu_select_row("046d_c24f"));
+    tap(0x0D);
+    CHECK(row_value("Id") && !strcmp(row_value("Id"), "046d_c24f (unplugged)"));
+    CHECK(row_value("Left stick X") && !strcmp(row_value("Left stick X"), "Axis 0"));
+    tap(0x1B);
+    memset(&f_jraw, 0, sizeof f_jraw);
+    open_menu();
 }
 
 int main(int argc, char **argv)
@@ -5772,7 +10384,10 @@ int main(int argc, char **argv)
     test_navigate();
     test_mods();
     test_mods_desc_toggle();
+    test_mods_third_party();
+    test_files_import_third_party();
     test_mods_toggle_help();
+    test_mods_hidden();
     test_capture_and_save();
     test_code_default();
     test_code_default_under_defaults();
@@ -5798,13 +10413,17 @@ int main(int argc, char **argv)
     test_profiles_delete_layers();
     test_profiles_early();
     test_profiles_long_error();
+    test_header_fit();
     test_pages();
+    test_touch();
     /* After the pinned pages: it moves the host options gen they show. */
     test_code_default_bool();
     test_save_deep();   /* after the pins: its Save moves the Debug page's options gen */
     test_save_tables();
     test_stage_row();
     test_shaders_hidden();
+    test_shaders_no_load_on_open();
+    test_shaders_pick_no_load();
     test_badges();
     test_revert();
     test_revert_shaders();
@@ -5815,11 +10434,16 @@ int main(int argc, char **argv)
     test_toolbar_fold();
     test_header_game();
     test_ui_scale_row();
+    test_theme_row();
+    test_volume_row();
+    test_vsync_row();
     test_language_row();
     test_help();
     test_owner_table();
     test_pad_regions();
     test_pointer_motion();
+    test_pointer_placed_on_open();
+    test_dialog_body_wraps();
     test_pointer_clicks();
     test_ctl_glyphs();
     test_ctl_reset();
@@ -5827,6 +10451,37 @@ int main(int argc, char **argv)
     test_pointer_wheel();
     test_pointer_taps();
     test_pointer_wheel_steps();
+    test_para_reach();
+    test_footer_deck();
+    test_inline_hint_cut();
+    test_detail_long_help();
+    test_sel_row_marks();
+    test_value_zero();
+    test_sel_keeps_row();
+    test_first_row_top();
+    test_wrap_mid_word();
+    test_one_step();
+    test_held_down();
+    test_page_moves();
+    test_rs_pane();
+    test_page_state();
+    test_reset_dialog();
+    test_footer_pairs();
+    test_pointer_p2();
+    test_menu_keys_swallow();
+    test_menu_keys_held();
+    test_menu_bare_s();
+    test_pointer_off_window();
+    test_rail_hover_ends();
+    test_start_toggle();
+    test_mods_list_ctl();
+    test_joy_page();
+    test_label_room();
+    test_first_row_pointer();
+    test_track_still();
+    test_label_no_room();
+    test_value_room();
+    test_expanded_no_bare();
     test_back_keys();
     test_osk_pointer();
     test_pointer_view();
@@ -5836,11 +10491,25 @@ int main(int argc, char **argv)
     test_hints_key();
     test_osk();
     test_input_rules();
+    test_name_keys_swallow();
     test_files_export();
     test_files_import();
     test_files_folders();
     test_saves();
+    test_padrec_page();
+    test_padrec_files();
+    test_padrec_report();
+    test_padrec_setups();
+    test_padrec_requires_mod();
     test_shots();
+    test_prelaunch();
+    /* Last: its requests move the host options gen the Debug page's pinned
+     * sum draws. */
+    test_pack_picker();
+    test_pack_beside_config();
+    test_pack_long_path();
+    test_pack_abs_path();
+    test_scale_asked();
     xbox_mod_shutdown();
     enhance_menu_reset_for_test();
     enhance_actions_reset();

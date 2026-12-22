@@ -60,6 +60,20 @@ void enhance_actions_drop_owner(int owner);
  * never fires, consumes an input or reads as down. */
 void enhance_actions_set_dormant(int owner, int on);
 int enhance_action_dormant(int id);
+/* A pad script may fire the action with a !<name> step, and a record
+ * writes its fires (pad-recording-ui R5): a mod opts in per action, for
+ * its own actions only (owner: the mod table index, -1 the toolkit; an
+ * action of another owner is refused). The menu's, screenshots', the
+ * recorder's, saves', files' and overlay toggles are refused (-1), as is an
+ * unknown id. */
+int enhance_action_set_pad_fireable(int id, int owner, int on);
+int enhance_action_pad_fireable(int id);
+/* A !<name> step: the action fires as its binding would (its pressed
+ * count), when it exists, is live and pad-fireable. 0, or -1 with why.
+ * Any thread (the pad thread). */
+int enhance_action_fire_by_pad(const char *name, char *why, size_t n);
+/* Called with the name on each fire of a pad-fireable action. */
+void enhance_actions_set_fired_hook(void (*fn)(const char *name));
 /* Whose action it is, for the Controls page's groups: the mod table index,
  * ENHANCE_ACT_TOOLKIT for enhance_actions_init's own, ENHANCE_ACT_GAME for
  * one the title registered with no owner. */
@@ -221,7 +235,22 @@ void enhance_actions_quiet(int on);
 typedef void (*enhance_menu_hook_fn)(unsigned port, uint32_t held,
                                      XBOX_INPUT_STATE *st, uint64_t now_ms);
 void enhance_actions_set_menu_hook(enhance_menu_hook_fn fn);
+/* The keys the open menu reads (enhance_menu.c): while reads(vk) says 1, a
+ * key binding on vk does not fire, so a game's Home or End (the free
+ * camera's) stays quiet while the menu pages with them. menu.open's own
+ * bindings are never swallowed. NULL: none. */
+void enhance_actions_set_menu_keys(int (*reads)(int vk));
 int enhance_actions_menu_request(void);
+/* What the menu.open action does, for a way in that is no binding (the
+ * touch controls' menu button): a request the menu takes at its next step
+ * when the menu hook is armed, else a toast that says the menu is off.
+ * via, when not NULL, is logged ("[ACTION] menu.open via touch"). Any
+ * thread. */
+void enhance_actions_request_menu(const char *via);
+/* The padrec.* fires since the last call, taken: bit 0 padrec.record, 1
+ * padrec.play, 2 padrec.stop (pad-recording-ui R3). Without the hook a
+ * fire toasts that the menu is off instead. */
+int enhance_actions_padrec_request(void);
 
 /* The mods' status panels (enhance_mod_status.h): fn(0) first on every
  * flip tick, on the overlay's thread. The tick runs only while the hook

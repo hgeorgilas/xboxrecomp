@@ -26,9 +26,12 @@
  *      a longer binding on its port fires at its release, and not at all
  *      once the longer one was held whole, fired or not (guide, then
  *      guide+a, fires only guide+a);
- *  10. nothing fires during the menu's capture (enhance_actions_quiet),
- *      nor on port 0's next step after it, which the key a capture ended
- *      on may reach first.
+ *  10. nothing fires during the menu's capture or name entry
+ *      (enhance_actions_quiet), nor on port 0's next step after it, which
+ *      the key a capture ended on may reach first;
+ *  11. a key binding on a key the open menu reads (menu.open's excepted,
+ *      enhance_actions_set_menu_keys) does not fire, and that press stays
+ *      spent until the key is let go.
  *
  * Bindings name host sources (input_map.h's names; a guest control's name
  * means the source the identity gives it), read from the raw host pad
@@ -157,6 +160,9 @@ struct action {
     char envb[ENHANCE_ACTION_BINDS][TEXT_MAX];   /* the env row, split; s_reg_lock */
     int  src;               /* ENHANCE_ACT_SRC_* of the last config_texts */
     char srckey[sizeof PREFIX + NAME_MAX_];      /* the file key it came from */
+    /* A pad script may fire it (!<name>), and a record writes its fires
+     * (pad-recording-ui R5). Atomic: the pad thread reads it. */
+    int  pad_fireable;
 };
 
 static struct action s_act[ENHANCE_ACTIONS_MAX];
@@ -219,6 +225,7 @@ struct port_state {
     uint64_t last_poll;
     int polled;
     int slot;               /* the backend slot behind the port, -1 unknown */
+    int known;              /* held is a reading: a poll's, or a tick's that got an answer */
 };
 
 static struct table *s_table;           /* under s_step_lock */
@@ -250,10 +257,18 @@ static int s_log_n, s_log_dropped;
  * s_step_lock, so the strip's read-then-set never races another fire. */
 static int s_stats_act = -1;
 static int s_menu_act = -1;
+/* padrec.record, padrec.play, padrec.stop (pad-recording-ui R3): a fire is
+ * a request bit the menu's hook takes, as menu.open's is, since starting a
+ * session reads a file and must not run under the step lock. */
+static int s_padrec_act[3] = { -1, -1, -1 };
+static int s_padrec_req;
 
 /* The menu (enhance_menu.c): its hook runs after each step, outside the
  * step lock, and a menu.open fire is a request it takes there. */
 static enhance_menu_hook_fn s_menu_hook;
+/* The open menu's keys (enhance_actions_set_menu_keys): read on the poll
+ * thread at each key step. */
+static int (*s_menu_keys)(int vk);
 static void (*s_panel_hook)(int stop);
 
 /* The flip tick stopped (disarmed): a panel shown must not stay on the
@@ -269,23 +284,49 @@ static int s_menu_req;
  * fires nothing (enhance_actions_quiet). */
 static int s_quiet;
 
-static void toolkit_fire(int action)
+static void mask_locked(unsigned port, uint32_t bits);
+
+void enhance_actions_request_menu(const char *via)
 {
 #ifdef XBOXRECOMP_ENHANCE
-    if (action == s_stats_act)
-        nv2a_overlay_set_stats(!nv2a_overlay_stats());
+    if (via)
+        fprintf(stderr, "[ACTION] menu.open via %s\n", via);
     /* Without the menu (menu.enabled off, the hook armed by another key) a
      * toast says why nothing opens: on the Deck a grip goes through Steam
      * Input to a key, and a log line alone cannot be checked from the
      * couch. */
-    else if (action == s_menu_act) {
-        if (__atomic_load_n(&s_menu_hook, __ATOMIC_ACQUIRE))
-            __atomic_store_n(&s_menu_req, 1, __ATOMIC_RELEASE);
-        else
-            nv2a_overlay_toast("Menu is off (menu.enabled)");
-    }
+    if (__atomic_load_n(&s_menu_hook, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&s_menu_req, 1, __ATOMIC_RELEASE);
+    else
+        nv2a_overlay_toast("Menu is off (menu.enabled)");
 #else
-    (void)action;
+    (void)via;
+#endif
+}
+
+static void toolkit_fire(const struct binding *b)
+{
+#ifdef XBOXRECOMP_ENHANCE
+    int action = b->action;
+    for (int i = 0; i < 3; i++) {
+        if (action != s_padrec_act[i])
+            continue;
+        /* A chord's buttons are the game's again only once let go: a
+         * record that starts on guide+x must not record the x. */
+        if (b->kind != B_KEY && b->port < PORTS)
+            mask_locked(b->port, b->bits);
+        if (__atomic_load_n(&s_menu_hook, __ATOMIC_ACQUIRE))
+            __atomic_or_fetch(&s_padrec_req, 1 << i, __ATOMIC_ACQ_REL);
+        else
+            nv2a_overlay_toast("Pad recordings need the menu (menu.enabled)");
+        return;
+    }
+    if (action == s_stats_act)
+        nv2a_overlay_set_stats(!nv2a_overlay_stats());
+    else if (action == s_menu_act)
+        enhance_actions_request_menu(NULL);
+#else
+    (void)b;
 #endif
 }
 
@@ -625,11 +666,81 @@ static int pad_inside(const struct binding *a, const struct binding *c)
         && a->port == c->port && (a->bits & c->bits) == a->bits && a->bits != c->bits;
 }
 
+/* The pad recorder's ear (enhance_padrec.c sets it): a pad-fireable
+ * action's fire becomes a !<action> line in a running record. */
+static void (*volatile s_fired_hook)(const char *name);
+
+void enhance_actions_set_fired_hook(void (*fn)(const char *name))
+{
+    s_fired_hook = fn;
+}
+
 static void fire(const struct binding *b, uint64_t now)
 {
+    void (*hook)(const char *) = s_fired_hook;
     __atomic_add_fetch(&s_act[b->action].pressed, 1, __ATOMIC_ACQ_REL);
     fire_log(b, now);
-    toolkit_fire(b->action);
+    toolkit_fire(b);
+    if (hook && __atomic_load_n(&s_act[b->action].pad_fireable, __ATOMIC_ACQUIRE))
+        hook(s_act[b->action].name);
+}
+
+/* The toolkit's own actions a file never fires: the menu, screenshots,
+ * the recorder itself, saves and files. A replay that opens the menu or
+ * starts a record would act on the player's machine, not on the game. */
+static int pad_fire_refused(const char *name)
+{
+    static const char *const no[] = { "menu.", "shot.", "padrec.", "saves.", "files.",
+                                      "overlay.", NULL };
+    for (int i = 0; no[i]; i++)
+        if (!strncmp(name, no[i], strlen(no[i])))
+            return 1;
+    return 0;
+}
+
+int enhance_action_set_pad_fireable(int id, int owner, int on)
+{
+    int n = __atomic_load_n(&s_nact, __ATOMIC_ACQUIRE);
+    /* Only the action's own owner marks it: mod A must not make mod B's
+     * actions, or a later toolkit action, fireable from a file (review 1,
+     * F2). The denylist stays for the toolkit's own. */
+    if (id < 0 || id >= n || !s_act[id].live || s_act[id].owner != owner ||
+        (on && pad_fire_refused(s_act[id].name)))
+        return -1;
+    __atomic_store_n(&s_act[id].pad_fireable, !!on, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int enhance_action_pad_fireable(int id)
+{
+    int n = __atomic_load_n(&s_nact, __ATOMIC_ACQUIRE);
+    return id >= 0 && id < n && s_act[id].live
+        && __atomic_load_n(&s_act[id].pad_fireable, __ATOMIC_ACQUIRE);
+}
+
+int enhance_action_fire_by_pad(const char *name, char *why, size_t n)
+{
+    int id = enhance_action_find(name);
+    void (*hook)(const char *) = s_fired_hook;
+
+    if (id < 0) {
+        snprintf(why, n, "no such action in this run");
+        return -1;
+    }
+    if (s_act[id].dormant) {
+        snprintf(why, n, "its mod is off");
+        return -1;
+    }
+    if (!__atomic_load_n(&s_act[id].pad_fireable, __ATOMIC_ACQUIRE)) {
+        snprintf(why, n, "a pad script cannot fire it");
+        return -1;
+    }
+    __atomic_add_fetch(&s_act[id].pressed, 1, __ATOMIC_ACQ_REL);
+    /* A replay's fire is written to a record running beside it (the env
+     * record), as a press would be. */
+    if (hook)
+        hook(s_act[id].name);
+    return 0;
 }
 
 /* One step of port's bindings with the host pad's bits. tick: the flip's
@@ -639,11 +750,17 @@ static void fire(const struct binding *b, uint64_t now)
  * bindings fires: the first finds what would fire, the second fires the
  * longest of them. A binding inside a longer one (guide inside guide+a)
  * waits for its release, and a longer one firing first takes the press
- * from it. */
-static void step(struct table *t, unsigned port, uint32_t held, int tick, uint64_t now)
+ * from it.
+ *
+ * pad 0: nothing is known of the pad yet (the tick's first read was busy, or
+ * input is not up), so only the keys step; the pad's bindings keep their
+ * state, held_over included, as a release read off no pad would wrongly end
+ * it and fire a binding held through its build. */
+static void step(struct table *t, unsigned port, uint32_t held, int tick, int pad,
+                 uint64_t now)
 {
     struct port_state *ps = &s_port[port];
-    uint32_t fresh = held & ~ps->held;
+    uint32_t fresh;
     int quiet = __atomic_load_n(&s_quiet, __ATOMIC_ACQUIRE), wants = 0;
 
     /* Port 0's step after a capture is still quiet: the menu reads its
@@ -657,6 +774,9 @@ static void step(struct table *t, unsigned port, uint32_t held, int tick, uint64
                                     __ATOMIC_ACQUIRE);
     else if (quiet == 2)
         quiet = 0;
+    if (!pad)
+        held = ps->held;
+    fresh = held & ~ps->held;
     ps->held = held;
     ps->consumed &= held;
     for (int i = 0; i < 32; i++)
@@ -666,17 +786,22 @@ static void step(struct table *t, unsigned port, uint32_t held, int tick, uint64
         return;
     for (int i = 0; i < t->n; i++) {
         struct binding *b = &t->b[i];
-        int cond = 0;
+        int cond = 0, sw = 0;
 
         b->want = 0;
         if (b->kind == B_OFF || b->dormant || (b->kind == B_KEY ? port != 0 : b->port != port))
             continue;
-        if (tick && b->kind == B_CHORD && b->guest)
+        if ((tick && b->kind == B_CHORD && b->guest) || (!pad && b->kind != B_KEY))
             continue;
         switch (b->kind) {
-        case B_KEY:
+        case B_KEY: {
+            int (*reads)(int) = __atomic_load_n(&s_menu_keys, __ATOMIC_ACQUIRE);
+            /* The open menu takes its own keys: Home pages the menu and
+             * must not freeze the free camera under it. */
             cond = key_cond(b);
+            sw = b->action != s_menu_act && reads && reads(b->key);
             break;
+        }
         case B_HOST:
         case B_CHORD:
             cond = (held & b->bits) == b->bits;
@@ -706,9 +831,12 @@ static void step(struct table *t, unsigned port, uint32_t held, int tick, uint64
             b->fired = 0;
             b->since = now;
         }
-        /* Held during a capture: the capture's, and it stays spent until
-         * released, as a binding held when its table was built. */
-        if (quiet && b->active)
+        /* Held during a capture, or a key the open menu reads: the
+         * capture's or the menu's, and it stays spent until released, as
+         * a binding held when its table was built. Per press, not per
+         * frame: a key still held as the menu closes (Home through F10,
+         * G through Go Back) is no fresh press then. */
+        if ((quiet || sw) && b->active)
             b->fired = b->held_over = 1;
         if (b->active && !b->fired && now - b->since >= (uint64_t)b->hold_ms) {
             if (b->shadowed)
@@ -721,7 +849,7 @@ static void step(struct table *t, unsigned port, uint32_t held, int tick, uint64
     /* A longer binding held whole takes the press from those inside it,
      * whether or not it fires: let go before its hold, it fires nothing,
      * and neither does the shorter one (one press, one action). */
-    for (int i = 0; i < t->n; i++) {
+    for (int i = 0; pad && i < t->n; i++) {
         const struct binding *c = &t->b[i];
         if (!c->active || c->kind == B_KEY || c->kind == B_OFF || c->port != port)
             continue;
@@ -749,7 +877,8 @@ static void step(struct table *t, unsigned port, uint32_t held, int tick, uint64
     }
     for (int i = 0; i < t->n; i++) {
         struct binding *b = &t->b[i];
-        if (b->kind == B_OFF || b->dormant || (b->kind == B_KEY ? port != 0 : b->port != port))
+        if (b->kind == B_OFF || b->dormant || (b->kind == B_KEY ? port != 0 : b->port != port)
+            || (!pad && b->kind != B_KEY))
             continue;
         /* A shorter binding is a tap: it never reads as down. */
         if (b->active && b->fired && !b->held_over && !b->shadowed)
@@ -821,8 +950,9 @@ void enhance_actions_filter(unsigned port, const struct xbox_host_pad *host,
     s_port[port].polled = 1;
     /* -1 too: a port whose pad went away has no slot for the tick to read. */
     s_port[port].slot = host ? host->slot : -1;
+    s_port[port].known = 1;
     held = host_bits(host);
-    step(s_table, port, held, 0, now);
+    step(s_table, port, held, 0, 1, now);
     mask = guest_mask(s_table, port, now);
     spin_unlock(&s_step_lock);
     if (st)
@@ -918,6 +1048,7 @@ void enhance_actions_tick(void)
     for (unsigned port = 0; t && port < PORTS; port++) {
         struct port_state *ps = &s_port[port];
         uint32_t held = ps->held;
+        int pad = 1;
 
         /* A poll during the read has stepped the port with a newer state:
          * stepping it again with ours would refire a press or start a hold
@@ -936,8 +1067,12 @@ void enhance_actions_tick(void)
                 held = got[port];
             else if (rc[port] != XBOX_INPUT_BUSY)
                 held = 0;   /* no pad: a modifier held as it went away is let go */
+            else
+                pad = ps->known;    /* busy: keep what the port had, if anything */
+            if (pad)
+                ps->known = 1;
         }
-        step(t, port, held, 1, now);
+        step(t, port, held, 1, pad, now);
         if (port == 0)
             held0 = held;
     }
@@ -946,15 +1081,21 @@ void enhance_actions_tick(void)
         hook(0, held0, NULL, now);
 }
 
+/* Under the step lock. */
+static void mask_locked(unsigned port, uint32_t bits)
+{
+    /* The held sources that feed them: the map may give a control two. */
+    for (int i = 0; s_table && i < SRC_BITS; i++)
+        if (s_table->feeds[i] & bits & GUEST_BITS)
+            s_port[port].consumed |= (1u << i) & s_port[port].held;
+}
+
 void enhance_actions_mask_until_release(unsigned port, uint32_t bits)
 {
     if (port >= PORTS)
         return;
     spin_lock(&s_step_lock);
-    /* The held sources that feed them: the map may give a control two. */
-    for (int i = 0; s_table && i < SRC_BITS; i++)
-        if (s_table->feeds[i] & bits & GUEST_BITS)
-            s_port[port].consumed |= (1u << i) & s_port[port].held;
+    mask_locked(port, bits);
     spin_unlock(&s_step_lock);
 }
 
@@ -2126,7 +2267,13 @@ void enhance_actions_quiet(int on)
 void enhance_actions_set_menu_hook(enhance_menu_hook_fn fn)
 {
     __atomic_store_n(&s_menu_req, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_padrec_req, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s_menu_hook, fn, __ATOMIC_RELEASE);
+}
+
+void enhance_actions_set_menu_keys(int (*reads)(int vk))
+{
+    __atomic_store_n(&s_menu_keys, reads, __ATOMIC_RELEASE);
 }
 
 void enhance_actions_set_panel_hook(void (*fn)(int stop))
@@ -2141,6 +2288,11 @@ int enhance_actions_menu_request(void)
     return __atomic_exchange_n(&s_menu_req, 0, __ATOMIC_ACQ_REL);
 }
 
+int enhance_actions_padrec_request(void)
+{
+    return __atomic_exchange_n(&s_padrec_req, 0, __ATOMIC_ACQ_REL);
+}
+
 /* ---- the toolkit's actions and the start ------------------------------ */
 
 void enhance_actions_init(void)
@@ -2149,13 +2301,33 @@ void enhance_actions_init(void)
      * button and Steam+A is its screen recording, so guide+a is no use on
      * the Deck. The SDL3 backend reads the paddle; XInput has none, so
      * under Proton Steam Input maps R4 to F10 instead (config.md, "Host
-     * actions"). Host-only, so it never takes a press from the game. */
-    static const char *const menu_open[] = { "F10", "guide+a", "paddle1", NULL };
+     * actions"). F10 and paddle1 are host-only, so they never take a
+     * press from the game; guide+a is a modifier chord (rule 7), so it
+     * takes the A pressed while Guide is held. Back+L3 held 0.4 s is for
+     * the hosts that never pass Guide on (the Xbox Game Bar on Windows,
+     * Steam under Proton, SteamOS): a guest chord (rule 1), so a lone Back
+     * or L3 still reaches the game and only the pair, from the moment both
+     * are down, is masked (rule 3). A default rather than a line in each
+     * game, so every game opens the menu the same way. */
+    static const char *const menu_open[] = { "F10", "guide+a", "paddle1",
+                                             "back+left_thumb@400", NULL };
+    /* F1, F2, F3 and F5 are free in every game the toolkit runs: F6, F7,
+     * F9, F10, Home and End are taken (the free camera, the mouse release,
+     * the menu). In the menu F5 is Save: the menu drops the requests made
+     * while it is open (its Recordings page has the same commands). */
+    static const char *const stats_keys[] = { "F3", NULL };
+    static const char *const rec_keys[] = { "F1", NULL };
+    static const char *const play_keys[] = { "F2", NULL };
+    static const char *const stop_keys[] = { "F5", NULL };
 
     enhance_actions_reset();
     s_menu_act = enhance_action_register("menu.open", "Open the menu", menu_open);
-    s_stats_act = enhance_action_register("overlay.stats", "Stats strip", NULL);
+    s_stats_act = enhance_action_register("overlay.stats", "Stats strip", stats_keys);
     enhance_action_register("shot.window", "Window screenshot", NULL);
+    s_padrec_act[0] = enhance_action_register("padrec.record", "Record the pad", rec_keys);
+    s_padrec_act[1] = enhance_action_register("padrec.play", "Play a recording", play_keys);
+    s_padrec_act[2] = enhance_action_register("padrec.stop", "Stop recording or playback",
+                                              stop_keys);
     s_ntoolkit = s_nact;
 }
 
@@ -2192,6 +2364,7 @@ void enhance_actions_reset(void)
 #endif
     panel_stop();
     enhance_actions_set_menu_hook(NULL);
+    enhance_actions_set_menu_keys(NULL);
     enhance_actions_set_panel_hook(NULL);
     spin_lock(&s_reg_lock);
     s_nact = 0;

@@ -22,21 +22,28 @@
  * Enabled with RECOMP_PB_EXEC. RECOMP_RASTER_TEST draws one known triangle
  * after every clear, which separates "the pixel path is broken" from "the title
  * has not given us any vertices". RECOMP_DEBUG=fb_dump=<prefix> writes the surface to
- * <prefix>NNN.bmp, so the result can be looked at without a display.
+ * <prefix>NNN.png (img_dump.h), so the result can be looked at without a display.
  */
 #include <math.h>
 #include "recomp_env.h"
+#include "pb_backend.h"
+#include "img_dump.h"
 #include "recomp_exit_hook.h"
+#include "recomp_stdio.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef XBOXRECOMP_PB_GLES
+#include <strings.h>   /* POSIX only: the GLES backend's lines */
+#endif
 #include <time.h>
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "kernel_pacing.h"
 #include "kernel_reset_probe.h"
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
 #include "nv2a_flip_hold.h"
+#include "nv2a_gr_notify.h"
 #include "platform/host_time.h"   /* xbox_HostNowNs */
 #include "guest_time.h"   /* the flip hold on the virtual clock */
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
@@ -49,8 +56,13 @@
 #include "nv2a_pb_state.h"
 #include "nv2a_2d.h"
 #include "nv2a_backend_common.h"
+#include "nv2a_pb_cost.h"
+#include "nv2a_census.h"
 #include "nv2a_opts_at.h"
+#include "nv2a_scene_ao.h"
 #include "nv2a_tex_pack.h"
+#include "nv2a_glyph_pages.h"
+#include "nv2a_host_image.h"
 #include "nv2a_zbuf_cache.h"
 #include "../video/video_player.h"   /* xbox_FramebufferWindowFrameStats */
 #include "nv2a_stats.h"
@@ -68,6 +80,9 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 extern void xbox_FramebufferWindowSet(uint32_t fb_va, uint32_t pitch);
 extern void xbox_FramebufferWindowStart(void);
 extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
+/* The clear-value methods into PGRAPH's registers, where D3D's InsertCallback
+ * passes a callback and its context (xbox_memory_layout.c). */
+extern void xbox_Nv2aGrMirrorClear(int zstencil, uint32_t value);
 
 /* Would writing this surface land on the title's own image?
  *
@@ -453,6 +468,15 @@ void nv2a_pb_exec_idx_stats(uint32_t *max, uint32_t *overflowed, uint32_t *over_
 
 static uint32_t s_sema_releases;
 static uint32_t s_sema_last_va, s_sema_last_value;
+/* RECOMP_DEBUG=occ_sema_defer: releases whose write waits for
+ * an owed report (nv2a_sema_defers), the value that last reached memory,
+ * and the releases queued since the last [PB-PERF] line. s_sema_last_* stay
+ * the release's own, at once: the fence shift, the stop's salvage and the
+ * mirror's target check read the stream, not memory. */
+static struct nv2a_sema_queue s_sema_q;
+static uint32_t s_sema_written_value;
+static uint32_t s_sema_deferred;
+static int s_sema_defer = -1;
 
 /* Visibility tests: D3DDevice_BeginVisibilityTest / EndVisibilityTest, which
  * are NV2A pixel-count reports. Begin sends CLEAR_REPORT_VALUE and
@@ -495,6 +519,17 @@ static uint32_t s_reports, s_reports_zero;
 uint32_t nv2a_pb_exec_semaphore_releases(void) { return s_sema_releases; }
 uint32_t nv2a_pb_exec_semaphore_last_va(void) { return s_sema_last_va; }
 uint32_t nv2a_pb_exec_semaphore_last_value(void) { return s_sema_last_value; }
+/* The last released value that is in memory: s_sema_last_value but for
+ * the releases occ_sema_defer still holds. */
+uint32_t nv2a_pb_exec_semaphore_written_value(void) { return s_sema_written_value; }
+
+static int sema_defer_on(void)
+{
+    if (s_sema_defer < 0)
+        s_sema_defer = nv2a_occ_defer_on(recomp_env(RENV_OCC_SEMA_DEFER),
+                                         recomp_env_on(RENV_DETERMINISTIC));
+    return s_sema_defer;
+}
 
 /* Where the fence sits in PGRAPH 0x400B10, learned from the pushbuffer.
  *
@@ -911,7 +946,8 @@ static int fetch_attr(const VertexAttr *a, uint32_t index, float out[4])
          * one there, which is why the offset test is on the other side of this
          * branch. */
         size_t at = (size_t)a->offset + (size_t)index * a->stride;
-        if (at + 4 > (size_t)s_gpu.inline_count * 4)
+        uint32_t comp;
+        if (at + nv2a_vtx_bytes(a->type, a->size, &comp) > (size_t)s_gpu.inline_count * 4)
             return 0;
         p = (const uint8_t *)s_gpu.inline_buf + at;
     } else {
@@ -943,51 +979,38 @@ static uint32_t surface_bpp(void)
 }
 
 
-/* Write w x h pixels of a surface at host address `base` as a 24-bit BMP.
+/* Write w x h pixels of a surface at host address `base` as a debug image
+ * (img_dump.h: PNG, or the 24-bit BMP of old with dump_format=bmp).
  * `swz` is a swizzled target's log2 width/height pair (0 for a pitch one). */
-static int write_bmp_at(const char *path, const uint8_t *base, uint32_t pitch,
-                        uint32_t w, uint32_t h, uint32_t bpp, uint32_t swz)
+static int write_dump_at(const char *path, const uint8_t *base, uint32_t pitch,
+                         uint32_t w, uint32_t h, uint32_t bpp, uint32_t swz)
 {
-    uint32_t row_bytes = w * 3, pad = (4 - (row_bytes & 3)) & 3, y, x;
-    uint32_t filesz = 54 + (row_bytes + pad) * h, mx = 0, my = 0;
-    uint8_t hdr[54];
-    FILE *f = fopen(path, "wb");
+    uint32_t y, x, mx = 0, my = 0;
+    uint8_t *px, *d;
+    int ok;
 
-    if (!f)
+    if (!w || !h || (bpp != 2 && bpp != 4) || !(px = (uint8_t *)malloc((size_t)w * h * 3)))
         return 0;
     if (swz)
         xbox_swizzle_masks(1u << (swz & 0xFF), 1u << (swz >> 8), &mx, &my);
-    memset(hdr, 0, sizeof hdr);
-    hdr[0] = 'B'; hdr[1] = 'M';
-    memcpy(hdr + 2, &filesz, 4);
-    hdr[10] = 54; hdr[14] = 40;
-    memcpy(hdr + 18, &w, 4);
-    memcpy(hdr + 22, &h, 4);
-    hdr[26] = 1; hdr[28] = 24;
-    fwrite(hdr, 1, sizeof hdr, f);
-    for (y = h; y-- > 0; ) {
-        for (x = 0; x < w; x++) {
-            uint8_t bgr[3];
+    for (y = 0, d = px; y < h; y++) {
+        for (x = 0; x < w; x++, d += 3) {
             size_t i = swz ? (size_t)(swizzle_deposit(x, mx) | swizzle_deposit(y, my))
                            : (size_t)y * (pitch / bpp) + x;
             if (bpp == 4) {
                 uint32_t v = ((const uint32_t *)base)[i];
-                bgr[0] = (uint8_t)v; bgr[1] = (uint8_t)(v >> 8); bgr[2] = (uint8_t)(v >> 16);
+                d[0] = (uint8_t)v; d[1] = (uint8_t)(v >> 8); d[2] = (uint8_t)(v >> 16);
             } else {
                 uint16_t v = ((const uint16_t *)base)[i];
-                bgr[0] = (uint8_t)(( v        & 0x1F) << 3);
-                bgr[1] = (uint8_t)(((v >>  5) & 0x3F) << 2);
-                bgr[2] = (uint8_t)(((v >> 11) & 0x1F) << 3);
+                d[0] = (uint8_t)(( v        & 0x1F) << 3);
+                d[1] = (uint8_t)(((v >>  5) & 0x3F) << 2);
+                d[2] = (uint8_t)(((v >> 11) & 0x1F) << 3);
             }
-            fwrite(bgr, 1, 3, f);
-        }
-        if (pad) {
-            static const uint8_t zero[3] = {0, 0, 0};
-            fwrite(zero, 1, pad, f);
         }
     }
-    fclose(f);
-    return 1;
+    ok = img_dump_write(path, px, (size_t)w * 3, w, h, 3, 0);
+    free(px);
+    return ok;
 }
 
 /* ── Present surface ─────────────────────────────────────────────────────
@@ -1361,6 +1384,15 @@ static void opts_at_flip(uint32_t flip)
                     xbox_PacingMode() == XBOX_PACING_SLEEP ? "sleep" : "spin");
             continue;
         }
+        if (e->ao >= 0) {
+            /* As the menu's toggle (enhance_menu.c set_ao): the backends
+             * read it at their next flip. */
+            struct nv2a_ao_cfg c = *nv2a_ao_cfg();
+            c.on = e->ao;
+            nv2a_ao_cfg_set(&c);
+            fprintf(stderr, "[PB] opts_at: render.ao=%d\n", e->ao);
+            continue;
+        }
         o = *nv2a_host_opts();
         if (e->mask & NV2A_OPT_SCALE) o.render_scale = e->o.render_scale;
         if (e->mask & NV2A_OPT_FILTER) o.present_filter = e->o.present_filter;
@@ -1369,6 +1401,7 @@ static void opts_at_flip(uint32_t flip)
         if (e->mask & NV2A_OPT_MOVIE) o.movie_mode = e->o.movie_mode;
         if (e->mask & NV2A_OPT_OVERSCAN) o.overscan = e->o.overscan;
         if (e->mask & NV2A_OPT_SNAP2D) o.snap_2d = e->o.snap_2d;
+        if (e->mask & NV2A_OPT_DETILE) o.detile = e->o.detile;
         nv2a_host_opts_request(&o, e->mask);
     }
 }
@@ -1387,6 +1420,10 @@ static void present_pick(void)
     uint32_t stale_w = 0, stale_h = 0;
     int i, pass, at_disp, best = -1, rule = 0;
 
+    /* render.scale is fitted to the display mode, which only a mode set
+     * moves (a presented target can grow with any clip): here, before the
+     * backend's on_flip, so a refit applies in this flip's opts apply. */
+    nv2a_host_scale_frame(disp_w, disp_h);
     /* Field pitch only if no surface since the last mode set has had the
      * display's own. */
     if (gen != s_mode_gen) {
@@ -1542,9 +1579,9 @@ static void present_pick(void)
 }
 
 /* RECOMP_FB_DUMP at a flip: the surface that flip presents, at its own size
- * and pitch, as <prefix>NNN.bmp in the same sequence as dump_surface_bmp. */
+ * and pitch, as <prefix>NNN.png in the same sequence as dump_surface_bmp. */
 static int s_bmp_seq;
-static int write_present_bmp(const char *path)
+static int write_present_dump(const char *path)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     uint32_t bpp = s_present.w ? s_present.pitch / s_present.w : 0;
@@ -1556,7 +1593,7 @@ static int write_present_bmp(const char *path)
     be = nv2a_pb_get_backend();
     if (be->sync_guest)
         be->sync_guest(s_present.offset, s_present.pitch, s_present.w, s_present.h);
-    return write_bmp_at(path, mem + dma_resolve(s_present.offset), s_present.pitch,
+    return write_dump_at(path, mem + dma_resolve(s_present.offset), s_present.pitch,
                         s_present.w, s_present.h, bpp, 0);
 }
 
@@ -1569,14 +1606,14 @@ static void dump_present_bmp(void)
     /* Check the format before taking a number, so the numbering has no gaps. */
     if (!prefix || !s_present.offset || (bpp != 2 && bpp != 4))
         return;
-    snprintf(path, sizeof path, "%s%03d.bmp", prefix, s_bmp_seq++);
-    if (write_present_bmp(path) && s_bmp_seq == 1)
+    snprintf(path, sizeof path, "%s%03d%s", prefix, s_bmp_seq++, img_dump_ext());
+    if (write_present_dump(path) && s_bmp_seq == 1)
         fprintf(stderr, "  [GPU] framebuffer dump: %s (%ux%u from 0x%08X)\n",
                 path, s_present.w, s_present.h, s_present.offset);
 }
 
 /* RECOMP_FB_DUMP_AT=<flips>: the frame each listed flip presents, as
- * <prefix>flip_NNNNN.bmp named by the flip number (the number
+ * <prefix>flip_NNNNN.png named by the flip number (the number
  * RECOMP_FLIP_LOG prints), whatever else dumps in between. <flips> is a comma
  * list of numbers and ranges (a-b), up to DUMP_AT_MAX items; the rest are
  * counted and reported, not dumped. Flip N is the frame
@@ -1667,8 +1704,8 @@ static void fb_prog_write_ring(const char *prefix)
 
     for (i = 0; prefix && i < s_fbp.ring.count; i++) {
         const struct nv2a_fb_frame *f = nv2a_fb_ring_get(&s_fbp.ring, i);
-        snprintf(path, sizeof path, "%sflip_%05u.bmp", prefix, f->flip);
-        if (!write_bmp_at(path, f->px, f->pitch, f->w, f->h, f->bpp, 0))
+        snprintf(path, sizeof path, "%sflip_%05u%s", prefix, f->flip, img_dump_ext());
+        if (!write_dump_at(path, f->px, f->pitch, f->w, f->h, f->bpp, 0))
             fprintf(stderr, "  [GPU] flip %u: fb_dump_prog dump failed\n", f->flip);
     }
     nv2a_fb_ring_free(&s_fbp.ring);
@@ -1717,8 +1754,8 @@ static void dump_at_flip(uint32_t flip)
     }
     if (!here || !prefix || !nv2a_pb_dump_at_listed(flip))
         return;
-    snprintf(path, sizeof path, "%sflip_%05u.bmp", prefix, flip);
-    if (!write_present_bmp(path))
+    snprintf(path, sizeof path, "%sflip_%05u%s", prefix, flip, img_dump_ext());
+    if (!write_present_dump(path))
         fprintf(stderr, "  [GPU] flip %u: fb_dump_at dump failed\n", flip);
 }
 
@@ -1736,7 +1773,7 @@ static void cap_at_flip(uint32_t flip)
         int slot;
         if ((be == nv2a_pb_cpu_backend() || be->writes_back)
             && (slot = nv2a_cap_take(flip, path, sizeof path)) >= 0)
-            nv2a_cap_done(slot, write_present_bmp(path));
+            nv2a_cap_done(slot, write_present_dump(path));
     }
     nv2a_cap_note_flip(flip);
 #else
@@ -1744,82 +1781,34 @@ static void cap_at_flip(uint32_t flip)
 #endif
 }
 
-/* Write the current surface out as a 24-bit BMP.
+/* Write the current surface out as a debug image (write_dump_at).
  *
  * A framebuffer window needs someone watching it. A file does not, which makes
  * this the only way to check what a title actually rendered on a machine you
  * are not sitting at -- and the only way to put a picture in a bug report.
- *
- * ponytail: bottom-up 24bpp BMP, no palette, no compression. That is the one
- * format every viewer reads and it is 30 lines; PNG would need a dependency.
  */
 static void dump_surface_bmp(void)
 {
     const char *prefix = recomp_env(RENV_FB_DUMP);
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-    uint32_t bpp = surface_bpp();
+    uint32_t bpp = surface_bpp(), off;
     char path[512];
-    uint32_t w = s_gpu.clip_w, h = s_gpu.clip_h, y, x;
-    uint32_t row_bytes, pad, filesz;
-    uint8_t hdr[54];
-    FILE *f;
+    uint32_t w = s_gpu.clip_w, h = s_gpu.clip_h;
 
     if (!prefix || !w || !h || (bpp != 2 && bpp != 4) || !s_gpu.color_offset)
         return;
+    off = s_gpu.drawn_offset ? s_gpu.drawn_offset : s_gpu.color_offset;
     {
         const struct nv2a_pb_backend *be = nv2a_pb_get_backend();
         if (be->sync_guest)
-            be->sync_guest(s_gpu.drawn_offset ? s_gpu.drawn_offset : s_gpu.color_offset,
-                           s_gpu.pitch, s_gpu.clip_x + w, s_gpu.clip_y + h);
+            be->sync_guest(off, s_gpu.pitch, s_gpu.clip_x + w, s_gpu.clip_y + h);
     }
 
-    row_bytes = w * 3;
-    pad = (4 - (row_bytes & 3)) & 3;
-    filesz = 54 + (row_bytes + pad) * h;
-
-    snprintf(path, sizeof path, "%s%03d.bmp", prefix, s_bmp_seq++);
-    f = fopen(path, "wb");
-    if (!f)
+    snprintf(path, sizeof path, "%s%03d%s", prefix, s_bmp_seq++, img_dump_ext());
+    if (!write_dump_at(path, mem + dma_resolve(off) + (size_t)s_gpu.clip_y * s_gpu.pitch
+                                 + (size_t)s_gpu.clip_x * bpp,
+                       s_gpu.pitch, w, h, bpp, 0))
         return;
-
-    memset(hdr, 0, sizeof hdr);
-    hdr[0] = 'B'; hdr[1] = 'M';
-    memcpy(hdr + 2, &filesz, 4);
-    hdr[10] = 54;
-    hdr[14] = 40;
-    memcpy(hdr + 18, &w, 4);
-    memcpy(hdr + 22, &h, 4);
-    hdr[26] = 1;
-    hdr[28] = 24;
-    fwrite(hdr, 1, sizeof hdr, f);
-
-    /* BMP rows run bottom-up. */
-    for (y = h; y-- > 0; ) {
-        const uint8_t *row = mem + dma_resolve(s_gpu.drawn_offset
-                                                ? s_gpu.drawn_offset
-                                                : s_gpu.color_offset)
-                           + (size_t)(s_gpu.clip_y + y) * s_gpu.pitch;
-        for (x = 0; x < w; x++) {
-            uint8_t bgr[3];
-            if (bpp == 4) {
-                uint32_t v = ((const uint32_t *)row)[s_gpu.clip_x + x];
-                bgr[0] = (uint8_t)(v);
-                bgr[1] = (uint8_t)(v >> 8);
-                bgr[2] = (uint8_t)(v >> 16);
-            } else {
-                uint16_t v = ((const uint16_t *)row)[s_gpu.clip_x + x];
-                bgr[0] = (uint8_t)(( v        & 0x1F) << 3);
-                bgr[1] = (uint8_t)(((v >>  5) & 0x3F) << 2);
-                bgr[2] = (uint8_t)(((v >> 11) & 0x1F) << 3);
-            }
-            fwrite(bgr, 1, 3, f);
-        }
-        if (pad) {
-            static const uint8_t zero[3] = {0, 0, 0};
-            fwrite(zero, 1, pad, f);
-        }
-    }
-    fclose(f);
     if (s_bmp_seq == 1)
         fprintf(stderr, "  [GPU] framebuffer dump: %s (%ux%u from 0x%08X %ubpp)\n",
                 path, w, h, s_gpu.color_offset, bpp);
@@ -2201,7 +2190,7 @@ static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb)
     return sample_tex(&s_gpu.tex, u, v, argb);
 }
 
-/* Write a bound texture out as a BMP, through the sampler rather than around it.
+/* Write a bound texture out as an image (img_dump.h), through the sampler rather than around it.
  *
  * "Which texture is this" is not answerable from an address and a format, and
  * it is the question behind most of the ones that matter -- is that a font
@@ -2218,50 +2207,30 @@ static void dump_texture_bmp(uint32_t seq)
 {
     const char *prefix = recomp_env(RENV_TEX_DUMP);
     uint32_t w = s_gpu.tex.width, h = s_gpu.tex.height, x, y;
-    uint32_t row_bytes, pad, filesz;
-    uint8_t hdr[54];
     char path[512];
-    FILE *f;
+    uint8_t *px, *d;
+    int ok;
 
-    if (!prefix || !w || !h || w > 4096 || h > 4096)
+    if (!prefix || !w || !h || w > 4096 || h > 4096 || !(px = (uint8_t *)malloc((size_t)w * h * 3)))
         return;
-    row_bytes = w * 3;
-    pad = (4 - (row_bytes & 3)) & 3;
-    filesz = 54 + (row_bytes + pad) * h;
-
-    snprintf(path, sizeof path, "%s%02u_%08X_fmt%02X.bmp",
-             prefix, seq, s_gpu.tex.offset, s_gpu.tex.color);
-    f = fopen(path, "wb");
-    if (!f)
-        return;
-    memset(hdr, 0, sizeof hdr);
-    hdr[0] = 'B'; hdr[1] = 'M';
-    memcpy(hdr + 2, &filesz, 4);
-    hdr[10] = 54; hdr[14] = 40;
-    memcpy(hdr + 18, &w, 4);
-    memcpy(hdr + 22, &h, 4);
-    hdr[26] = 1; hdr[28] = 24;
-    fwrite(hdr, 1, sizeof hdr, f);
-
-    for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
+    for (y = 0, d = px; y < h; y++) {
+        for (x = 0; x < w; x++, d += 3) {
             uint32_t argb = 0, a;
-            uint8_t px[3];
-            if (!sample_texture(x, h - 1 - y, &argb))
+            if (!sample_texture(x, y, &argb))
                 argb = 0;
             a = (argb >> 24) & 0xFFu;
             /* over mid-grey, so an alpha-only page is visible either way */
-            px[0] = (uint8_t)(((argb & 0xFFu) * a + 128u * (255u - a)) / 255u);
-            px[1] = (uint8_t)((((argb >> 8) & 0xFFu) * a + 128u * (255u - a)) / 255u);
-            px[2] = (uint8_t)((((argb >> 16) & 0xFFu) * a + 128u * (255u - a)) / 255u);
-            fwrite(px, 1, 3, f);
-        }
-        if (pad) {
-            static const uint8_t zero[3] = {0, 0, 0};
-            fwrite(zero, 1, pad, f);
+            d[0] = (uint8_t)(((argb & 0xFFu) * a + 128u * (255u - a)) / 255u);
+            d[1] = (uint8_t)((((argb >> 8) & 0xFFu) * a + 128u * (255u - a)) / 255u);
+            d[2] = (uint8_t)((((argb >> 16) & 0xFFu) * a + 128u * (255u - a)) / 255u);
         }
     }
-    fclose(f);
+    snprintf(path, sizeof path, "%s%02u_%08X_fmt%02X%s",
+             prefix, seq, s_gpu.tex.offset, s_gpu.tex.color, img_dump_ext());
+    ok = img_dump_write(path, px, (size_t)w * 3, w, h, 3, 0);
+    free(px);
+    if (!ok)
+        return;
     fprintf(stderr, "  [TEXDUMP] %s (%ux%u fmt 0x%02X)\n",
             path, w, h, s_gpu.tex.color);
     fflush(stderr);
@@ -2832,6 +2801,8 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
 #define NV097_SET_CLIP_MIN_M                0x0394
 #define NV097_SET_CLIP_MAX_M                0x0398
 #define NV097_SET_ZMIN_MAX_CONTROL_M        0x1D78
+#define NV097_SET_SHADOW_ZSLOPE_THRESHOLD_M 0x1E68
+#define NV097_SET_SHADOW_DEPTH_FUNC_M       0x1E6C
 
 /* Transform-context rows (xemu nv2a_regs.h NV_IGRAPH_XF_XFCTX_*). */
 #define XF_VPSCL 0x3A
@@ -2878,18 +2849,9 @@ static int vsh_method(uint32_t method, uint32_t param)
         nv2a_ff_init(&s_vsh.ff);
         s_vsh.ff_ready = 1;
     }
-    if (nv2a_ff_method(&s_vsh.ff, method, param))
-        return 1;
-    switch (method) {
-    case 0x03B8: s_vsh.spec_enable = param != 0; return 1;  /* SET_SPECULAR_ENABLE */
-    case 0x0294: s_vsh.light_ctl = param; return 1;         /* SET_LIGHT_CONTROL */
-    case 0x029C: s_vsh.fog_mode = param; return 1;          /* SET_FOG_MODE */
-    case 0x02A0: s_vsh.fog_gen = param; return 1;           /* SET_FOG_GEN_MODE */
-    case 0x09C0: case 0x09C4: case 0x09C8:          /* SET_FOG_PARAMS */
-        s_vsh.fog_param[(method - 0x09C0) / 4] = u2f(param); return 1;
-    case 0x17F8: s_vsh.clip_plane_mode = param; return 1; /* SET_SHADER_CLIP_PLANE_MODE */
-    default: break;
-    }
+    /* The program and constant uploads first: most of a frame's methods
+     * (nv2a_pb_exec_run takes the longer runs), and no fixed-function
+     * register shares their window. */
     if (method >= NV097_SET_TRANSFORM_PROGRAM_M
             && method < NV097_SET_TRANSFORM_PROGRAM_M + 0x80) {
         uint32_t comp = ((method - NV097_SET_TRANSFORM_PROGRAM_M) / 4) & 3;
@@ -2911,6 +2873,18 @@ static int vsh_method(uint32_t method, uint32_t param)
             s_vsh.cload++;
         s_vsh.const_dwords++;
         return 1;
+    }
+    if (nv2a_ff_method(&s_vsh.ff, method, param))
+        return 1;
+    switch (method) {
+    case 0x03B8: s_vsh.spec_enable = param != 0; return 1;  /* SET_SPECULAR_ENABLE */
+    case 0x0294: s_vsh.light_ctl = param; return 1;         /* SET_LIGHT_CONTROL */
+    case 0x029C: s_vsh.fog_mode = param; return 1;          /* SET_FOG_MODE */
+    case 0x02A0: s_vsh.fog_gen = param; return 1;           /* SET_FOG_GEN_MODE */
+    case 0x09C0: case 0x09C4: case 0x09C8:          /* SET_FOG_PARAMS */
+        s_vsh.fog_param[(method - 0x09C0) / 4] = u2f(param); return 1;
+    case 0x17F8: s_vsh.clip_plane_mode = param; return 1; /* SET_SHADER_CLIP_PLANE_MODE */
+    default: break;
     }
     /* The viewport, matrix, plane and eye methods are not separate registers:
      * they write the transform context, which is the same memory as the
@@ -3001,6 +2975,8 @@ static int vsh_method(uint32_t method, uint32_t param)
     case NV097_SET_CLIP_MIN_M: s_vsh.clip_min = u2f(param); s_vsh.clip_set |= 1; return 1;
     case NV097_SET_CLIP_MAX_M: s_vsh.clip_max = u2f(param); s_vsh.clip_set |= 2; return 1;
     case NV097_SET_ZMIN_MAX_CONTROL_M:  s_vsh.zminmax_ctl = param;     return 1;
+    case NV097_SET_SHADOW_ZSLOPE_THRESHOLD_M: s_vsh.shadow_zslope = param; return 1;
+    case NV097_SET_SHADOW_DEPTH_FUNC_M: s_vsh.shadow_func = param & 7u; return 1;
     case NV097_SET_TRANSFORM_EXECUTION_MODE_M:
         s_vsh.mode = param;
         s_vsh.mode_sets++;
@@ -3028,7 +3004,12 @@ static int vsh_method(uint32_t method, uint32_t param)
     case NV097_SET_DEPTH_FUNC_M:        s_vsh.depth_func = param;       return 1;
     case NV097_SET_DEPTH_MASK_M:        s_vsh.depth_mask = param != 0;  return 1;
     case NV097_SET_SURFACE_ZETA_OFFSET_M: s_vsh.zeta_offset = param;    return 1;
-    case NV097_SET_ZSTENCIL_CLEAR_VALUE_M: s_vsh.zclear = param;        return 1;
+    case NV097_SET_ZSTENCIL_CLEAR_VALUE_M:
+        /* Also PGRAPH's copy: D3D's InsertCallback carries the callback
+         * pointer in it, read back by the notify's handler. */
+        s_vsh.zclear = param;
+        xbox_Nv2aGrMirrorClear(1, param);
+        return 1;
     case NV097_SET_STENCIL_TEST_ENABLE_M: s_vsh.stencil_enable = param != 0; return 1;
     case NV097_SET_STENCIL_MASK_M:      s_vsh.stencil_wmask = param & 0xFFu; return 1;
     case NV097_SET_STENCIL_FUNC_M:      s_vsh.stencil_func = param & 0xFu;   return 1;
@@ -3140,8 +3121,10 @@ static struct {
  * title's slots and rows back before the next method. Returns 1 if it did,
  * 0 for a batch that is not this path's, and -1 for one whose program does
  * not fit the 136 slots: drawn as screen space its object-space vertices
- * would only smear rectangles over the frame, so the caller skips it. */
-static int ff_begin(void)
+ * would only smear rectangles over the frame, so the caller skips it.
+ * probe: the walker's question at a batch's END (merge_on), before the
+ * draw's own ff_begin; it leaves the batch counts to the draw. */
+static int ff_begin(int probe)
 {
     uint64_t key;
     uint32_t fields[NV2A_FF_KEY_WORDS];
@@ -3190,6 +3173,8 @@ static int ff_begin(void)
                     s_vsh.ff.texmat[3], s_vsh.ff.fog_enable, s_vsh.ff.fog_gen);
     }
     if (s_ff_cache[e].n <= 0) {
+        if (probe)
+            return -1;
         if (s_vsh.ff_too_long++ == 0)
             fprintf(stderr, "  [VSH] a fixed-function program (lighting %u,"
                             " mask 0x%X) needs more than %d slots: its batches"
@@ -3208,7 +3193,8 @@ static int ff_begin(void)
     s_vsh.start = 0;
     s_vsh.prog_dwords = 0x80000000u | s_ff_cache[e].serial;
     s_ff_active = 1;
-    s_vsh.batches_ff++;
+    if (!probe)
+        s_vsh.batches_ff++;
     return 1;
 }
 
@@ -3222,6 +3208,146 @@ static void ff_end(void)
     s_vsh.start = s_ff_save.start;
     s_vsh.prog_dwords = s_ff_save.prog_dwords;
     s_ff_active = 0;
+}
+
+/* Lit colours over a title's program (the rule and its evidence:
+ * nv2a_vsh_ff.h). With a program running and lighting, specular and
+ * separate specular all on, NV2A writes the fixed-function lit colours over
+ * the program's oD0 and oD1. lit_begin puts the title's program with
+ * nv2a_ff_lit_over's tail behind it in slots 0.., and the tail's light
+ * constants in a window of rows the program never reads, so the CPU
+ * interpreter and both translators run it as any program; lit_end puts the
+ * slots and rows back. A program the tail cannot join (a relative constant
+ * read, no free window, too long) keeps its own colours and is counted.
+ * RECOMP_PB_FF=0 turns it off with the rest of the synthesis. */
+#define LIT_CACHE 16
+static struct {
+    uint32_t prog_dwords, start, serial;
+    uint32_t fields[NV2A_FF_KEY_WORDS];
+    int      n, base, rows;              /* n <= 0: refused, the reason */
+    uint32_t prog[NV2A_VSH_SLOTS][4];
+} s_lit_cache[LIT_CACHE];
+static int s_lit_cache_n, s_lit_cache_next, s_lit_active;
+
+static struct {
+    uint32_t prog[NV2A_VSH_SLOTS][4];
+    float    c[NV2A_VSH_CONSTANTS][4];
+    uint32_t start, prog_dwords;
+    int      n, base, rows;
+} s_lit_save;
+
+static const char *lit_reason(int n)
+{
+    switch (n) {
+    case NV2A_FF_LIT_NO_FINAL: return "no FINAL";
+    case NV2A_FF_LIT_RELATIVE: return "a relative constant read";
+    case NV2A_FF_LIT_NO_ROOM:  return "no free constant rows";
+    default:                   return "too long for the slots";
+    }
+}
+
+static void lit_begin(void)
+{
+    uint32_t fields[NV2A_FF_KEY_WORDS];
+    int i, e = -1;
+
+    if ((s_vsh.mode & 3u) != 2u || !vsh_enabled() || !s_vsh.ff_ready)
+        return;
+    if (!s_vsh.ff.lighting)
+        return;
+    s_vsh.batches_prog_lit += s_draw_batches;
+    s_vsh.ff.light_ctl = s_vsh.light_ctl;
+    s_vsh.ff.spec_enable = s_vsh.spec_enable;
+    if (!nv2a_ff_lit_replaces(s_vsh.mode, &s_vsh.ff) || !ff_enabled())
+        return;
+    if (s_vsh.cxt_write) {
+        /* The program may write any row, the window's included. */
+        if (s_vsh.lit_refused == 0)
+            fprintf(stderr, "  [VSH] lit colours over a program:"
+                            " not with constant writes on; kept its own\n");
+        s_vsh.lit_refused += s_draw_batches;
+        return;
+    }
+    nv2a_ff_key_fields(&s_vsh.ff, fields);
+    for (i = 0; i < s_lit_cache_n; i++)
+        if (s_lit_cache[i].prog_dwords == s_vsh.prog_dwords
+                && s_lit_cache[i].start == s_vsh.start
+                && !memcmp(s_lit_cache[i].fields, fields, sizeof fields)) {
+            e = i;
+            break;
+        }
+    if (e < 0) {
+        uint32_t len, h = nv2a_vsh_program_hash(&s_vsh, &len);
+        if (s_lit_cache_n < LIT_CACHE)
+            e = s_lit_cache_n++;
+        else {
+            e = s_lit_cache_next;
+            s_lit_cache_next = (s_lit_cache_next + 1) % LIT_CACHE;
+        }
+        s_lit_cache[e].prog_dwords = s_vsh.prog_dwords;
+        s_lit_cache[e].start = s_vsh.start;
+        memcpy(s_lit_cache[e].fields, fields, sizeof fields);
+        s_lit_cache[e].serial = ++s_ff_serial;
+        s_lit_cache[e].rows = nv2a_ff_lit_rows(&s_vsh.ff);
+        s_lit_cache[e].n = nv2a_ff_lit_over(&s_vsh.ff,
+                (const uint32_t (*)[4])s_vsh.prog, s_vsh.start,
+                s_lit_cache[e].prog, &s_lit_cache[e].base);
+        /* Which titles reach this state at all is the open question, so
+         * the first programs say so whatever the trace setting. */
+        {
+            static int said;
+            if (said++ < 8)
+                fprintf(stderr, "  [VSH] lit colours over program %08X"
+                                " (light mask 0x%X, light control"
+                                " 0x%X): %s%d slots, constants c[%d..%d]\n",
+                        h, s_vsh.ff.light_mask, s_vsh.light_ctl,
+                        s_lit_cache[e].n > 0 ? "" : "refused, ",
+                        s_lit_cache[e].n > 0 ? s_lit_cache[e].n : (int)len,
+                        s_lit_cache[e].n > 0 ? s_lit_cache[e].base : -1,
+                        s_lit_cache[e].n > 0
+                            ? s_lit_cache[e].base + s_lit_cache[e].rows - 1 : -1);
+            if (s_lit_cache[e].n <= 0 && said <= 8)
+                fprintf(stderr, "  [VSH]   refused: %s; the program keeps its"
+                                " own oD0/oD1\n", lit_reason(s_lit_cache[e].n));
+        }
+    }
+    if (s_lit_cache[e].n <= 0) {
+        s_vsh.lit_refused += s_draw_batches;
+        return;
+    }
+    s_lit_save.n = s_lit_cache[e].n;
+    s_lit_save.base = s_lit_cache[e].base;
+    s_lit_save.rows = s_lit_cache[e].rows;
+    s_lit_save.start = s_vsh.start;
+    s_lit_save.prog_dwords = s_vsh.prog_dwords;
+    memcpy(s_lit_save.prog, s_vsh.prog, (size_t)s_lit_save.n * sizeof s_vsh.prog[0]);
+    memcpy(s_lit_save.c, &s_vsh.c[s_lit_save.base],
+           (size_t)s_lit_save.rows * sizeof s_vsh.c[0]);
+    memcpy(s_vsh.prog, s_lit_cache[e].prog, (size_t)s_lit_save.n * sizeof s_vsh.prog[0]);
+    {
+        float lc[NV2A_FF_LC_ROWS][4];
+        nv2a_ff_consts(&s_vsh.ff, lc);
+        memcpy(&s_vsh.c[s_lit_save.base], lc,
+               (size_t)s_lit_save.rows * sizeof s_vsh.c[0]);
+    }
+    s_vsh_cgen++;
+    s_vsh.start = 0;
+    s_vsh.prog_dwords = 0xC0000000u | s_lit_cache[e].serial;
+    s_lit_active = 1;
+    s_vsh.batches_lit += s_draw_batches;
+}
+
+static void lit_end(void)
+{
+    if (!s_lit_active)
+        return;
+    memcpy(s_vsh.prog, s_lit_save.prog, (size_t)s_lit_save.n * sizeof s_vsh.prog[0]);
+    memcpy(&s_vsh.c[s_lit_save.base], s_lit_save.c,
+           (size_t)s_lit_save.rows * sizeof s_vsh.c[0]);
+    s_vsh_cgen++;
+    s_vsh.start = s_lit_save.start;
+    s_vsh.prog_dwords = s_lit_save.prog_dwords;
+    s_lit_active = 0;
 }
 
 /* Track the program a batch runs, for the report and for RECOMP_VSH_TRACE.
@@ -3332,17 +3458,24 @@ static void vsh_transform(uint32_t index, XfVert *xv)
     xv->z = o.o[NV2A_VSH_O_POS][2];
     xv->w = o.o[NV2A_VSH_O_POS][3];
     /* oPos.w == 0 means a program that never divided by w (x, y, z are
-     * already surface units): use w = 1, as the D3D11/Metal epilogues do and
-     * as xemu's clampAwayZeroInf keeps such a vertex in front of the eye.
-     * 1 rather than xemu's 2^-64: 1/w then cannot overflow the CPU LOD
-     * quotient, and the triangle keeps the unit-w fast path. */
-    if (xv->w == 0.0f)
+     * already surface units): use w = 1, as xemu's clampAwayZeroInf keeps
+     * such a vertex in front of the eye. 1 rather than xemu's 2^-64: 1/w
+     * then cannot overflow the CPU LOD quotient, and the triangle keeps the
+     * unit-w fast path. +inf is the reciprocal of a pre-transformed vertex's
+     * 0 RHW (2D quads, movies) and is drawn at w = 1 too (upstream
+     * b43e8dbf); the "finite" test below would otherwise drop it. The
+     * D3D11 and Metal epilogues (d3d8_vsh_hlsl.c, d3d8_vsh_msl.c) map both
+     * the same way. */
+    if (xv->w == 0.0f || (isinf(xv->w) && xv->w > 0.0f))
         xv->w = 1.0f;
     for (k = 0; k < 4; k++) {
         float c = o.o[NV2A_VSH_O_D0][k], s = o.o[NV2A_VSH_O_D1][k];
         int t;
-        xv->d0[k] = c < 0.0f ? 0.0f : c > 1.0f ? 1.0f : c;
-        xv->d1[k] = s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
+        /* NaN -> 1 before the clamp (xemu's NaNToOne), as the GPU
+         * epilogues' nv_col do: a NaN would otherwise reach the colour
+         * pack's float -> uint cast, which is undefined. */
+        xv->d0[k] = c != c ? 1.0f : c < 0.0f ? 0.0f : c > 1.0f ? 1.0f : c;
+        xv->d1[k] = s != s ? 1.0f : s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
         for (t = 0; t < 4; t++)
             xv->t[t][k] = o.o[NV2A_VSH_O_T0 + t][k];
     }
@@ -3555,9 +3688,11 @@ static struct {
  * nv2a_pb_scan (the walk, decode and every backend hook it calls) and, inside
  * that, in the backend's on_draw, per flip. nv2a_pb_scan.c brackets each scan
  * with nv2a_pb_perf_scan_begin/end; the line is printed and reset at the flip,
- * which arrives inside a scan, so the open scan is counted up to that point. */
+ * which arrives inside a scan, so the open scan is counted up to that point.
+ * settle is the occlusion settle's wait in the walk (reports_settle, off
+ * nv2a_occ_wait_us), kept out of decode, which it made look slower. */
 static struct {
-    uint64_t scan, draw, flip, scan_t0, flip_t0;
+    uint64_t scan, draw, flip, settle, scan_t0, flip_t0;
     uint32_t methods, batches;
     uint32_t draws;     /* backend draws: batches less those merged (nv2a_merge) */
 } s_perf;
@@ -5876,6 +6011,10 @@ static void vsh_report(void)
             s_vsh.batches_ff, s_vsh.ff_programs, s_vsh.ff_too_long,
             s_vsh.ff_composite ? "" : "  [no composite matrix sent]",
             ff_enabled() ? "" : "  [pb_ff=0: off]");
+    fprintf(stderr, "[VSH] lit colours over programs: %u program"
+                    " batches with lighting on, %u with their oD0/oD1"
+                    " replaced, %u refused\n",
+            s_vsh.batches_prog_lit, s_vsh.batches_lit, s_vsh.lit_refused);
     tex_log_report();
     fprintf(stderr, "[VSH] clipping %s: %llu tris clipped (%llu partly behind"
                     " the eye, %llu wholly behind, %llu guard band, %llu z) ->"
@@ -5954,32 +6093,8 @@ static void raster_batch(void);
 
 static void ab_write_bmp(const char *path, const uint8_t *surf, uint32_t bpp)
 {
-    uint32_t w = s_gpu.clip_x + s_gpu.clip_w, h = s_gpu.clip_y + s_gpu.clip_h, x, y;
-    uint32_t row = w * 3, pad = (4 - (row & 3)) & 3, fsz = 54 + (row + pad) * h;
-    uint8_t hdr[54] = {0}, px[3], z[3] = {0};
-    FILE *f = fopen(path, "wb");
-    if (!f)
-        return;
-    hdr[0] = 'B'; hdr[1] = 'M'; memcpy(hdr + 2, &fsz, 4); hdr[10] = 54;
-    hdr[14] = 40; memcpy(hdr + 18, &w, 4); memcpy(hdr + 22, &h, 4);
-    hdr[26] = 1; hdr[28] = 24;
-    fwrite(hdr, 1, 54, f);
-    for (y = h; y-- > 0; ) {
-        const uint8_t *r = surf + (size_t)y * s_gpu.pitch;
-        for (x = 0; x < w; x++) {
-            if (bpp == 4) {
-                px[0] = r[x*4]; px[1] = r[x*4+1]; px[2] = r[x*4+2];
-            } else {
-                uint16_t t = ((const uint16_t *)r)[x];
-                px[0] = (uint8_t)((t & 0x1F) << 3);
-                px[1] = (uint8_t)(((t >> 5) & 0x3F) << 2);
-                px[2] = (uint8_t)((t >> 11) << 3);
-            }
-            fwrite(px, 1, 3, f);
-        }
-        fwrite(z, 1, pad, f);
-    }
-    fclose(f);
+    write_dump_at(path, surf, s_gpu.pitch, s_gpu.clip_x + s_gpu.clip_w,
+                  s_gpu.clip_y + s_gpu.clip_h, bpp, 0);
 }
 
 static void raster_batch_ab(void)
@@ -6027,7 +6142,7 @@ static void raster_batch_ab(void)
     s_vsh_ab_batches++;
     if (diff) {
         /* RECOMP_PB_VSH_AB_DUMP=<prefix>: both versions of the first
-         * differing batch per texture, as <prefix>NNN_old/new.bmp. */
+         * differing batch per texture, as <prefix>NNN_old/new.png. */
         const char *pre = recomp_env(RENV_PB_VSH_AB_DUMP);
         static uint32_t seen[16];
         static int nseen;
@@ -6040,11 +6155,11 @@ static void raster_batch_ab(void)
             char path[512];
             if (!have && nseen < 16)
                 seen[nseen++] = s_gpu.tex.offset;
-            snprintf(path, sizeof path, "%s%03llu_old.bmp", pre,
-                     (unsigned long long)s_vsh_ab_batches);
+            snprintf(path, sizeof path, "%s%03llu_old%s", pre,
+                     (unsigned long long)s_vsh_ab_batches, img_dump_ext());
             ab_write_bmp(path, old, bpp);
-            snprintf(path, sizeof path, "%s%03llu_new.bmp", pre,
-                     (unsigned long long)s_vsh_ab_batches);
+            snprintf(path, sizeof path, "%s%03llu_new%s", pre,
+                     (unsigned long long)s_vsh_ab_batches, img_dump_ext());
             ab_write_bmp(path, s_surface, bpp);
         }
         s_vsh_ab_diff_batches++;
@@ -6202,8 +6317,11 @@ static const struct nv2a_pb_backend s_cpu_backend = {
     cpu_on_flip,                         /* on_flip   */
 };
 static const struct nv2a_pb_backend *s_backend = &s_cpu_backend;
-/* A GET_REPORT the backend took and has not been polled for since. */
+/* A GET_REPORT the backend took and has not been polled for since, and
+ * where the walk stood (nv2a_pb_scan_top_va) when the first of them was
+ * taken: a checkpoint that defers on them stops GET there. */
 static int s_report_owed;
+static uint32_t s_report_owed_va;
 
 /* The title can read a deferred report as soon as the walker hands back
  * anything it waits on: a semaphore release, GET at the end of the walk.
@@ -6213,9 +6331,45 @@ static void reports_settle(void)
 {
     if (s_report_owed) {
         s_report_owed = 0;
-        if (s_backend->on_poll)
+        if (s_backend->on_poll) {
+            uint64_t t = nv2a_pb_cost_start(), w = nv2a_occ_wait_us;
             s_backend->on_poll();
+            nv2a_pb_cost_add(t, NV2A_COST_D_POLL);
+            s_perf.settle += (nv2a_occ_wait_us - w) * 1000u;
+        }
     }
+    /* The releases that waited on those reports (occ_sema_defer), now
+     * that the reports are in memory, then the waiters' wake. */
+    if (s_sema_q.n) {
+        uint64_t t;
+        s_sema_written_value = s_sema_q.value[s_sema_q.n - 1];
+        nv2a_sema_queue_drain(&s_sema_q, (uint8_t *)xbox_GetMemoryOffset());
+        t = nv2a_pb_cost_start();
+        xbox_SpinWake();
+        nv2a_pb_cost_add(t, NV2A_COST_D_WAKE);
+    }
+}
+
+/* At a semaphore release under occ_sema_defer: 1 when its write waits in
+ * s_sema_q for the reports before it (nv2a_sema_defers), 0 when the
+ * release settles and writes now. The ask is the checkpoint's: a poll
+ * without a wait. */
+static int sema_release_defers(uint32_t va, uint32_t value)
+{
+    uint64_t t;
+    int pend;
+
+    if (!nv2a_sema_defer_asks(sema_defer_on(), s_report_owed)
+        || !s_backend->on_report_pending || s_sema_q.n >= NV2A_SEMA_QUEUE_MAX)
+        return 0;
+    t = nv2a_pb_cost_start();
+    pend = s_backend->on_report_pending();
+    nv2a_pb_cost_add(t, NV2A_COST_D_POLL);
+    if (!nv2a_sema_defers(1, s_report_owed, pend, s_sema_q.n))
+        return 0;
+    nv2a_sema_queue_push(&s_sema_q, va, value);
+    s_sema_deferred++;
+    return 1;
 }
 
 /* nv2a_pb_scan, at the end of each walk, before GET is stored. */
@@ -6234,6 +6388,50 @@ void nv2a_pb_exec_checkpoint(void)
     reports_settle();
 }
 
+/* The run-ahead checkpoint's form (RECOMP_DEBUG=occ_ckpt_defer): 0 when a
+ * report taken is still on the GPU (nv2a_ckpt_defers), and the checkpoint
+ * then holds the ack, and GET at nv2a_pb_exec_report_owed_va. Settling here
+ * waited out the GPU's latency mid-walk, ~4 ms a stage1 flip on Proton;
+ * left pending, the walk decodes on while the GPU counts, and a
+ * later checkpoint, the notify raise, a semaphore release, the walk end or
+ * the flip settles it with the same budget. notify_due: a raise follows,
+ * which settles anyway. */
+int nv2a_pb_exec_checkpoint_try(int notify_due)
+{
+    static int defer = -1;
+
+    if (defer < 0)
+        defer = nv2a_occ_defer_on(recomp_env(RENV_OCC_CKPT_DEFER),
+                                  recomp_env_on(RENV_DETERMINISTIC));
+    merge_flush();
+    if (nv2a_ckpt_defer_asks(defer, s_report_owed, notify_due)
+        && s_backend->on_report_pending) {
+        uint64_t t = nv2a_pb_cost_start();
+        int pend = s_backend->on_report_pending();
+        nv2a_pb_cost_add(t, NV2A_COST_D_POLL);
+        if (nv2a_ckpt_defers(defer, s_report_owed, notify_due, pend))
+            return 0;
+    }
+    reports_settle();
+    return 1;
+}
+
+/* Releases occ_sema_defer still queues, settled with their reports; a
+ * no-op with the queue empty (always, with the key off). The notify path
+ * calls it before it waits on the title's handler, which must not find a
+ * fence the walk has passed unwritten. */
+void nv2a_pb_exec_sema_settle(void)
+{
+    if (s_sema_q.n)
+        reports_settle();
+}
+
+/* The walk's place before its oldest owed report; 0 when none is owed. */
+uint32_t nv2a_pb_exec_report_owed_va(void)
+{
+    return s_report_owed ? s_report_owed_va : 0;
+}
+
 int nv2a_pb_exec_flip_held(void)
 {
     return s_flip_hold.held != 0;
@@ -6245,6 +6443,7 @@ static void get_report(uint32_t param)
     static uint32_t fixed = 0x10000;
     uint32_t va, value, phys;
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    int took = 0;
 
     if (fixed_set < 0) {
         const char *e = recomp_env(RENV_ZPASS_FIXED);
@@ -6263,8 +6462,16 @@ static void get_report(uint32_t param)
         note_unhandled(NV097_GET_REPORT, param);
         return;
     }
-    if (!fixed_set && s_backend->on_report && s_backend->on_report(va)) {
+    if (!fixed_set && s_backend->on_report) {
+        uint64_t t = nv2a_pb_cost_start();
+        took = s_backend->on_report(va);
+        nv2a_pb_cost_add(t, NV2A_COST_D_REPORT);
+    }
+    if (took) {
+        extern uint32_t nv2a_pb_scan_top_va(void);
         s_reports++;                       /* the backend completes it */
+        if (!s_report_owed)
+            s_report_owed_va = nv2a_pb_scan_top_va();
         s_report_owed = 1;
         return;
     }
@@ -6528,7 +6735,8 @@ static int fb_prog_count(const char *key, const char *e, uint32_t *out)
     return 0;
 }
 
-/* Each dumped flip is a full BMP (about 1.2 MB at 640x480): a typo such as
+/* Each dumped flip is a full frame (about 1.2 MB at 640x480 as BMP, and a
+ * PNG can be most of that on a noisy frame): a typo such as
  * fb_dump_prog_after=60000 would otherwise write tens of GB. */
 #define FB_PROG_AFTER_MAX 240
 
@@ -6622,9 +6830,11 @@ static void draw_primitive(void)
 {
     float v[4];
     uint32_t i;
+    uint64_t cost_t;
 
     if (!s_gpu.prim || !s_gpu.idx_count)
         return;
+    cost_t = nv2a_pb_cost_start();
     /* Every count here is per guest batch: a merged chain (merge_flush)
      * counts as the s_draw_batches it stands for, drawn or skipped. */
     s_gpu.draws += s_draw_batches;
@@ -6654,10 +6864,11 @@ static void draw_primitive(void)
 
     if (s_gpu.color_keep != 0xFFFFFFFFu)   /* a depth/stencil-only pass draws no colour */
         present_note(0);
-    if (ff_begin() < 0) {
+    if (ff_begin(0) < 0) {
         s_perf.batches += s_draw_batches;
         return;
     }
+    lit_begin();
     vsh_const_dump_draw();
     vsh_note_gpu();
     fb_prog_draw();
@@ -6674,6 +6885,7 @@ static void draw_primitive(void)
         d.inline_bytes = s_gpu.inline_count * 4;
         d.program      = vsh_batch_active();
         d.batches      = s_draw_batches;
+        nv2a_pb_cost_mark(&cost_t, NV2A_COST_PRE);
         if (cpu_px_on()) {
             uint32_t before[4] = {0};
             float zb[4] = {0};
@@ -6696,6 +6908,7 @@ static void draw_primitive(void)
         if (s_backend->writes_back)
             s_gpu_backend_batches += s_draw_batches;
     }
+    lit_end();
     ff_end();
     s_perf.batches += s_draw_batches;
 
@@ -6798,9 +7011,17 @@ static void draw_primitive(void)
  * The title's own attribute table is saved and put back: these offsets and
  * strides are ours, and it has not stopped using its.
  *
- * ponytail: each attribute is padded to a whole dword. That is exact for the
- * float and D3DCOLOR formats every inline batch actually uses; a packed
- * sub-dword attribute would need the unpadded layout.
+ * The payload is packed: each attribute takes its natural size (two bytes a
+ * short, one a byte, four a float or a D3DCOLOR, one dword a CMP) and starts
+ * at a multiple of its component size, as xemu's pgraph_bind_inline_array
+ * lays it out (it rounds the offset up to the component size before and
+ * after each attribute; the second rounding is a no-op, every element being
+ * a whole number of components). So UBYTE3 + float2 puts the floats at 4,
+ * S1x3 + float2 at 8, and the float and D3DCOLOR-only layouts every other
+ * title used are unchanged. Breakdown's captions are QUADS of NORMSHORT2
+ * position + float2 texcoord (12 bytes); padding the shorts to eight bytes
+ * read 16-byte vertices, found three in a 48-byte glyph and the QUADS
+ * converter dropped every one, so no caption ever drew.
  */
 static void draw_inline_array(void)
 {
@@ -6810,17 +7031,13 @@ static void draw_inline_array(void)
     memcpy(saved, s_gpu.attr, sizeof saved);
 
     for (a = 0; a < NV_VERTEX_ATTRS; a++) {
-        uint32_t bytes;
+        uint32_t bytes, comp;
         if (!s_gpu.attr[a].size)
             continue;
-        switch (s_gpu.attr[a].type) {
-        case 0:  bytes = 4;                        break;  /* D3DCOLOR   */
-        case 2:  bytes = 4 * s_gpu.attr[a].size;   break;  /* float      */
-        case 4:  bytes = s_gpu.attr[a].size;       break;  /* ubyte norm */
-        default: bytes = 4 * s_gpu.attr[a].size;   break;
-        }
+        bytes = nv2a_vtx_bytes(s_gpu.attr[a].type, s_gpu.attr[a].size, &comp);
+        off = (off + comp - 1) & ~(comp - 1);
         s_gpu.attr[a].offset = off;
-        off += (bytes + 3u) & ~3u;
+        off += bytes;
     }
     vsize = off;
     if (!vsize)
@@ -6907,11 +7124,23 @@ static void draw_immediate(void)
  * strips back to back: 7.8k draws merged, and on the Deck each backend
  * draw is ~1.3 us of the walk. */
 static struct nv2a_merge s_mrg;
+/* The faces the chain draws with: its first batch's. A later batch whose
+ * faces cull the other winding joins wound the other way (merge_take). */
+static uint32_t s_mrg_cull, s_mrg_front;
 static int s_batch_pure;        /* the open batch has had only indices */
 static uint32_t s_mrg_save_n;
 /* merge_continues flushes before an open batch passes the batch cap, so
  * what merge_flush keeps aside fits here. */
 static uint16_t s_mrg_save[NV2A_MERGE_BATCH_MAX];
+/* Writes held back while a chain is held (merge_defer): applied by
+ * merge_flush after the chain is drawn, or at the next batch's BEGIN when
+ * together they leave the state as it was. */
+#define MERGE_DEFER_MAX 8
+static struct { uint32_t method, param; } s_mrg_defer[MERGE_DEFER_MAX];
+static uint32_t s_mrg_defer_n;
+static int s_mrg_replay;        /* applying them: no count, no merge check */
+static void merge_defer_apply(void);
+void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 
 /* Whether this batch's END may hold it: on a backend that takes merged
  * lists, with pb_merge not 0. Hor+ places each batch from its own
@@ -6921,18 +7150,45 @@ static uint16_t s_mrg_save[NV2A_MERGE_BATCH_MAX];
  * merged): under either only a batch the backend's merge_placed accepts
  * is held, the settled 3D world (nv2a_merge_placed). Hor+ used to stop
  * merging altogether. */
-static int merge_on(void)
+/* pb_merge: 0 off, 1 narrow (nothing but the next batch between), 2 wide
+ * (also merge_neutral's methods, the default). */
+static int merge_mode(void)
 {
     static int env = -1;
     if (env < 0) {
         const char *e = recomp_env(RENV_PB_MERGE);
-        env = !(e && !strcmp(e, "0"));
+        env = !e ? 2 : !strcmp(e, "0") ? 0 : !strcmp(e, "narrow") ? 1 : 2;
     }
-    if (!env || !s_backend->merge_draws || !s_backend->on_draw)
+    return env;
+}
+
+static int merge_on(void)
+{
+    int ff;
+
+    if (!merge_mode() || !s_backend->merge_draws || !s_backend->on_draw)
         return 0;
     if (!nv2a_host_opts()->aspect_w && !nv2a_snap_2d_on(nv2a_host_render_scale()))
         return 1;
-    return s_backend->merge_placed && s_backend->merge_placed(vsh_batch_active());
+    if (!s_backend->merge_placed)
+        return 0;
+    if (vsh_batch_active())
+        return s_backend->merge_placed(1);
+    /* A fixed-function batch with a transform behind it draws through its
+     * synthesised program (ff_begin at the draw), so it is asked with that
+     * program in place: the backend's gate for it is the one its draws
+     * feed; asked with 0 they never merged under Hor+ or snap_2d
+     * (the merge-aspect fix). A batch whose program does not fit is skipped at the
+     * draw: not held. Both gates refuse depth off first, so the HUD, the
+     * sprites and most 2D skip the program swap. */
+    if (!s_vsh.depth_enable)
+        return 0;
+    ff = ff_begin(1);
+    if (ff <= 0)
+        return !ff && s_backend->merge_placed(0);
+    ff = s_backend->merge_placed(1);
+    ff_end();
+    return ff;
 }
 
 /* Draw the held batches. Runs before the method that ended the chain is
@@ -6940,16 +7196,22 @@ static int merge_on(void)
  * indices so far): that batch's indices are kept aside meanwhile. */
 static void merge_flush(void)
 {
-    uint32_t prim = s_gpu.prim, n = s_gpu.idx_count;
+    uint32_t prim = s_gpu.prim, n = s_gpu.idx_count, cull, front;
     int cut = s_idx_cut;
 
-    if (!s_mrg.batches)
+    if (!s_mrg.batches) {
+        merge_defer_apply();
         return;
+    }
     if (prim && n) {
         memcpy(s_mrg_save, s_gpu.idx, n * sizeof *s_gpu.idx);
         s_mrg_save_n = n;
     }
     s_idx_cut = 0;
+    cull = s_vsh.cull_face;
+    front = s_vsh.front_face;
+    s_vsh.cull_face = s_mrg_cull;
+    s_vsh.front_face = s_mrg_front;
     if (s_mrg.batches == 1) {
         s_gpu.prim = s_mrg.prim;
         memcpy(s_gpu.idx, s_mrg.raw, s_mrg.raw_n * sizeof *s_gpu.idx);
@@ -6967,6 +7229,8 @@ static void merge_flush(void)
         s_gpu.verts += s_mrg.verts - s_mrg.n;
     }
     s_mrg.batches = 0;
+    s_vsh.cull_face = cull;
+    s_vsh.front_face = front;
     s_gpu.prim = prim;
     s_gpu.idx_count = 0;
     if (prim && n) {
@@ -6974,6 +7238,7 @@ static void merge_flush(void)
         s_gpu.idx_count = n;
     }
     s_idx_cut = cut;
+    merge_defer_apply();
 }
 
 /* Whether an enabled texture stage reads the colour surface the batch draws
@@ -6998,26 +7263,217 @@ static int merge_samples_target(void)
     return 0;
 }
 
+/* Which winding a pair of faces culls: 1 for clockwise. The executor and
+ * both GPU backends use the faces for culling only (no front-facing shader
+ * input, two-sided lighting or per-face polygon mode), so two batches with
+ * the same parity draw alike under either's faces, and one with the other
+ * parity draws alike wound the other way. */
+static int merge_parity(uint32_t cull, uint32_t front)
+{
+    return (cull == 0x405) ^ (front == 0x900);
+}
+
+/* Start a chain with the open batch, under the faces set now. */
+static int merge_start(void)
+{
+    s_mrg_cull = s_vsh.cull_face;
+    s_mrg_front = s_vsh.front_face;
+    return nv2a_merge_add(&s_mrg, s_gpu.prim, s_gpu.idx, s_gpu.idx_count, 0);
+}
+
 /* At a batch's END: hold it (1) or leave it to be drawn now (0), drawing
  * any chain it cannot join first. */
 static int merge_take(void)
 {
+    int flip;
+
     if (!s_batch_pure || s_gpu.imm_count || s_gpu.inline_count || s_idx_cut
             || !nv2a_merge_joinable(s_gpu.prim, s_gpu.idx_count) || !merge_on()
             || merge_samples_target()) {
         merge_flush();
         return 0;
     }
-    if (nv2a_merge_add(&s_mrg, s_gpu.prim, s_gpu.idx, s_gpu.idx_count))
+    if (!s_mrg.batches)
+        return merge_start();
+    flip = merge_parity(s_vsh.cull_face, s_vsh.front_face)
+        != merge_parity(s_mrg_cull, s_mrg_front);
+    if (nv2a_merge_add(&s_mrg, s_gpu.prim, s_gpu.idx, s_gpu.idx_count, flip))
         return 1;
     merge_flush();
-    return nv2a_merge_add(&s_mrg, s_gpu.prim, s_gpu.idx, s_gpu.idx_count);
+    return merge_start();
+}
+
+/* A method between batches that may leave a held chain open (pb_merge not
+ * narrow): a cull or front face change between the two culling faces and
+ * the two windings, which merge_take absorbs by winding, or a store that
+ * leaves its state as it is, so the held batches draw the same at the flush.
+ * BLiNX 2 flips the cull face between its strips to suit each one's winding:
+ * in a stage1 flip 1.3k of 2.1k chains ended at that alone. Kept to these
+ * few: other methods act on an equal value too (constant and program loads
+ * move a pointer, semaphores and notifies signal, clears draw). */
+static int merge_neutral(uint32_t method, uint32_t param)
+{
+    uint32_t i;
+
+    if (merge_mode() < 2)
+        return 0;
+    switch (method) {
+    case NV097_SET_CULL_FACE_M:
+        return (param == 0x404 || param == 0x405)
+            && (s_vsh.cull_face == 0x404 || s_vsh.cull_face == 0x405);
+    case NV097_SET_FRONT_FACE_M:
+        return (param == 0x900 || param == 0x901)
+            && (s_vsh.front_face == 0x900 || s_vsh.front_face == 0x901);
+    case NV097_SET_CULL_FACE_ENABLE_M:
+        return (param != 0) == s_vsh.cull_enable;
+    default:
+        break;
+    }
+    if (method >= NV097_SET_VERTEX_DATA_ARRAY_OFFSET
+            && method < NV097_SET_VERTEX_DATA_ARRAY_OFFSET + NV_VERTEX_ATTRS * 4) {
+        i = (method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4;
+        return s_gpu.attr[i].offset == dma_resolve(param);
+    }
+    if (method >= NV097_SET_VERTEX_DATA_ARRAY_FORMAT
+            && method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT + NV_VERTEX_ATTRS * 4) {
+        const VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
+        return a->type == (param & 0x0F) && a->size == ((param >> 4) & 0x0F)
+            && a->stride == ((param >> 8) & 0xFF);
+    }
+    return 0;
+}
+
+/* A write between held batches that may wait for the next batch (pb_merge
+ * wide): a plain store the draw reads and nothing else acts on, or
+ * BREAK_VERTEX_BUFFER_CACHE, which only empties the GPU's vertex cache (the
+ * backends read guest memory at the draw). BLiNX 1's snow stage turns depth
+ * writes on and straight back off between its flakes (DEPTH_MASK 1 then 0:
+ * 560 chains a flip ended there) and re-sends the blend equation after
+ * BREAK_VERTEX_BUFFER_CACHE (300 more): held back, each pair is found to
+ * change nothing at the next BEGIN and the flakes stay one draw. */
+static int merge_deferrable(uint32_t subch, uint32_t method)
+{
+    if (subch != 0 || s_gpu.prim || merge_mode() < 2)
+        return 0;
+    switch (method) {
+    case NV097_SET_DEPTH_MASK_M:
+    case NV097_SET_BLEND_EQUATION:
+    case 0x1710u:                       /* BREAK_VERTEX_BUFFER_CACHE */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Whether a held-back write would leave its state as it is now. */
+static int merge_defer_same(uint32_t method, uint32_t param)
+{
+    switch (method) {
+    case NV097_SET_DEPTH_MASK_M:  return (param != 0) == s_vsh.depth_mask;
+    case NV097_SET_BLEND_EQUATION: return param == s_gpu.blend_equation;
+    default:                       return 1;
+    }
+}
+
+/* Whether the held-back writes, taken in order, end where the state is now:
+ * the last write to each register is the value it already has. */
+static int merge_defer_neutral(void)
+{
+    uint32_t i, k;
+
+    for (i = 0; i < s_mrg_defer_n; i++) {
+        for (k = i + 1; k < s_mrg_defer_n; k++)
+            if (s_mrg_defer[k].method == s_mrg_defer[i].method)
+                break;
+        if (k == s_mrg_defer_n && !merge_defer_same(s_mrg_defer[i].method,
+                                                    s_mrg_defer[i].param))
+            return 0;
+    }
+    return 1;
+}
+
+/* Hold a write back (1), or leave it to end the chain (0). */
+static int merge_defer(uint32_t subch, uint32_t method, uint32_t param)
+{
+    if (!merge_deferrable(subch, method) || s_mrg_defer_n == MERGE_DEFER_MAX)
+        return 0;
+    s_mrg_defer[s_mrg_defer_n].method = method;
+    s_mrg_defer[s_mrg_defer_n].param = param;
+    s_mrg_defer_n++;
+    return 1;
+}
+
+/* Apply the held-back writes, in their order, as they came. */
+static void merge_defer_apply(void)
+{
+    uint32_t i, n = s_mrg_defer_n;
+
+    if (!n)
+        return;
+    s_mrg_defer_n = 0;
+    s_mrg_replay = 1;
+    for (i = 0; i < n; i++)
+        nv2a_pb_exec_method(0, s_mrg_defer[i].method, s_mrg_defer[i].param);
+    s_mrg_replay = 0;
+}
+
+/* RECOMP_DEBUG=pb_merge_why: per flip, which methods ended held chains, the
+ * most frequent printed with the [PB-PERF] line as [PB-MERGE]. To see what
+ * keeps a title's batches apart without a method log. Index:
+ * the kelvin method / 4; the last slot for every other subchannel. */
+#define MERGE_WHY_SLOTS (0x2000u / 4u + 1u)
+static uint32_t *s_mwhy;
+
+static void merge_why_note(uint32_t subch, uint32_t method)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = recomp_env(RENV_PB_MERGE_WHY);
+        on = e && strcmp(e, "0") != 0;
+        if (on)
+            s_mwhy = calloc(MERGE_WHY_SLOTS, sizeof *s_mwhy);
+    }
+    if (s_mwhy)
+        s_mwhy[subch == 0 && method < 0x2000u ? method / 4u : MERGE_WHY_SLOTS - 1u]++;
+}
+
+static void merge_why_flip(uint32_t flip)
+{
+    uint32_t top[5] = {0}, cnt[5] = {0}, i, k, total = 0;
+    char line[160];
+    int at;
+
+    if (!s_mwhy)
+        return;
+    for (i = 0; i < MERGE_WHY_SLOTS; i++) {
+        uint32_t c = s_mwhy[i];
+        total += c;
+        for (k = 0; k < 5 && c <= cnt[k]; k++)
+            ;
+        if (k == 5)
+            continue;
+        memmove(&top[k + 1], &top[k], (4 - k) * sizeof *top);
+        memmove(&cnt[k + 1], &cnt[k], (4 - k) * sizeof *cnt);
+        top[k] = i;
+        cnt[k] = c;
+    }
+    at = snprintf(line, sizeof line, "[PB-MERGE] flip %u ends %u:", flip, total);
+    for (k = 0; k < 5 && cnt[k] && at > 0 && at < (int)sizeof line; k++) {
+        if (top[k] == MERGE_WHY_SLOTS - 1u)
+            at += snprintf(line + at, sizeof line - at, " subch:%u", cnt[k]);
+        else
+            at += snprintf(line + at, sizeof line - at, " %04X:%u", top[k] * 4u, cnt[k]);
+    }
+    fprintf(stderr, "%s\n", line);
+    memset(s_mwhy, 0, MERGE_WHY_SLOTS * sizeof *s_mwhy);
 }
 
 /* Whether a method keeps the held chain open: the next batch's BEGIN with
  * the chain's primitive, and inside it its indices and END. */
-static int merge_continues(uint32_t method, uint32_t param)
+static int merge_continues(uint32_t subch, uint32_t method, uint32_t param)
 {
+    if (subch != 0)
+        return 0;
     switch (method) {
     case NV097_SET_BEGIN_END:
         return param ? !s_gpu.prim && param == s_mrg.prim : s_gpu.prim && s_batch_pure;
@@ -7031,7 +7487,7 @@ static int merge_continues(uint32_t method, uint32_t param)
     case NV097_ARRAY_ELEMENT32:
         return s_gpu.prim && s_batch_pure && s_gpu.idx_count + 1u <= NV2A_MERGE_BATCH_MAX;
     default:
-        return 0;
+        return !s_gpu.prim && merge_neutral(method, param);
     }
 }
 
@@ -7204,9 +7660,11 @@ static void twod_blit(void)
                     b.src_offset, b.in_x, b.in_y, b.src_pitch, b.dst_offset, b.out_x,
                     b.out_y, b.dst_pitch, s_gpu.flips);
     }
-    if (s_backend->on_blit)
+    if (s_backend->on_blit) {
+        uint64_t t = nv2a_pb_cost_start();
         s_backend->on_blit(&b);
-    else
+        nv2a_pb_cost_add(t, NV2A_COST_D_BLIT);
+    } else
         nv2a_pb_blit_guest(&b);
 }
 
@@ -7244,96 +7702,18 @@ static int twod_method(uint32_t subch, uint32_t method, uint32_t param)
     return 1;
 }
 
-void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+/* Set by nv2a_pb_exec_method's first call; nv2a_pb_exec_run leaves a run
+ * to it until then, so the one-time setup stays in one place. */
+static int s_exec_inited;
+/* RECOMP_DEBUG=pb_mlog=<flip>: -2 until read, -1 when off. */
+static long s_mlog_flip = -2;
+
+/* RECOMP_PB_MLOG, RECOMP_PB_EXEC_VERBOSE and RECOMP_SURF_TRACE: the
+ * per-method bring-up traces, off the hot path (s_diag_prologue). */
+static int s_diag_prologue;
+
+static void exec_diag_prologue(uint32_t subch, uint32_t method, uint32_t param)
 {
-    static int inited;
-    int fence_paired;
-    if (!inited) {
-        int a;
-        inited = 1;
-        s_gpu.min_x = s_gpu.min_y = 1e30f;
-        s_gpu.max_x = s_gpu.max_y = -1e30f;
-        /* An attribute no SET_VERTEX_DATA* ever wrote reads (0, 0, 0, 1),
-         * as on the GPU (xemu's inline_value reset), for the program path
-         * and for the immediate-mode snapshot alike. */
-        for (a = 0; a < NV_VERTEX_ATTRS; a++)
-            s_vsh.inl[a][3] = 1.0f;
-#ifdef _WIN32
-        {   /* RECOMP_PB_BACKEND=d3d11: src/d3d/nv2a_pb_d3d11.c */
-            extern void nv2a_pb_d3d11_register_from_env(void);
-            nv2a_pb_d3d11_register_from_env();
-        }
-#endif
-#ifdef __APPLE__
-        {   /* RECOMP_PB_BACKEND=metal: src/d3d/nv2a_pb_metal.m */
-            extern void nv2a_pb_metal_register_from_env(void);
-            nv2a_pb_metal_register_from_env();
-        }
-#endif
-        {
-            const char *b = recomp_env(RENV_PB_BACKEND);
-            if (b && !strcmp(b, "null")) {
-                const char *us = recomp_env(RENV_PB_NULL_DRAW_US);
-                s_null_draw_us = us ? atoi(us) : 0;
-                if (s_null_draw_us > 0)
-                    s_null_backend.on_draw = null_on_draw;
-                nv2a_pb_set_backend(&s_null_backend);
-                fprintf(stderr, "  [GPU] RECOMP_PB_BACKEND=null: walker only, nothing drawn\n");
-            }
-        }
-        /* render.scale is a GPU-backend feature: the CPU rasteriser draws
-         * into guest memory at the guest pitch, so it stays 1x. Said once,
-         * so a shared config.toml is not a silent no-op here. */
-        if (nv2a_host_render_scale() > 1
-                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
-            fprintf(stderr, "[ENHANCE] render.scale=%u ignored: the CPU rasteriser"
-                    " draws into guest memory at the guest size\n",
-                    nv2a_host_render_scale());
-        /* display.aspect pads host targets, which the CPU rasteriser does
-         * not have: it draws the stock 4:3 frame. */
-        if (nv2a_host_opts()->aspect_w
-                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
-            fprintf(stderr, "[ENHANCE] display.aspect=%u:%u ignored: the CPU rasteriser"
-                    " draws the 4:3 frame into guest memory\n",
-                    nv2a_host_opts()->aspect_w, nv2a_host_opts()->aspect_h);
-        /* display.overscan is a source rectangle on a GPU backend's present
-         * blit; the CPU path's SDL present has none (a TASKS follow-up). */
-        if (nv2a_host_opts()->overscan
-                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
-            fprintf(stderr, "[ENHANCE] display.overscan=%u ignored by the CPU rasteriser:"
-                    " it presents the whole frame\n", nv2a_host_opts()->overscan);
-        /* A texture pack is a host-side replacement at upload; the CPU
-         * rasteriser samples guest memory and has no upload to replace. */
-        if (nv2a_tex_pack_count()
-                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
-            fprintf(stderr, "[ENHANCE] textures.pack ignored: the CPU rasteriser"
-                    " samples guest memory\n");
-        /* The texture dump hooks the GPU backends' uploads; the CPU path
-         * keeps its first-use BMPs under the same entry instead. */
-        if (recomp_env(RENV_TEX_DUMP)
-                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
-            fprintf(stderr, "[TEXDUMP] the CPU rasteriser does not write the texture"
-                    " dump (<hash>.xtd); tex_dump is its BMP file prefix here\n");
-    }
-    s_perf.methods++;
-    /* One flip's method stream, to see what a heavy flip spends its batches
-     * on (which state changes sit between draws, how big each draw is). */
-    {
-        static long mlog_flip = -2;
-        if (mlog_flip == -2) {
-            const char *e = recomp_env(RENV_PB_MLOG);
-            mlog_flip = e ? strtol(e, NULL, 0) : -1;
-        }
-        if (mlog_flip >= 0 && s_gpu.flips == (uint32_t)mlog_flip)
-            fprintf(stderr, "[MLOG] %u %04X %08X\n", subch, method, param);
-    }
-    if (s_gpu.prim && method != NV097_SET_BEGIN_END && method != NV097_DRAW_ARRAYS
-            && method != NV097_ARRAY_ELEMENT16 && method != NV097_ARRAY_ELEMENT32)
-        s_batch_pure = 0;
-    if (s_mrg.batches && !merge_continues(method, param))
-        merge_flush();
-    fence_paired = s_fence_ref_next;
-    s_fence_ref_next = 0;
     /* Bring-up: the first parameters each surface method carries. A wrong
      * pitch or clip is indistinguishable from a method never arriving unless
      * the values are visible. Read once: this runs for every method. */
@@ -7379,6 +7759,162 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                     s_gpu.flips, method, param);
         }
     }
+}
+
+void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+{
+    int fence_paired;
+    if (!s_exec_inited) {
+        int a;
+        s_exec_inited = 1;
+        s_gpu.min_x = s_gpu.min_y = 1e30f;
+        s_gpu.max_x = s_gpu.max_y = -1e30f;
+        /* An attribute no SET_VERTEX_DATA* ever wrote reads (0, 0, 0, 1),
+         * as on the GPU (xemu's inline_value reset), for the program path
+         * and for the immediate-mode snapshot alike. */
+        for (a = 0; a < NV_VERTEX_ATTRS; a++)
+            s_vsh.inl[a][3] = 1.0f;
+        nv2a_pb_cost_init();
+        nv2a_census_init();
+#if defined(_WIN32) || defined(XBOXRECOMP_DXVK_NATIVE)
+        {   /* RECOMP_PB_BACKEND=d3d11: src/d3d/nv2a_pb_d3d11.c */
+            extern void nv2a_pb_d3d11_register_from_env(void);
+            nv2a_pb_d3d11_register_from_env();
+        }
+#endif
+#ifdef __APPLE__
+        {   /* RECOMP_PB_BACKEND=metal: src/d3d/nv2a_pb_metal.m */
+            extern void nv2a_pb_metal_register_from_env(void);
+            nv2a_pb_metal_register_from_env();
+        }
+#endif
+#ifdef XBOXRECOMP_PB_GLES
+        {   /* RECOMP_PB_BACKEND=gles: src/d3d/nv2a_pb_gles.c, which turns off
+             * (and names "ignored on gles") the host options it does not
+             * draw yet: textures.detile, and render.aniso without
+             * EXT_texture_filter_anisotropic. */
+            extern void nv2a_pb_gles_register_from_env(void);
+            nv2a_pb_gles_register_from_env();
+        }
+#endif
+        {
+            if (pb_backend_is("null")) {
+                const char *us = recomp_env(RENV_PB_NULL_DRAW_US);
+                s_null_draw_us = us ? atoi(us) : 0;
+                if (s_null_draw_us > 0)
+                    s_null_backend.on_draw = null_on_draw;
+                nv2a_pb_set_backend(&s_null_backend);
+                fprintf(stderr, "  [GPU] RECOMP_PB_BACKEND=null: walker only, nothing drawn\n");
+            }
+        }
+        /* render.scale is a GPU-backend feature: the CPU rasteriser draws
+         * into guest memory at the guest pitch, so it stays 1x. Said once,
+         * so a shared config.toml is not a silent no-op here. */
+        if (nv2a_host_render_scale() > 1
+                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
+            fprintf(stderr, "[ENHANCE] render.scale=%u ignored: the CPU rasteriser"
+                    " draws into guest memory at the guest size\n",
+                    nv2a_host_render_scale());
+        /* display.aspect pads host targets, which the CPU rasteriser does
+         * not have: it draws the stock 4:3 frame. */
+        if (nv2a_host_opts()->aspect_w
+                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
+            fprintf(stderr, "[ENHANCE] display.aspect=%u:%u ignored: the CPU rasteriser"
+                    " draws the 4:3 frame into guest memory\n",
+                    nv2a_host_opts()->aspect_w, nv2a_host_opts()->aspect_h);
+        /* display.overscan is a source rectangle on a GPU backend's present
+         * blit; the CPU path's SDL present has none (a TASKS follow-up). */
+        if (nv2a_host_opts()->overscan
+                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
+            fprintf(stderr, "[ENHANCE] display.overscan=%u ignored by the CPU rasteriser:"
+                    " it presents the whole frame\n", nv2a_host_opts()->overscan);
+        /* A texture pack is a host-side replacement at upload; the CPU
+         * rasteriser samples guest memory and has no upload to replace. */
+        if (nv2a_tex_pack_count()
+                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
+            fprintf(stderr, "[ENHANCE] textures.pack ignored: the CPU rasteriser"
+                    " samples guest memory\n");
+        /* The same for the glyph pages, a host image at upload (a gap,
+         * as the pack's). */
+        if (nv2a_glyph_pages_count()
+                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
+            fprintf(stderr, "[ENHANCE] textures.glyphs ignored: the CPU rasteriser"
+                    " samples guest memory\n");
+        /* The texture dump hooks the GPU backends' uploads; the CPU path
+         * keeps its first-use images under the same entry instead. */
+        if (recomp_env(RENV_TEX_DUMP)
+                && (s_backend == &s_cpu_backend || s_backend == &s_null_backend))
+            fprintf(stderr, "[TEXDUMP] the CPU rasteriser does not write the texture"
+                    " dump (<hash>.xtd); tex_dump is its image file prefix here\n");
+#ifdef XBOXRECOMP_PB_GLES
+        /* The GLES backend's gaps that are no host option it can turn off
+         * (gles-backend P6): said once, beside the CPU path's. */
+        if (pb_backend_is("gles") && s_backend != &s_cpu_backend
+                && s_backend != &s_null_backend) {
+            if (nv2a_host_opts()->overscan)
+                fprintf(stderr, "[ENHANCE] display.overscan=%u ignored on gles: the whole"
+                        " frame is presented\n", nv2a_host_opts()->overscan);
+            if (nv2a_tex_pack_count())
+                fprintf(stderr, "[ENHANCE] textures.pack ignored on gles: guest texels"
+                        " only\n");
+            if (recomp_env(RENV_TEX_DUMP))
+                fprintf(stderr, "[TEXDUMP] tex_dump ignored on gles: no texture dump\n");
+            if (nv2a_ao_cfg()->on)
+                fprintf(stderr, "[ENHANCE] render.ao ignored on gles: no AO pass\n");
+#ifdef XBOXRECOMP_ENHANCE
+            {
+                const char *ps = recomp_env(RENV_PRESENT_SHADER);
+                if (ps && *ps && strcasecmp(ps, "none"))
+                    fprintf(stderr, "[ENHANCE] present.shader=%s ignored on gles: the stock"
+                            " present\n", ps);
+            }
+#endif
+        }
+#endif
+        /* The three bring-up traces below, read here once: when none is
+         * set, one branch skips them all on every method. */
+        {
+            const char *e = recomp_env(RENV_PB_MLOG);
+            s_mlog_flip = e ? strtol(e, NULL, 0) : -1;
+        }
+        s_diag_prologue = s_mlog_flip >= 0
+                       || recomp_env(RENV_PB_EXEC_VERBOSE) != NULL
+                       || recomp_env(RENV_SURF_TRACE) != NULL;
+    }
+    if (s_mrg_replay)
+        goto replayed;
+    s_perf.methods++;
+    /* One flip's method stream, to see what a heavy flip spends its batches
+     * on (which state changes sit between draws, how big each draw is).
+     * s_diag_prologue first: it is the one branch the fast path takes. */
+    if (s_diag_prologue && s_mlog_flip >= 0 && s_gpu.flips == (uint32_t)s_mlog_flip)
+        fprintf(stderr, "[MLOG] %u %04X %08X\n", subch, method, param);
+    if (s_gpu.prim && method != NV097_SET_BEGIN_END && method != NV097_DRAW_ARRAYS
+            && method != NV097_ARRAY_ELEMENT16 && method != NV097_ARRAY_ELEMENT32)
+        s_batch_pure = 0;
+    if (s_mrg.batches) {
+        /* The next batch of the chain's primitive: writes held back since
+         * the last one that change nothing are applied, and it may join. */
+        if (s_mrg_defer_n && subch == 0 && method == NV097_SET_BEGIN_END && param
+                && param == s_mrg.prim && !s_gpu.prim && merge_defer_neutral())
+            merge_defer_apply();
+        if (s_mrg_defer_n && subch == 0 && method == NV097_SET_BEGIN_END) {
+            merge_why_note(subch, s_mrg_defer[0].method);
+            merge_flush();
+        } else if (!merge_continues(subch, method, param)) {
+            if (merge_defer(subch, method, param)) {
+                s_fence_ref_next = 0;
+                return;
+            }
+            merge_why_note(subch, s_mrg_defer_n ? s_mrg_defer[0].method : method);
+            merge_flush();
+        }
+    }
+replayed:
+    fence_paired = s_fence_ref_next;
+    s_fence_ref_next = 0;
+    if (s_diag_prologue && !s_mrg_replay)
+        exec_diag_prologue(subch, method, param);
     if (subch != 0) {          /* Kelvin is on 0; the 2D objects elsewhere */
         if (method == NV_FENCE_REF_METHOD) {
             s_fence_ref = param;
@@ -7424,7 +7960,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         s_gpu.color_offset = param;
         break;
     case NV097_SET_COLOR_CLEAR_VALUE:
+        /* Also PGRAPH's copy: D3D's InsertCallback carries the callback's
+         * context in it, read back by the notify's handler. */
         s_gpu.clear_color = param;
+        xbox_Nv2aGrMirrorClear(0, param);
         break;
     case NV097_SET_CLEAR_RECT_HORIZONTAL:
         s_gpu.clear_rect_h = param;
@@ -7462,10 +8001,14 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     case NV097_CLEAR_SURFACE:
         if (param & 0xF0)
             present_note(1);
-        if (s_backend->on_zclear)
-            s_backend->on_zclear(param);
-        if (s_backend->on_clear)
-            s_backend->on_clear(param);
+        {
+            uint64_t t = nv2a_pb_cost_start();
+            if (s_backend->on_zclear)
+                s_backend->on_zclear(param);
+            if (s_backend->on_clear)
+                s_backend->on_clear(param);
+            nv2a_pb_cost_add(t, NV2A_COST_D_CLEAR);
+        }
         break;
 
     case NV097_SET_BEGIN_END:
@@ -7516,7 +8059,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * and an implicit run is just the indices start..start+count-1. */
         uint32_t start = param & 0x00FFFFFFu;
         uint32_t count = ((param >> 24) & 0xFFu) + 1u;
-        uint32_t i;
+        uint32_t i, n;
+        uint16_t *dst;
 
         if (!s_gpu.prim)
             break;
@@ -7524,9 +8068,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * a count here is a decode bug, not a title to support. */
         if (start + count - 1u > 0xFFFFu)
             s_idx_over_ffff++;
-        for (i = 0; i < count && s_gpu.idx_count < NV_MAX_INDICES; i++)
-            s_gpu.idx[s_gpu.idx_count++] = (uint16_t)(start + i);
-        if (i < count)
+        /* Filled with the count held in a local: index by index through
+         * s_gpu.idx_count, the store and the bound check repeat per index,
+         * the walk's busiest line under Wine. */
+        n = count;
+        if (n > NV_MAX_INDICES - s_gpu.idx_count)
+            n = NV_MAX_INDICES - s_gpu.idx_count;
+        dst = &s_gpu.idx[s_gpu.idx_count];
+        for (i = 0; i < n; i++)
+            dst[i] = (uint16_t)(start + i);
+        s_gpu.idx_count += n;
+        if (n < count)
             note_idx_overflow();
         break;
     }
@@ -7601,6 +8153,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * same resolution. The first release is logged. */
         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
         uint32_t va, phys;
+        int queued;
 
         if (!s_gpu.sema_offset_set) {
             /* No offset yet: nowhere honest to write. */
@@ -7619,12 +8172,22 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                         va, s_gpu.sema_offset);
             return;
         }
-        reports_settle();  /* the release orders after the reports */
-        *(volatile uint32_t *)(mem + va) = param;
+        /* The release orders after the reports: settled now, or queued
+         * behind the ones still on the GPU (occ_sema_defer). */
+        queued = sema_release_defers(va, param);
+        if (!queued) {
+            reports_settle();
+            *(volatile uint32_t *)(mem + va) = param;
+            s_sema_written_value = param;
+        }
         s_sema_last_va = va;
         s_sema_last_value = param;
         fence_shift_learn(fence_paired, param);
-        xbox_SpinWake();   /* a fence wait may be sleeping on this word */
+        if (!queued) {
+            uint64_t t = nv2a_pb_cost_start();
+            xbox_SpinWake();   /* a fence wait may be sleeping on this word */
+            nv2a_pb_cost_add(t, NV2A_COST_D_WAKE);
+        }
         if (s_sema_releases++ == 0 || recomp_env(RENV_PB_SEMA_TRACE)) {
             static unsigned shown;
             if (shown++ < 16) {
@@ -7639,14 +8202,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 
     case NV097_NO_OPERATION:
         /* Non-zero, it is one of D3D's software methods, which the GPU traps
-         * to D3D's interrupt handler on the console. Only the swap's interval
-         * matters here (nv2a_flip_hold.h); the rest stays a no-op. */
+         * to D3D's interrupt handler on the console. The swap's interval is
+         * the flip hold's (nv2a_flip_hold.h); BlockOnTime's event and
+         * InsertCallback's callbacks are raised as the PGRAPH notify
+         * (nv2a_gr_notify.h); the rest stays a no-op. */
         if (param) {
             extern int xbox_Nv2aGrNotify(uint32_t subch, uint32_t param);
             xbox_FlipHoldSwap(&s_flip_hold, param);
-            /* RECOMP_DEBUG=run_ahead: the trap BlockOnTime's sleep waits
-             * on (nv2a_gr_notify.h). The walk stalls in it, as PFIFO does
-             * on the console, until the handler has run. */
+            /* The walk stalls in it, as PFIFO does on the console, until
+             * the handler has run. */
             (void)xbox_Nv2aGrNotify(subch, param);
         }
         return;
@@ -7678,6 +8242,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
          * the backend's present: a vsynced present can hold this thread for
          * a host frame, and that time counts against the hold. */
         uint64_t stall_ns = flip_now_ns();
+        uint64_t cost_t = nv2a_pb_cost_start();
         int clock_ok;
         uint32_t stall_vbl;
         (void)flip_clock(stall_ns, &clock_ok);
@@ -7727,6 +8292,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                         nv2a_host_opts()->overscan, why,
                         cpu ? "it presents the whole frame" : "it presents nothing");
         }
+        nv2a_pb_cost_mark(&cost_t, NV2A_COST_F_HEAD);
         if (s_backend->on_flip) {
             uint64_t t0 = rt_now();
             if (s_present.offset)
@@ -7737,12 +8303,19 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                                    s_gpu.pitch);
             s_perf.flip += rt_now() - t0;   /* Present, for the [PB-PERF] line */
         }
+        nv2a_pb_cost_mark(&cost_t, NV2A_COST_F_PRESENT);
         /* The menu's copy of the pack's miss ring, taken here on the
          * walker thread that writes the ring (one load while nothing reads
          * it), then the host actions' tick (enhancements layer, when
-         * armed), which may draw the menu from it. */
+         * armed), which may draw the menu from it. The pack's flip clock
+         * times its volatile palettes. */
         nv2a_tex_pack_snapshot();
+        nv2a_tex_pack_flip();
+        /* A provider's host images follow render.scale: a new one sends
+         * every cached texture up again (nv2a_host_image.h). */
+        nv2a_host_image_flip(nv2a_host_render_scale());
         nv2a_flip_hook_run();
+        nv2a_pb_cost_mark(&cost_t, NV2A_COST_F_HOOKS);
         /* The window title's FPS and draws: one call per flip, with the
          * draws of the frame just finished. */
         {
@@ -7753,6 +8326,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             nv2a_stats_flip(s_gpu.draws - last_draws, rt_now());
             last_draws = s_gpu.draws;
         }
+        nv2a_pb_cost_mark(&cost_t, NV2A_COST_F_STATS);
         dump_at_flip(s_gpu.flips);
         cap_at_flip(s_gpu.flips);
         /* RECOMP_FB_DUMP_FLIPS=<n>: with RECOMP_FB_DUMP, the finished frame
@@ -7776,6 +8350,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             if (every > 0 && s_gpu.flips % (uint32_t)every == 0)
                 prev_tris = drew;
         }
+        nv2a_pb_cost_mark(&cost_t, NV2A_COST_F_DUMPS);
         /* RECOMP_FLIP_LOG=1: every flip, with the batches drawn since the last. */
         {
             static int on = -1;
@@ -7819,7 +8394,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                     extern uint32_t nv2a_pb_scan_stops(void);
                     static uint32_t prev_stops;
                     uint32_t stops = nv2a_pb_scan_stops();
-                    /* decode is walk minus draw minus present; kicks are the
+                    /* decode is walk minus draw, present and settle (the
+                     * occlusion settle's wait in the walk, printed last so
+                     * the fields before keep their places); kicks are the
                      * title's KickOff flushes acknowledged since the last
                      * flip, kickwait how long it spun on them in all (on
                      * native Windows it under-reads by up to 0.5 ms a kick:
@@ -7828,21 +8405,41 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      * (the lifetime total is in the [PB] report). */
                     fprintf(stderr, "[PB-PERF] flip %u wall %.2f ms walk %.2f ms"
                             " (draw %.2f, decode %.2f) methods %u batches %u"
-                            " present %.2f kicks %u kickwait %.2f stops %u draws %u\n",
+                            " present %.2f kicks %u kickwait %.2f stops %u draws %u"
+                            " settle %.2f\n",
                             s_gpu.flips,
                             s_perf.flip_t0 ? (now - s_perf.flip_t0) / 1e6 : 0.0,
                             scan / 1e6, s_perf.draw / 1e6,
-                            (double)(int64_t)(scan - s_perf.draw - s_perf.flip) / 1e6,
+                            (double)(int64_t)(scan - s_perf.draw - s_perf.flip
+                                              - s_perf.settle) / 1e6,
                             s_perf.methods, s_perf.batches,
                             s_perf.flip / 1e6, kicks, kwait / 1e6,
-                            stops - prev_stops, s_perf.draws);
+                            stops - prev_stops, s_perf.draws, s_perf.settle / 1e6);
+                    /* occ_sema_defer: the releases queued since the last line, on
+                     * a line of its own so [PB-PERF] keeps its fields. */
+                    if (sema_defer_on())
+                        fprintf(stderr, "[PB-SEMA] flip %u deferred %u\n",
+                                s_gpu.flips, s_sema_deferred);
+                    s_sema_deferred = 0;
                     prev_stops = stops;
-                    s_perf.scan = s_perf.draw = s_perf.flip = 0;
+                    /* RECOMP_TRACE=pb_cost: the draw share by stage */
+                    nv2a_pb_cost_flip(s_gpu.flips, s_perf.batches, s_perf.draws,
+                                      s_perf.settle);
+                    merge_why_flip(s_gpu.flips);
+                    s_perf.scan = s_perf.draw = s_perf.flip = s_perf.settle = 0;
                     s_perf.methods = s_perf.batches = s_perf.draws = 0;
                     s_perf.scan_t0 = s_perf.flip_t0 = now;
                 }
             }
         }
+        /* RECOMP_TRACE=pb_census: after the backend's present, so the
+         * flip's write-back is in this flip's figures. */
+        nv2a_census_flip(s_gpu.flips);
+        /* The log's one write a flip, where the streams are buffered
+         * (recomp_stdio.h): the lines since the last flip, this one's
+         * included. Counted with the log lines it writes. */
+        recomp_stdio_flush();
+        nv2a_pb_cost_mark(&cost_t, NV2A_COST_F_LOG);
         /* The first few always, so a log says whether flips happen at all
          * and which surface each one put on screen; more with VERBOSE. */
         {
@@ -7867,6 +8464,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             xbox_FlipHoldStall(&s_flip_hold, stall_vbl, stall_ns,
                                clock_ok && !nv2a_pb_scan_in_call());
         }
+        nv2a_pb_cost_mark(&cost_t, NV2A_COST_F_TAIL);
         return;
     }
 
@@ -7931,6 +8529,90 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         }
         break;
     }
+}
+
+/* A run of parameters to one method header, executed in one call: what
+ * nv2a_pb_exec_method does for each of them, word by word, with its
+ * per-method prologue done once. Taken only for the transform program and
+ * constant uploads (SET_TRANSFORM_PROGRAM / _CONSTANT, 0x0B00-0x0BFF),
+ * which a title re-sends around nearly every draw: about 70% of a heavy
+ * BLiNX 1 frame's ~290k methods, each of which walked the prologue, the
+ * fixed-function ranges and vsh_method's range chain to store one dword.
+ * Returns how many of the n words it executed (stopping where an
+ * incrementing run leaves its window), or 0 to leave the run to
+ * nv2a_pb_exec_method: any other method or subchannel, before the first
+ * call, and while RECOMP_DEBUG=pb_mlog logs the flip method by method. */
+uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
+                          const uint32_t *p, uint32_t n)
+{
+    uint32_t i, comp, end;
+
+    if (!s_exec_inited || subch != 0 || n < 2
+            || method < NV097_SET_TRANSFORM_PROGRAM_M
+            || method >= NV097_SET_TRANSFORM_CONSTANT_M + 0x80
+            || s_mlog_flip == -2
+            || (s_mlog_flip >= 0 && s_gpu.flips == (uint32_t)s_mlog_flip))
+        return 0;
+    end = method < NV097_SET_TRANSFORM_CONSTANT_M
+        ? NV097_SET_TRANSFORM_PROGRAM_M + 0x80 : NV097_SET_TRANSFORM_CONSTANT_M + 0x80;
+    if (!noninc && n > (end - method) / 4)
+        n = (end - method) / 4;
+
+    /* nv2a_pb_exec_method's prologue for these methods: they are no draw
+     * method and never continue a merge chain, and the vertical blank's
+     * fence pairing ends at any method. Once is enough: merge_flush leaves
+     * no batch held and keeps s_gpu.prim, so the words after the first
+     * find nothing more to do. */
+    s_perf.methods += n;
+    if (s_gpu.prim)
+        s_batch_pure = 0;
+    if (s_mrg.batches) {
+        merge_why_note(subch, method);
+        merge_flush();
+    }
+    s_fence_ref_next = 0;
+    if (!s_vsh.ff_ready) {
+        nv2a_ff_init(&s_vsh.ff);
+        s_vsh.ff_ready = 1;
+    }
+
+    comp = (method / 4) & 3;
+    if (method < NV097_SET_TRANSFORM_CONSTANT_M) {
+        for (i = 0; i < n; i++) {
+            if (s_vsh.load < NV2A_VSH_SLOTS)
+                s_vsh.prog[s_vsh.load][comp] = p[i];
+            if (comp == 3)
+                s_vsh.load++;
+            if (!noninc)
+                comp = (comp + 1) & 3;
+        }
+        s_vsh.prog_dwords += n;
+    } else {
+        for (i = 0; i < n; i++) {
+            if (s_vsh.cload < NV2A_VSH_CONSTANTS) {
+                s_vsh.c[s_vsh.cload][comp] = u2f(p[i]);
+                s_vsh_cgen++;
+            }
+            if (comp == 3)
+                s_vsh.cload++;
+            if (!noninc)
+                comp = (comp + 1) & 3;
+        }
+        s_vsh.const_dwords += n;
+    }
+    return n;
+}
+
+/* The prologue state nv2a_pb_exec_run has to leave as the word-by-word path
+ * does: methods counted, the open batch's purity, the fence pairing and the
+ * held merge chain. For tests (pb_xf_run). */
+void nv2a_pb_exec_prologue_state(uint32_t *methods, int *batch_pure,
+                                 int *fence_ref_next, uint32_t *held)
+{
+    *methods = s_perf.methods;
+    *batch_pure = s_batch_pure;
+    *fence_ref_next = s_fence_ref_next;
+    *held = s_mrg.batches;
 }
 
 /* Find where the title actually wrote its quad.

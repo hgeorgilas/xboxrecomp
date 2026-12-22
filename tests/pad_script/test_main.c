@@ -1,8 +1,10 @@
 /* pad_script: the step grammar (ms and f<flip>), step timing, the press, and
  * the recorder, whose lines must parse back to the presses it saw. */
 #include "pad_script.h"
+#include "pad_header.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails;
@@ -857,14 +859,205 @@ static int count_entries(const char *text)
     return n;
 }
 
+/* pad-recording-ui R5: the header of an in-game recording. */
+static void test_header(void)
+{
+    static PadHeader h, r;
+    static char buf[8192], big[4096];
+    PadStep s[8];
+    int n;
+
+    /* Round trip: text and integer keys, an unknown key kept. */
+    pad_header_init(&h);
+    CHECK(pad_header_set_text(&h, "game", "blinx2") == 0);
+    CHECK(pad_header_set_text(&h, "origin", "session") == 0);
+    CHECK(pad_header_set_text(&h, "name", "boss \"2-1\" \\ s\xC3\xA9") == 0);
+    CHECK(pad_header_set_int(&h, "length", 5412) == 0);
+    CHECK(pad_header_set_text(&h, "future_key", "kept") == 0);
+    n = pad_header_write(&h, buf, sizeof buf);
+    CHECK(n > 0);
+    CHECK(!strncmp(buf, "# xbr-export: pad 1\n", 20));
+    strcat(buf, "g0:a:3\ng5:@end\n");
+    CHECK(pad_header_read(buf, &r) == PAD_HDR_OK);
+    CHECK(r.present);
+    CHECK(!strcmp(pad_header_get(&r, "game"), "blinx2"));
+    CHECK(!strcmp(pad_header_get(&r, "name"), "boss \"2-1\" \\ s\xC3\xA9"));
+    CHECK(pad_header_get_int(&r, "length", -1) == 5412);
+    CHECK(!strcmp(pad_header_get(&r, "future_key"), "kept"));
+    CHECK(!strcmp(pad_header_origin(&r), "session"));
+    /* The steps parser skips the header as comments. */
+    CHECK(pad_script_parse(buf, s, 0, 8) == 2);
+
+    /* A CR or LF in a note is dropped: one comment line, no step. */
+    pad_header_init(&h);
+    pad_header_set_text(&h, "notes", "the door\rg0:a\ndoes not open\x01");
+    n = pad_header_write(&h, buf, sizeof buf);
+    CHECK(n > 0);
+    CHECK(!strcmp(buf, "# xbr-export: pad 1\n# xbr-pad: notes = \"the doorg0:adoes not open\"\n"));
+    CHECK(pad_script_parse(buf, s, 0, 8) == 0);
+
+    /* A BOM and CRLF, from a Windows editor; TOML literal strings and
+     * \u escapes; a trailing comment. */
+    CHECK(pad_header_read("\xEF\xBB\xBF# xbr-export: pad 1\r\n# xbr-pad: clock = 'poll'\r\n"
+                          "# xbr-pad: title = \"BLiNX \\u0032\"  # the name\r\n"
+                          "# xbr-pad: deterministic = 0\r\ng0:a\r\n", &r) == PAD_HDR_OK);
+    CHECK(r.present && !strcmp(pad_header_get(&r, "clock"), "poll"));
+    CHECK(!strcmp(pad_header_get(&r, "title"), "BLiNX 2"));
+    CHECK(pad_header_get_int(&r, "deterministic", -1) == 0);
+    CHECK(pad_script_parse("\xEF\xBB\xBFg0:a:3\r\ng9:b\r\n", s, 0, 8) == 2);
+    CHECK(s[0].by_flip == 2 && s[0].hold == 3);
+
+    /* A bare value with control bytes, from a hand edit: they go, as in a
+     * quoted one, before the strip draws it; one with nothing else left is
+     * a syntax error. */
+    CHECK(pad_header_read("# xbr-export: pad 1\n# xbr-pad: name = do\x01or\x1b\x7f\n"
+                          "g0:a\n", &r) == PAD_HDR_OK);
+    CHECK(!strcmp(pad_header_get(&r, "name"), "door"));
+    CHECK(pad_header_read("# xbr-export: pad 1\n# xbr-pad: name = \x01\x02\ng0:a\n", &r)
+          == PAD_HDR_SYNTAX);
+
+    /* A newer format, another kind: refused. */
+    CHECK(pad_header_read("# xbr-export: pad 2\ng0:a\n", &r) == PAD_HDR_NEWER);
+    CHECK(pad_header_read("# xbr-export: config 1\ng0:a\n", &r) == PAD_HDR_KIND_OTHER);
+
+    /* No header: an env record, origin boot. */
+    CHECK(pad_header_read("# pad_record: steps\nf10:a\n", &r) == PAD_HDR_OK);
+    CHECK(!r.present && !strcmp(pad_header_origin(&r), "boot"));
+    /* A header line after the first step is the body's, not read. */
+    CHECK(pad_header_read("# xbr-export: pad 1\ng0:a\n# xbr-pad: x = 1\n", &r) == PAD_HDR_OK);
+    CHECK(r.present && !pad_header_get(&r, "x"));
+
+    /* Bounds: a long line, too many keys, a long value. */
+    memset(big, 'a', 1100);
+    big[1100] = 0;
+    snprintf(buf, sizeof buf, "# xbr-export: pad 1\n# xbr-pad: notes = \"%s\"\n", big);
+    CHECK(pad_header_read(buf, &r) == PAD_HDR_LONG_LINE);
+    big[600] = 0;
+    snprintf(buf, sizeof buf, "# xbr-export: pad 1\n# xbr-pad: notes = \"%s\"\n", big);
+    CHECK(pad_header_read(buf, &r) == PAD_HDR_LONG_VALUE);
+    n = snprintf(buf, sizeof buf, "# xbr-export: pad 1\n");
+    for (int i = 0; i < PAD_HDR_KEYS_MAX + 1; i++)
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "# xbr-pad: k%d = %d\n", i, i);
+    CHECK(pad_header_read(buf, &r) == PAD_HDR_TOO_MANY);
+    CHECK(pad_header_read("# xbr-export: pad 1\n# xbr-pad: name = \"open\n", &r)
+          == PAD_HDR_SYNTAX);
+
+    /* The writer cuts a long text to what the reader takes, whole. */
+    pad_header_init(&h);
+    memset(big, '"', 400);
+    big[400] = 0;
+    pad_header_set_text(&h, "notes", big);
+    CHECK(pad_header_write(&h, buf, sizeof buf) > 0);
+    CHECK(pad_header_read(buf, &r) == PAD_HDR_OK);
+    CHECK(strlen(pad_header_get(&r, "notes")) == (PAD_HDR_VALUE_MAX - 2) / 2);
+}
+
+/* A file of more anchors than PAD_ANCHOR_MAX is refused by the session
+ * (pad-recording-ui R5); the count leaves comments out. */
+static void test_anchor_lines(void)
+{
+    size_t cap = (PAD_ANCHOR_MAX + 1) * 32 + 64;
+    char *t = malloc(cap);
+    size_t o = 0;
+
+    CHECK(pad_script_anchor_lines("f1:@open:a,f2:@open:b\n# f3:@open:c\nf4:a # @open:x\n") == 2);
+    o += (size_t)snprintf(t + o, cap - o, "# f0:@open:comment\n");
+    for (int i = 0; i < PAD_ANCHOR_MAX + 1; i++)
+        o += (size_t)snprintf(t + o, cap - o, "g%d:@open:stg%d\n", i * 10, i);
+    CHECK(pad_script_anchor_lines(t) == PAD_ANCHOR_MAX + 1);
+    free(t);
+}
+
+static int file_refused(const char *text, char *why, size_t n)
+{
+    return pad_file_check(text, strlen(text), 0, NULL, NULL, why, n) < 0;
+}
+
+/* pad_file_check: the import's gate (pad-recording-ui R5). */
+static void test_file_check(void)
+{
+    static const char good[] = "# xbr-export: pad 1\r\n# xbr-pad: title = \"BLiNX\"\r\n"
+                               "# xbr-pad: title_id = \"4d530018\"\r\n"
+                               "# xbr-pad: origin = \"session\"\r\n"
+                               "g10:a:5\r\ng40:@open:menu.xpr\r\ng45:b\r\n";
+    PadFileInfo fi;
+    char why[160], *t;
+    const char *bare;
+    size_t cap, o = 0;
+
+    CHECK(pad_file_check(good, strlen(good), 0x4d530018, "BLiNX", &fi, why, sizeof why) == 0);
+    CHECK(fi.steps >= 2 && fi.anchors == 1);
+    CHECK(!strcmp(pad_header_get(&fi.h, "title"), "BLiNX"));
+    /* Title 0 (Info) shows any game's file. */
+    CHECK(pad_file_check(good, strlen(good), 0, NULL, &fi, why, sizeof why) == 0);
+    /* Another title: both games named. */
+    CHECK(pad_file_check(good, strlen(good), 0x4d530065, "BLiNX 2", NULL, why, sizeof why) < 0);
+    CHECK(strstr(why, "BLiNX (4d530018)") && strstr(why, "not of BLiNX 2 (4d530065)"));
+    /* A newer format, another kind, a NUL inside, nothing to play. */
+    CHECK(file_refused("# xbr-export: pad 2\ng0:a\n", why, sizeof why));
+    CHECK(strstr(why, "newer") != NULL);
+    CHECK(file_refused("# xbr-export: config 1\ng0:a\n", why, sizeof why));
+    CHECK(pad_file_check("g0:a\0g1:b\n", 10, 0, NULL, NULL, why, sizeof why) < 0);
+    CHECK(strstr(why, "not a text file") != NULL);
+    CHECK(file_refused("# xbr-export: pad 1\n# only notes\n", why, sizeof why));
+    CHECK(strstr(why, "no steps") != NULL);
+    CHECK(pad_file_check("g0:a\n", (size_t)PAD_FILE_MAX + 1, 0, NULL, NULL, why, sizeof why)
+          < 0);
+    CHECK(strstr(why, "over 4 MB") != NULL);
+    /* No header: an env record, any title. */
+    bare = "f10:a\nf20:b\n";
+    CHECK(pad_file_check(bare, strlen(bare), 0x4d530065, "BLiNX 2", &fi, why, sizeof why) == 0);
+    CHECK(!fi.h.present && fi.steps >= 2);
+
+    /* The caps: one anchor and one step past them. */
+    cap = (size_t)(PAD_STEPS_MAX + 2) * 16;
+    t = malloc(cap);
+    for (int i = 0; i < PAD_ANCHOR_MAX + 1; i++)
+        o += (size_t)snprintf(t + o, cap - o, "g%d:@open:stg%d\ng%d:a\n", i * 10, i, i * 10 + 1);
+    CHECK(pad_file_check(t, o, 0, NULL, NULL, why, sizeof why) < 0);
+    CHECK(strstr(why, "anchors, over 256") != NULL);
+    o = 0;
+    for (int i = 0; i < PAD_STEPS_MAX + 1; i++)
+        o += (size_t)snprintf(t + o, cap - o, "g%d:a\n", i);
+    CHECK(pad_file_check(t, o, 0, NULL, NULL, why, sizeof why) < 0);
+    CHECK(strstr(why, "more than") != NULL);
+    free(t);
+}
+
+/* A rename's new header: the steps and their CRLF as they were. */
+static void test_header_replace(void)
+{
+    static const char in[] = "\xEF\xBB\xBF# xbr-export: pad 1\r\n# xbr-pad: name = \"old\"\r\n"
+                             "# a note kept\r\n\r\ng10:a:5\r\n# xbr-pad: name = \"step part\"\r\n"
+                             "g20:b\r\n";
+    PadHeader h;
+    char *out;
+
+    CHECK(pad_header_read(in, &h) == PAD_HDR_OK && h.present);
+    CHECK(pad_header_set_text(&h, "name", "new one") == 0);
+    out = pad_header_replace(in, &h);
+    CHECK(out != NULL);
+    if (!out)
+        return;
+    CHECK(!strncmp(out, "# xbr-export: pad 1\n", 20));
+    CHECK(strstr(out, "name = \"new one\"\n") != NULL);
+    CHECK(strstr(out, "\"old\"") == NULL);
+    CHECK(strstr(out, "\xEF\xBB\xBF") == NULL);
+    CHECK(strstr(out, "# a note kept\r\n\r\ng10:a:5\r\n# xbr-pad: name = \"step part\"\r\n"
+                      "g20:b\r\n") != NULL);
+    CHECK(pad_header_read(out, &h) == PAD_HDR_OK);
+    CHECK(!strcmp(pad_header_get(&h, "name"), "new one"));
+    free(out);
+}
+
 static void check_record(const char *text, int clock, int anchors)
 {
     static PadAnchors a;
-    static PadStep s[PAD_SCRIPT_MAX];
+    static PadStep s[PAD_STEPS_MAX];
     int n;
 
     memset(&a, 0, sizeof a);
-    n = pad_script_parse_anchored(text, s, 0, PAD_SCRIPT_MAX, &a);
+    n = pad_script_parse_anchored(text, s, 0, PAD_STEPS_MAX, &a);
     CHECK(n + a.n == count_entries(text));
     CHECK(a.clock == clock);
     if (anchors >= 0)
@@ -941,6 +1134,110 @@ static void check_files(int argc, char **argv)
     }
 }
 
+/* !<action> steps (pad-recording-ui R5): parsed on a clock with
+ * anchors, the names deduped into the table; refused as live lines, with
+ * a pad prefix, a bad name, or no clock. The recorder writes the same
+ * line, and a fire's refusal is logged once per name. */
+static int s_fired;
+static char s_fired_name[PAD_ACTION_NAME];
+static int fire_hook(const char *name, char *why, size_t n)
+{
+    if (!strcmp(name, "debug_menu.open")) {
+        s_fired++;
+        snprintf(s_fired_name, sizeof s_fired_name, "%s", name);
+        return 0;
+    }
+    snprintf(why, n, "no such action in this run");
+    return -1;
+}
+
+static void test_actions(void)
+{
+    static PadAnchors an;
+    PadStep s[16];
+    char line[96], names[4][PAD_ACTION_NAME];
+    uint8_t r[20];
+    int n;
+
+    memset(&an, 0, sizeof an);
+    n = pad_script_parse_anchored("g10:!debug_menu.open\ng12:a:3\ng40:!debug_menu.open\n"
+                                  "g50:!other.thing\n", s, 0, 16, &an);
+    CHECK(n == 4);
+    CHECK(an.nact == 2 && !strcmp(an.act[0], "debug_menu.open")
+          && !strcmp(an.act[1], "other.thing"));
+    CHECK(s[0].action == 1 && s[0].at == 10 && s[0].hold == 1);
+    CHECK(s[1].action == 0 && s[1].digital == 0 && s[1].analog == 0x01);
+    CHECK(s[2].action == 1 && s[3].action == 2);
+    /* An action step presses nothing. */
+    memset(r, 0, sizeof r);
+    pad_step_press(&s[0], r);
+    for (n = 0; n < 20; n++)
+        CHECK(r[n] == 0);
+
+    /* Refused: no clock, a pad prefix, a bad name, live lines (no anchors). */
+    memset(&an, 0, sizeof an);
+    CHECK(pad_script_parse_anchored("10:!debug_menu.open", s, 0, 16, &an) == 0);
+    CHECK(pad_script_parse_anchored("g10:p1:!debug_menu.open", s, 0, 16, &an) == 0);
+    CHECK(pad_script_parse_anchored("g10:!Debug-Menu", s, 0, 16, &an) == 0);
+    CHECK(pad_script_parse_anchored("g10:!", s, 0, 16, &an) == 0);
+    CHECK(pad_script_parse("g10:!debug_menu.open", s, 0, 16) == 0);
+    CHECK(pad_action_name_ok("a.b_c9", 6) && !pad_action_name_ok("a b", 3)
+          && !pad_action_name_ok("", 0));
+
+    /* The recorder's line, both clocks, and a refusal of a bad name. */
+    CHECK(pad_recorder_action(1, 120, "debug_menu.open", line, sizeof line) > 0
+          && !strcmp(line, "g120:!debug_menu.open\n"));
+    CHECK(pad_recorder_action(0, 7, "x.y", line, sizeof line) > 0 && !strcmp(line, "f7:!x.y\n"));
+    CHECK(pad_recorder_action(1, 7, "X Y", line, sizeof line) == 0);
+    CHECK(pad_recorder_action(1, 7, "x.y", line, 4) < 0);
+
+    /* The names a confirm lists: comments skipped, deduped. */
+    n = pad_script_action_names("# g1:!not.this\ng10:!debug_menu.open\ng12:a\n"
+                                "g40:!debug_menu.open\nf50:!other.thing\n", names, 4);
+    CHECK(n == 2 && !strcmp(names[0], "debug_menu.open") && !strcmp(names[1], "other.thing"));
+
+    /* Firing: untrusted never fires; no hook says so; a refusal logs once. */
+    memset(&an, 0, sizeof an);
+    n = pad_script_parse_anchored("g10:!debug_menu.open\ng20:!other.thing\ng30:!other.thing\n",
+                                  s, 0, 16, &an);
+    CHECK(n == 3);
+    pad_action_set_hook(NULL);
+    CHECK(pad_step_fire(&s[0], &an, 1) == 0);
+    pad_action_set_hook(fire_hook);
+    s_fired = 0;
+    CHECK(pad_step_fire(&s[0], &an, 0) == 0 && s_fired == 0);
+    CHECK(pad_step_fire(&s[0], &an, 1) == 1 && s_fired == 1
+          && !strcmp(s_fired_name, "debug_menu.open"));
+    CHECK(pad_step_fire(&s[1], &an, 1) == 0);
+    CHECK(an.act_logged & 2u);
+    CHECK(pad_step_fire(&s[2], &an, 1) == 0);
+    pad_action_set_hook(NULL);
+}
+
+/* requires = ["a.b", 'c'] in a header: an array of strings, read back by
+ * pad_header_list; a bad array is a bad header. */
+static void test_header_list(void)
+{
+    static PadHeader h;
+    char keys[4][64];
+
+    CHECK(pad_header_read("# xbr-export: pad 1\n"
+                          "# xbr-pad: requires = [\"mods.debug_menu.enable\", 'x.y'] # why\n"
+                          "# xbr-pad: kind = \"setup\"\ng0:@end\n", &h) == PAD_HDR_OK);
+    CHECK(pad_header_list(&h, "requires", &keys[0][0], sizeof keys[0], 4) == 2);
+    CHECK(!strcmp(keys[0], "mods.debug_menu.enable") && !strcmp(keys[1], "x.y"));
+    CHECK(pad_header_list(&h, "kind", &keys[0][0], sizeof keys[0], 4) == -1);
+    CHECK(pad_header_list(&h, "absent", &keys[0][0], sizeof keys[0], 4) == 0);
+    CHECK(!strcmp(pad_header_get(&h, "kind"), "setup"));
+    CHECK(pad_header_list_parse("[]", NULL, 0, 0) == 0);
+    CHECK(pad_header_list_parse("[\"a\",]", NULL, 0, 0) < 0
+          || pad_header_list_parse("[\"a\",]", NULL, 0, 0) == 1);
+    CHECK(pad_header_list_parse("[\"a\\n\"]", NULL, 0, 0) < 0);
+    CHECK(pad_header_list_parse("[a]", NULL, 0, 0) < 0);
+    CHECK(pad_header_read("# xbr-export: pad 1\n# xbr-pad: requires = [\"a\"\n", &h)
+          != PAD_HDR_OK);
+}
+
 int main(int argc, char **argv)
 {
     test_parse();
@@ -964,6 +1261,12 @@ int main(int argc, char **argv)
     test_end_marker();
     test_poll_depth_not_a_press();
     test_record_formats();
+    test_header();
+    test_anchor_lines();
+    test_file_check();
+    test_header_replace();
+    test_actions();
+    test_header_list();
     check_files(argc, argv);
     if (fails) {
         fprintf(stderr, "pad_script: %d failure(s)\n", fails);

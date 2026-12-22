@@ -17,9 +17,12 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "../d3d/d3d8_combiners_parse.h"
 #include "../d3d/d3d8_swizzle.h"
 #include "../d3d/d3d8_vsh_parse.h"
 #include "nv2a_pb_state.h"
@@ -58,6 +61,10 @@ static inline uint32_t nv2a_tex_linear_twin(uint32_t fmt)
     case 0x28: return 0x17;             /* G8B8      -> LIN_G8B8      */
     case 0x29: return 0x16;             /* R8B8      -> LIN_R8B8      */
     case 0x32: return 0x35;             /* Y16       -> LIN_Y16       */
+    case 0x2A: return 0x2E;             /* D24S8     -> LIN_D24S8     */
+    case 0x2B: return 0x2F;             /* F24S8     -> LIN_F24S8     */
+    case 0x2C: return 0x30;             /* D16       -> LIN_D16       */
+    case 0x2D: return 0x31;             /* F16       -> LIN_F16       */
     case 0x38: return 0x3D;             /* R5G5B5A1  -> LIN_R5G5B5A1  */
     case 0x39: return 0x3E;             /* R4G4B4A4  -> LIN_R4G4B4A4  */
     case 0x3A: return 0x3F;             /* A8B8G8R8  -> LIN_A8B8G8R8  */
@@ -72,10 +79,11 @@ static inline uint32_t nv2a_tex_linear_twin(uint32_t fmt)
 static inline uint32_t nv2a_tex_texel_bytes(uint32_t lin)
 {
     switch (lin) {
-    case 0x12: case 0x1E: case 0x3F: case 0x40: case 0x41: return 4;
+    case 0x12: case 0x1E: case 0x3F: case 0x40: case 0x41:
+    case 0x2E: case 0x2F: return 4;
     case 0x10: case 0x1C: case 0x11: case 0x1D: case 0x24: case 0x25:
     case 0x20: case 0x37: case 0x35: case 0x3D: case 0x3E:
-    case 0x17: case 0x16: return 2;
+    case 0x17: case 0x16: case 0x30: case 0x31: return 2;
     case 0x13: case 0x1F: case 0x1B: case 0x0B: return 1;
     default: return 0;
     }
@@ -86,6 +94,43 @@ static inline uint32_t nv2a_tex_texel_bytes(uint32_t lin)
 static inline int nv2a_tex_size_from_format(uint32_t fmt)
 {
     return d3d8_format_is_swizzled(fmt) || d3d8_format_dxt_block_bytes(fmt);
+}
+
+/* The depth textures: the bits of depth a texel holds, 16 (D16 0x2C, F16
+ * 0x2D, LIN_D16 0x30, LIN_F16 0x31) or 24 (D24S8 0x2A, F24S8 0x2B,
+ * LIN_D24S8 0x2E, LIN_F24S8 0x2F), 0 for any other format. The NV2A's
+ * texture unit reads such a stage as a shadow map (xemu psh.c
+ * psh_append_shadowmap): the texel, scaled to the format's depth range, is
+ * compared with the stage's projected z (PROJECT3D: tc.z / tc.w, in depth
+ * units; 0 for a 2D stage) under SET_SHADOW_DEPTH_FUNC, and the stage
+ * reads 1 where the compare passes, 0 elsewhere, in every channel. The GPU
+ * backends bind the zeta surface's own depth buffer, which holds z / zmax,
+ * and compare against the reference over the same range. The float forms
+ * are read as the fixed ones (xemu does the same for its fixed path). */
+static inline uint32_t nv2a_tex_depth_bits(uint32_t fmt)
+{
+    switch (fmt) {
+    case 0x2C: case 0x2D: case 0x30: case 0x31: return 16;
+    case 0x2A: case 0x2B: case 0x2E: case 0x2F: return 24;
+    default: return 0;
+    }
+}
+
+/* SET_SHADOW_DEPTH_FUNC (0 NEVER, 1 LESS, 2 EQUAL, 3 LEQUAL, 4 GREATER, 5
+ * NOTEQUAL, 6 GEQUAL, 7 ALWAYS) passes where `texel func ref`. A host
+ * comparison sampler (D3D11 SampleCmp, Metal sample_compare) passes where
+ * `ref func texel`, so the ordered functions swap sides; the host's code
+ * is then this value in the same numbering (D3D11_COMPARISON_NEVER + it,
+ * MTLCompareFunctionNever + it). */
+static inline uint32_t nv2a_shadow_func_host(uint32_t func)
+{
+    switch (func & 7u) {
+    case 1: return 4;   /* LESS    -> GREATER */
+    case 3: return 6;   /* LEQUAL  -> GEQUAL */
+    case 4: return 1;   /* GREATER -> LESS */
+    case 6: return 3;   /* GEQUAL  -> LEQUAL */
+    default: return func & 7u;
+    }
 }
 
 /* Level l's size: halved per level, never below 1. */
@@ -112,6 +157,35 @@ static inline int nv2a_tex_filter_linear(uint32_t f, int mag)
     return m == 2 || m == 4 || m == 6 || m == 7;
 }
 
+/* The signed channels, bits 28-31 (A, R, G, B): 1 A, 2 R, 4 G, 8 B. */
+static inline int nv2a_tex_filter_signed(uint32_t f)
+{
+    return (int)(f >> 28);
+}
+
+/* The bits of a decoded A8R8G8B8 texel that the signed channels' mask
+ * (nv2a_tex_filter_signed) flips: each marked byte's top bit. */
+static inline uint32_t nv2a_tex_signed_xor(int mask)
+{
+    return (mask & 1 ? 0x80000000u : 0u) | (mask & 2 ? 0x00800000u : 0u)
+         | (mask & 4 ? 0x00008000u : 0u) | (mask & 8 ? 0x00000080u : 0u);
+}
+
+/* The texels of a stage with signed channels as they go up: each marked
+ * byte from two's complement to offset binary (b ^ 0x80), so the sampler's
+ * unsigned filter interpolates the signed values. Filtered as stored, the
+ * bytes 0xFF (-1) and 0x01 (+1) of a bump map's du/dv crossing zero average
+ * to 0x80, -128: the hardware filters the signed value and gets 0. The
+ * shader takes the bias off again (NV2A_TEX_SIGNED_BIASED). */
+static inline void nv2a_tex_signed_bias(uint32_t *texels, size_t n, int mask)
+{
+    uint32_t x = nv2a_tex_signed_xor(mask);
+    size_t i;
+    if (x)
+        for (i = 0; i < n; i++)
+            texels[i] ^= x;
+}
+
 /* 0: level 0 only, 1: nearest level, 2: blend two levels. */
 static inline int nv2a_tex_filter_mip(uint32_t f)
 {
@@ -131,23 +205,37 @@ static inline int nv2a_tex_filter_mip(uint32_t f)
  *   - a guest that does not mip, under an entry with a chain, gets the
  *     nearest level over [0, log2(scale)]: without it the entry aliases
  *     worse than stock, and past it the far end is what the guest showed;
+ *   - the same under an entry marked XRTP_FLAG_MIP_BLEND (`blend`, a chain
+ *     the pack built for minified 2D art and fonts) blends the two levels
+ *     around the LOD, moved by `blend_bias` (nv2a_stage_blend_bias). The
+ *     nearest level switches a 4x font drawn at 0.81 from level 0 at RS3
+ *     (LOD 0.72, rounded up to the softer 2x level) to level 1 at RS2,
+ *     where a 2x level minified 1.23 times doubles its stems; a blend
+ *     pulled half a level towards the sharper one tracked a box-filtered
+ *     reference best on the font and HUD art at RS1 to RS3;
  * mip is what the sampler filters with (nv2a_tex_filter_mip's values), key
  * its bits above the stock key's: 0 for stock, so stock states stay what
  * they were. The key carries the integer scale, which quantises the shift
  * (a 3x chain's levels fall between the guest's: log2 3). Float clamps, on
- * both APIs. */
+ * both APIs. bias is the LOD bias the stage samples with when the guest's
+ * own has no say (no guest chain): 0 but for a blend. */
 struct nv2a_stage_lod {
     int      mip;
     float    min, max;
+    float    bias;
     uint64_t key;
 };
 #define NV2A_STAGE_LOD_SCALE_BIT  44   /* 4 bits */
 #define NV2A_STAGE_LOD_FORCED_BIT 48
+#define NV2A_STAGE_LOD_BLEND_BIT  49
 #define NV2A_STAGE_LOD_SCALE_MAX  15u
+/* The default blend_bias: half a level towards level 0. */
+#define NV2A_STAGE_BLEND_BIAS    (-0.5f)
 
 static inline struct nv2a_stage_lod nv2a_stage_lod(int guest_mip, uint32_t lod_min,
                                                    uint32_t lod_max, uint32_t scale,
-                                                   uint32_t entry_levels)
+                                                   uint32_t entry_levels, int blend,
+                                                   float blend_bias)
 {
     struct nv2a_stage_lod l;
     float shift = scale > 1u ? (float)log2((double)scale) : 0.0f;
@@ -155,6 +243,7 @@ static inline struct nv2a_stage_lod nv2a_stage_lod(int guest_mip, uint32_t lod_m
     l.mip = guest_mip;
     l.min = guest_mip ? (float)lod_min : 0.0f;
     l.max = guest_mip ? (float)lod_max : 0.0f;
+    l.bias = 0.0f;
     l.key = 0;
     if (scale <= 1u)
         return l;
@@ -167,8 +256,25 @@ static inline struct nv2a_stage_lod nv2a_stage_lod(int guest_mip, uint32_t lod_m
         l.mip = 1;
         l.max = shift;
         l.key |= (uint64_t)1 << NV2A_STAGE_LOD_FORCED_BIT;
+        if (blend) {
+            /* The bias is one value per process: the bit alone keys it. */
+            l.mip = 2;
+            l.bias = blend_bias;
+            l.key |= (uint64_t)1 << NV2A_STAGE_LOD_BLEND_BIT;
+        }
     }
     return l;
+}
+
+/* blend_bias for nv2a_stage_lod from RECOMP_DEBUG=pack_mip_bias=x (`v`,
+ * already read; NULL when unset): within [-2, 2], else the default. */
+static inline float nv2a_stage_blend_bias(const char *v)
+{
+    char *end;
+    double b = v ? strtod(v, &end) : 0.0;
+    if (!v || end == v || !(b >= -2.0 && b <= 2.0))
+        return NV2A_STAGE_BLEND_BIAS;
+    return (float)b;
 }
 
 /* An entry's scale over the guest texture: its width over the guest's when
@@ -177,6 +283,53 @@ static inline uint32_t nv2a_stage_pack_scale(uint32_t guest_w, uint32_t entry_w)
 {
     uint32_t s = guest_w && entry_w % guest_w == 0 ? entry_w / guest_w : 1u;
     return s >= 1u && s <= NV2A_STAGE_LOD_SCALE_MAX ? s : 1u;
+}
+
+/* The GPU backends' texture cache (RECOMP_DEBUG=tex_cache=n). A draw binds
+ * up to four cache textures before it draws, and each bind makes its entry
+ * the newest on a 64-bit use clock (a 32-bit one wraps within hours of
+ * play, after which the newest entries look oldest). A bind that misses
+ * evicts the least recently used entry and frees its view, so with fewer
+ * than four entries a later stage's bind would free the view an earlier
+ * stage of the same draw is about to bind (a crash at tex_cache=2). With
+ * four or more, the victim is never one of the draw's own. D3D11's
+ * stages_flat binds again after the draw's views are set and can evict
+ * one of them; that is safe, as the D3D11 context holds its own reference
+ * to each bound view. */
+#define NV2A_TEX_CACHE_MIN 4u
+
+/* The entries in use for RECOMP_DEBUG=tex_cache=n: n within
+ * [NV2A_TEX_CACHE_MIN, cap]. */
+static inline uint32_t nv2a_tex_cache_entries(long n, uint32_t cap)
+{
+    if (n < (long)NV2A_TEX_CACHE_MIN)
+        return NV2A_TEX_CACHE_MIN;
+    return n > (long)cap ? cap : (uint32_t)n;
+}
+
+/* The miss scan's rule: entry c takes over as the victim from v when c is
+ * free, or both are live and c was used before v. */
+static inline int nv2a_tex_cache_older(int c_live, uint64_t c_used, int v_live, uint64_t v_used)
+{
+    return !c_live || (v_live && c_used < v_used);
+}
+
+/* The key hint table checked before the scan: slot -> entry + 1. A live
+ * entry with a key is the only one (one is made only when the scan finds
+ * none), so a hint whose entry matches the whole key is the entry the scan
+ * would find; a stale or colliding one just falls through to it. Without
+ * it a bind walks the cache from its first entry every batch (Metal's
+ * px_stages was 4-7x D3D11's). */
+#define NV2A_TEX_CACHE_HINTS 2048u
+
+static inline uint32_t nv2a_tex_cache_slot(uint32_t offset, uint32_t color, uint32_t width,
+                                           uint32_t height, uint32_t pitch, uint32_t palette,
+                                           uint32_t levels, int cube)
+{
+    uint32_t h = (offset + (uint32_t)cube) * 0x9E3779B1u;
+    h ^= (color + (width << 8) + (height << 20)) * 0x85EBCA77u;
+    h ^= (pitch ^ palette ^ (levels << 27)) * 0xC2B2AE3Du;
+    return (h >> 16) & (NV2A_TEX_CACHE_HINTS - 1u);
 }
 
 /* The mip LOD bias, signed 5.8 fixed point. */
@@ -307,6 +460,14 @@ int nv2a_rt_own_stale(struct nv2a_rt_own *o, const uint8_t *mem, uint32_t addr,
 
 /* Hashes taken so far by the two above (tests and the profile). */
 uint64_t nv2a_rt_own_hashes(void);
+/* The bytes those hashes read and the time they took (RECOMP_TRACE=pb_cost). */
+uint64_t nv2a_rt_own_hash_bytes(void);
+uint64_t nv2a_rt_own_hash_ns(void);
+/* Nonzero while those two are kept (nv2a_pb_cost_init sets it). */
+extern int nv2a_rt_own_cost_on;
+/* RECOMP_TRACE=pb_census: each occlusion count a settle writes
+ * (nv2a_census_occ), NULL when off. */
+extern void (*nv2a_occ_census)(uint32_t count);
 
 /* Whether [a, a + an) and [b, b + bn) share a byte, through the low 27 bits
  * (the backends' rule for "the same memory through either window"). */
@@ -394,6 +555,54 @@ static inline int nv2a_rt_pitch_alias(uint32_t color, uint32_t tex_pitch, uint32
 
     return !rt_swizzled && !d3d8_format_is_swizzled(color) && !d3d8_format_dxt_block_bytes(color)
            && tex_pitch && tex_pitch < rt_pitch && tex_height > 1;
+}
+
+/* A linear texture that starts inside a linear target rather than at its
+ * base: at a whole number of target rows down (and whole texels along),
+ * at the target's pitch, with every row inside it. Then *x, *y (guest
+ * pixels) is the window of the target the texture reads, which a backend
+ * that writes no target back binds as a copy of that rectangle: decoded
+ * from guest memory it reads black. Breakdown's post pass samples its
+ * 640x480 frame as a 640x448 LIN_A8R8G8B8 texture at the surface 16 rows
+ * down (the letterbox rows it never draws). The base read (offset 0) is
+ * the whole-target bind, not a window; a read whose rows overrun the
+ * target, or that starts partway along a row at another pitch, is not
+ * one either (nv2a_rt_pitch_alias). The low 27 bits of the addresses
+ * compare, as the whole-target match does. */
+static inline int nv2a_rt_tex_window(uint32_t tex_addr, uint32_t color, uint32_t tex_pitch,
+                                     uint32_t tex_w, uint32_t tex_h, uint32_t rt_addr,
+                                     uint32_t rt_fmt, uint32_t rt_pitch, uint32_t rt_w,
+                                     uint32_t rt_h, uint32_t *x, uint32_t *y)
+{
+    uint32_t a = tex_addr & 0x07FFFFFFu, b = rt_addr & 0x07FFFFFFu;
+    uint32_t off, bpp;
+    int rt_swizzled = ((rt_fmt >> 8) & 0xFu) == 2u;   /* SURFACE_FORMAT type */
+
+    if (rt_swizzled || a <= b || !rt_pitch || !tex_w || !tex_h
+        || !nv2a_rt_tex_reads(color, tex_pitch, rt_fmt, rt_pitch))
+        return 0;
+    off = a - b;
+    bpp = nv2a_tex_texel_bytes(nv2a_tex_linear_twin(color));
+    if (!bpp || (off % rt_pitch) % bpp)
+        return 0;
+    *y = off / rt_pitch;
+    *x = (off % rt_pitch) / bpp;
+    return *y + tex_h <= rt_h && *x + tex_w <= rt_w;
+}
+
+/* Hor+: the pad a window copy (nv2a_rt_tex_window) of a padded target
+ * carries. A window across the target's whole width (x 0, the target's
+ * columns) is the frame's rows, so its copy keeps the frame's pads, as the
+ * self copy does: the pass that samples it then samples a padded target
+ * and is stretched over the wide frame (nv2a_aspect_place), reading the
+ * pads it has. Unpadded, Breakdown's post pass (its 640x448 window of the
+ * 640x480 frame) was a flat target: centred, it painted the effect over
+ * the 4:3 columns alone, a step at the old edges. A narrower
+ * window is a piece of the frame with no pads of its own: unpadded. */
+static inline uint32_t nv2a_rt_window_pad(uint32_t x, uint32_t tex_w, uint32_t rt_w,
+                                          uint32_t rt_pad)
+{
+    return x == 0 && tex_w == rt_w ? rt_pad : 0u;
 }
 
 /* Whether a (target format, target pitch, texture format, texture pitch)
@@ -674,7 +883,13 @@ static inline int nv2a_tex_decode_texel(uint32_t fmt, const uint8_t *p,
               | (t & 0xFFu);
         return 1;
     case 0x35:                                      /* LIN_Y16: top byte */
+    case 0x30: case 0x31:                           /* LIN_D16, LIN_F16: as Y16 */
         t = ((const uint16_t *)p)[u] >> 8;
+        *argb = 0xFF000000u | t * 0x010101u;
+        return 1;
+    case 0x2E: case 0x2F:                           /* LIN_D24S8, LIN_F24S8: the
+                                                     * depth's top byte, as Y16 */
+        t = ((const uint32_t *)p)[u] >> 24;
         *argb = 0xFF000000u | t * 0x010101u;
         return 1;
     case 0x37:                                      /* LIN_R6G5B5 */
@@ -739,6 +954,47 @@ uint32_t nv2a_tex_decode_level(const uint8_t *mem, uint32_t fmt, uint32_t w,
 void nv2a_tex_decode(const uint8_t *mem, uint32_t fmt, uint32_t w, uint32_t h,
                      uint32_t pitch, uint32_t levels, const uint32_t *pal,
                      uint32_t pal_len, uint32_t *out);
+
+/* A YUV texture (0x24 YUY2, 0x25 UYVY, linear, one level) as the NV2A
+ * samples it under CRYCB_TO_RGB (nv2a_ps_yuv_key): the raw bytes, Y in red,
+ * Cb in green and Cr in blue, alpha 1, each texel with its pair's chroma.
+ * The order is empirical, from one title: Breakdown's movie combiners
+ * scale red from zero and green and blue about 0.5, which only fits Y in
+ * red, and converting their output that way matches the console capture,
+ * black and the text cards included, where Cb and Cr swapped does not
+ * (Breakdown's intro movie). No document found states it (xemu, envytools and the pgraph
+ * tests do not). nv2a_csc_crycb and the shaders' nv2a_csc take that order
+ * back to RGB. */
+static inline void nv2a_tex_decode_yuv_raw(const uint8_t *mem, uint32_t fmt, uint32_t w,
+                                           uint32_t h, uint32_t pitch, uint32_t *out)
+{
+    uint32_t yoff = (fmt == 0x24) ? 0u : 1u, x, y;
+    for (y = 0; y < h; y++) {
+        const uint8_t *row = mem + (size_t)y * pitch;
+        for (x = 0; x < w; x++) {
+            const uint8_t *g = row + (size_t)(x & ~1u) * 2;
+            uint32_t l = g[(x & 1u) ? 2 + yoff : yoff];
+            *out++ = 0xFF000000u | l << 16 | (uint32_t)g[1 - yoff] << 8 | g[3 - yoff];
+        }
+    }
+}
+
+/* The CSC's CrYCb-to-RGB step on one A8R8G8B8 pixel in nv2a_tex_decode_yuv_raw's
+ * order: BT.601 studio range, nv2a_tex_decode_texel's conversion in float,
+ * as the generators' nv2a_csc (D3D8_HLSL_CSC) does it. For the tests. */
+static inline uint32_t nv2a_csc_crycb(uint32_t argb)
+{
+    float yl = 1.164383f * ((float)(argb >> 16 & 0xFF) - 16.0f);
+    float cb = (float)(argb >> 8 & 0xFF) - 128.0f, cr = (float)(argb & 0xFF) - 128.0f;
+    float c[3] = { yl + 1.596027f * cr, yl - 0.391762f * cb - 0.812968f * cr,
+                   yl + 2.017232f * cb };
+    uint32_t out = argb & 0xFF000000u;
+    int k;
+    for (k = 0; k < 3; k++)
+        out |= (uint32_t)(c[k] <= 0.0f ? 0 : c[k] >= 255.0f ? 255 : (int)(c[k] + 0.5f))
+               << (16 - 8 * k);
+    return out;
+}
 
 /* ------------------------------------------------------------------------ */
 /* Texture stages                                                            */
@@ -814,6 +1070,24 @@ void nv2a_stage_decode(int n, const uint32_t *r, const uint8_t *set,
 
 /* SET_VERTEX_DATA_ARRAY_FORMAT type codes: NV2A_VTX_* (d3d8_vsh_parse.h). */
 
+/* One element of `size` components of `type`: its byte size, and in *comp
+ * the component size, which is also what an INLINE_ARRAY payload aligns the
+ * element to (xemu's VertexAttribute size: 1 for bytes and a D3DCOLOR, 2 for
+ * shorts, 4 for floats and the packed CMP dword). A type with no decoder is
+ * sized as floats, as it always was. */
+static inline uint32_t nv2a_vtx_bytes(uint32_t type, uint32_t size,
+                                      uint32_t *comp)
+{
+    switch (type) {
+    case NV2A_VTX_D3DCOLOR: *comp = 1; return 4;
+    case NV2A_VTX_UBYTE:    *comp = 1; return size;
+    case NV2A_VTX_S1:
+    case NV2A_VTX_S32K:     *comp = 2; return 2 * size;
+    case NV2A_VTX_CMP:      *comp = 4; return 4;
+    default:                *comp = 4; return 4 * size;
+    }
+}
+
 /* One attribute of `size` components of `type` at p as float4, missing
  * components (0,0,0,1). Returns 0 for a type with no decoder (out is then
  * (0,0,0,1)). Decoded the way xemu hands them to GL. */
@@ -875,6 +1149,94 @@ static inline int nv2a_vtx_decode(uint32_t type, uint32_t size,
 }
 
 /* ------------------------------------------------------------------------ */
+/* Native vertex streams (the stream planner, gles-backend 5.4)              */
+/* ------------------------------------------------------------------------ */
+
+/* A draw's vertex inputs laid out for a host that reads the guest's own
+ * formats, instead of every input expanded to float4 on the CPU (the
+ * fetch/nv2a_vtx_decode loop the backends share). The values the vertex
+ * shader sees are the same: every host format here converts as
+ * nv2a_vtx_decode does (unsigned bytes c/255, signed shorts max(c/32767,
+ * -1) or as integers, missing components (0,0,0,1)). What a host cannot
+ * read (the packed CMP dword, a D3DCOLOR where BGRA is not a vertex
+ * format) is decoded or swizzled on the CPU, and an input every vertex
+ * reads the same value of (no array, size 0, stride 0, an unknown type)
+ * becomes a constant, with no bytes per vertex.
+ *
+ * One host vertex of `stride` bytes holds every per-vertex input, so a
+ * backend keeps its one vertex buffer binding. When the guest's own
+ * vertex already is that host vertex (one interleaved array whose inputs
+ * all read natively, at offsets that keep their alignment), `block` is
+ * set and the fill is one copy of the vertex range; inputs the host cannot
+ * read follow each copied vertex as float4s. */
+enum nv2a_vfmt {
+    NV2A_VFMT_CONST = 0,   /* no bytes: value[] for every vertex */
+    NV2A_VFMT_F32,         /* size floats */
+    NV2A_VFMT_U8N,         /* size unsigned bytes, normalised */
+    NV2A_VFMT_RGBA8N,      /* a D3DCOLOR as R,G,B,A bytes (swizzled from
+                            * the guest's B,G,R,A by the fill), normalised */
+    NV2A_VFMT_BGRA8N,      /* a D3DCOLOR as the guest's B,G,R,A bytes, for a
+                            * host with a BGRA vertex format */
+    NV2A_VFMT_S16N,        /* size signed shorts, normalised */
+    NV2A_VFMT_S16,         /* size signed shorts, converted as integers */
+    NV2A_VFMT_F32X4        /* decoded on the CPU to float4 (nv2a_vtx_decode) */
+};
+
+/* What a host reads natively, beyond F32, U8N, S16N and S16 (which every
+ * GPU path has). */
+#define NV2A_VSTREAM_BGRA 1u   /* BGRA8N: a D3DCOLOR is copied as it is */
+
+struct nv2a_vstream_in {
+    uint8_t  fmt;          /* enum nv2a_vfmt */
+    uint8_t  size;         /* components the host reads, 1..4 */
+    uint16_t off;          /* byte offset in the host vertex */
+    uint32_t src;          /* the guest attribute (NV_VERTEX_ATTRS index) */
+    float    value[4];     /* CONST's value; F32X4's past ilim */
+    /* the fill's, from the guest attribute */
+    const uint8_t *ptr;    /* element 0 */
+    uint32_t astride;      /* bytes between elements */
+    uint32_t bytes;        /* bytes of one element (nv2a_vtx_bytes) */
+    uint32_t type, asize;  /* NV2A_VTX_* and its size, for F32X4 */
+    uint32_t ilim;         /* last element inside an inline payload */
+};
+
+struct nv2a_vstream_plan {
+    uint32_t n;                         /* inputs, in the caller's order */
+    struct nv2a_vstream_in in[16];
+    uint32_t stride;                    /* host vertex bytes, a multiple of
+                                         * 4; 0 when every input is CONST */
+    const uint8_t *block;               /* non-NULL: the host vertex is the
+                                         * guest's, element 0 here */
+    uint32_t span;                      /* block: the bytes of one guest
+                                         * vertex the inputs read */
+    uint32_t gstride;                   /* block: the guest's stride; the
+                                         * host's is larger by the F32X4
+                                         * inputs placed after it */
+    uint32_t xmask;                     /* block: F32X4 inputs (bit per
+                                         * input), decoded after it */
+    uint32_t swz;                       /* RGBA8N inputs (bit per input):
+                                         * swizzled after a block copy */
+    uint32_t key;                       /* the layout (formats, sizes,
+                                         * offsets, stride; not CONST
+                                         * values) for a backend's cache */
+};
+
+/* Plans the n inputs slot[0..n) of draw d (guest attribute indices; inl
+ * their SET_VERTEX_DATA* values, as fetch falls back to) for vertices up
+ * to hi. mem is guest memory's base (xbox_GetMemoryOffset()), caps the
+ * NV2A_VSTREAM_* the host has. Returns 1; 0 only when n exceeds the plan
+ * (the caller then keeps its float4 path). */
+int nv2a_vstream_plan(const struct nv2a_pb_draw *d, const int *slot, uint32_t n,
+                      const float (*inl)[4], const uint8_t *mem, uint32_t hi,
+                      unsigned caps, struct nv2a_vstream_plan *p);
+
+/* Writes vertices lo..lo+count-1 of the plan to dst (count * stride
+ * bytes; a block's last vertex only its span), vertex 0 first. dst may be
+ * write-combined: it is only written, front to back. */
+void nv2a_vstream_fill(const struct nv2a_vstream_plan *p, uint32_t lo, uint32_t count,
+                       uint8_t *dst);
+
+/* ------------------------------------------------------------------------ */
 /* Primitives and programs                                                   */
 /* ------------------------------------------------------------------------ */
 
@@ -894,7 +1256,8 @@ uint32_t nv2a_prim_to_list(uint32_t prim, const uint16_t *v, uint32_t n,
                            enum nv2a_topology *topo);
 
 /* Draw merging (nv2a_pb_exec.c): back-to-back batches of one triangle
- * primitive with no method between them are drawn as one triangle list.
+ * primitive with no method between them (or only a cull face change or a
+ * write that changes nothing, merge_neutral) are drawn as one triangle list.
  * Titles that draw every particle or sprite as its own 3- or 4-vertex
  * strip (BLiNX 1's snow: 18k batches a flip, most of them with nothing in
  * between) pay a backend draw call per strip otherwise. The list is
@@ -922,8 +1285,11 @@ struct nv2a_merge {
 int nv2a_merge_joinable(uint32_t prim, uint32_t n);
 /* Add a joinable batch to m (batches 0 starts a chain). Returns 0, with m
  * unchanged, when it does not fit: another primitive, the list full or the
- * span too wide; the caller draws m and starts again. */
-int nv2a_merge_add(struct nv2a_merge *m, uint32_t prim, const uint16_t *v, uint32_t n);
+ * span too wide; the caller draws m and starts again. flip (not for the
+ * first batch) winds the batch's triangles the other way, for a batch whose
+ * cull faces cull the other winding from the chain's. */
+int nv2a_merge_add(struct nv2a_merge *m, uint32_t prim, const uint16_t *v, uint32_t n,
+                   int flip);
 
 /* FNV-1a over the vertex program's slots, from v->start through the slot
  * with the FINAL bit (or the end). *len, if given, gets the slot count. */
@@ -1226,17 +1592,19 @@ struct nv2a_ps_consts {
 float nv2a_uv_snap(const struct nv2a_stage *t, unsigned n, int flat2d);
 
 /* Every stage's .z (nv2a_uv_snap at n, the target's render scale) but the
- * render-target ones (rt_mask bit k): their texels are at host scale
- * already, and nv2a_ps_consts_rt leaves them 0. */
+ * ones in keep (bit k), which keep the .z they had: a render target's,
+ * whose texels are at host scale already (nv2a_ps_consts_rt leaves it 0),
+ * and a texture pack's (nv2a_snap_pack_aside). */
 void nv2a_ps_consts_snap(struct nv2a_ps_consts *pc, const struct nv2a_stage st[4],
-                         unsigned rt_mask, unsigned n, int flat2d);
+                         unsigned keep, unsigned n, int flat2d);
 
 /* Fill pc from the combiner registers and the four stages. A stage that
  * samples a render target instead of guest memory is then corrected with
- * nv2a_ps_consts_rt. */
+ * nv2a_ps_consts_rt. scale is that of the target drawn (its rt->n, which
+ * nv2a_host_size may have lowered below render.scale), for the snap. */
 void nv2a_ps_consts_fill(const struct nv2a_pb_vsh *v,
                          const struct nv2a_stage st[4],
-                         struct nv2a_ps_consts *pc);
+                         struct nv2a_ps_consts *pc, unsigned scale);
 
 /* SET_SHADER_OTHER_STAGE_INPUT: the earlier stage whose texel a dependent
  * read in stage n (BUMPENVMAP, ...) takes. Stage 1 always reads stage 0;
@@ -1339,6 +1707,25 @@ static inline uint32_t nv2a_stage_ps_mode(const struct nv2a_stage *t, int n)
     return m && m != 4 ? 1u : m;
 }
 
+/* The shadow-map half of a GPU backend's pixel-shader key: for each stage
+ * that reads a depth texture (nv2a_tex_depth_bits) as 2D, the bits / 8 (2
+ * for 16, 3 for 24) in two bits from bit 2 n; 0 for a stock draw. The
+ * backends bind such a stage to the zeta's depth buffer with a comparison
+ * sampler (SET_SHADOW_DEPTH_FUNC) and the combiner generators emit the
+ * compare (NV2ACombinerState.tex_depth). */
+static inline uint32_t nv2a_ps_depth_key(const struct nv2a_stage st[4])
+{
+    uint32_t key = 0;
+    int n;
+    for (n = 0; n < 4; n++) {
+        const struct nv2a_stage *t = &st[n];
+        if (t->mode && t->mode != 4 && nv2a_stage_ps_mode(t, n) == 1u
+                && nv2a_tex_depth_bits(t->color))
+            key |= (nv2a_tex_depth_bits(t->color) / 8u) << (2 * n);
+    }
+    return key;
+}
+
 /* The texture-shader half of a GPU backend's pixel-shader key: *modes
  * holds nv2a_stage_ps_mode, 5 bits a stage; *extra the input stage of each
  * stage that reads one (BUMPENVMAP and the dot-product family), 4 bits a
@@ -1367,6 +1754,78 @@ static inline void nv2a_ps_stage_key(const struct nv2a_stage st[4], uint32_t oth
     }
 }
 
+/* The signed-channel half of the key: each stage's nv2a_tex_filter_signed,
+ * 4 bits a stage from bit 0, for the stages whose pixel-shader mode fetches
+ * a texel (nv2a_texmode_samples, as the generators' nv2a_signed_on), so a
+ * mode that reads none keys no variant of its own; 0 for a stock draw. The
+ * backend unpacks it into the combiner state's tex_signed. */
+static inline uint32_t nv2a_ps_signed_key(const struct nv2a_stage st[4])
+{
+    uint32_t k = 0;
+    int n;
+    for (n = 0; n < 4; n++)
+        if (nv2a_texmode_samples((int)nv2a_stage_ps_mode(&st[n], n)))
+            k |= (uint32_t)nv2a_tex_filter_signed(st[n].filter) << (4 * n);
+    return k;
+}
+
+/* SET_CONTROL0 COLOR_SPACE_CONVERT (bits 31:28, the XDK's D3DRS_YUVENABLE):
+ * 0 PASS, 1 CRYCB_TO_RGB, 2 SCRYSCB_TO_RGB. The NV2A samples a YUV texture
+ * (CR8YB8CB8YA8 0x24, YB8CR8YA8CB8 0x25) as its raw bytes and converts the
+ * combiners' output to RGB, so a title can do its own maths on Y and on the
+ * chroma first: Breakdown's movie scales Y from zero and the chroma about
+ * its midpoint. Converting at the texture instead, as before (and
+ * as xemu still does), ran those gains on R, G and B and tinted the movie. */
+#define NV2A_CSC_CRYCB 1u
+static inline uint32_t nv2a_csc_mode(uint32_t control0)
+{
+    return control0 >> 28 & 0xFu;
+}
+
+/* In a stage's s_tex_sgn (the backends' upload mask, beside the signed
+ * channels' bits 0-3): the YUV texels go up raw (nv2a_tex_decode_yuv_raw)
+ * for a CRYCB_TO_RGB combiner draw. In the texture cache's key with them. */
+#define NV2A_TEX_YUV_RAW 0x100
+
+/* The stages a combiner draw binds as raw YUV: those over a YUV format
+ * whose mode fetches a 2D texel (a cube bind keeps the conversion at the
+ * texture on both backends; YUV is linear 2D on the console anyway), while
+ * SET_CONTROL0 asks for CRYCB_TO_RGB; 0 otherwise, so every other draw is
+ * unchanged. The shader converts only draws with such a stage bound raw:
+ * the console converts whatever CONTROL0 says, so a title that leaves
+ * YUVENABLE on over an RGB-only draw gets stock output here (the
+ * conservative choice). SCRYSCB_TO_RGB (signed chroma) is not done: those
+ * draws keep the conversion at the texture. */
+static inline uint32_t nv2a_ps_yuv_key(const struct nv2a_stage st[4], uint32_t control0)
+{
+    uint32_t k = 0;
+    int n;
+    if (nv2a_csc_mode(control0) != NV2A_CSC_CRYCB)
+        return 0;
+    for (n = 0; n < 4; n++)
+        if ((st[n].color == 0x24 || st[n].color == 0x25)
+                && nv2a_texmode_samples((int)nv2a_stage_ps_mode(&st[n], n))
+                && !nv2a_stage_cube_bind(&st[n], nv2a_stage_ps_mode(&st[n], n)))
+            k |= 1u << n;
+    return k;
+}
+
+/* One stderr line per backend per run, the first time a combiner variant
+ * with nv2a_csc is built: which titles take the CRYCB_TO_RGB path, and with
+ * what final combiner (a fade through it scales the chroma, which is only
+ * right if the channel order above holds). */
+static inline void nv2a_csc_note(const char *backend, uint32_t control0, uint32_t yuv_stages,
+                                 uint32_t fcw0, uint32_t fcw1)
+{
+    static int noted;
+    if (noted)
+        return;
+    noted = 1;
+    fprintf(stderr, "[nv2a.csc] %s: first CRYCB_TO_RGB combiner variant (control0 %08X,"
+                    " raw YUV stages %X, final combiner %08X %08X)\n",
+            backend, (unsigned)control0, (unsigned)yuv_stages, (unsigned)fcw0, (unsigned)fcw1);
+}
+
 /* RECOMP_TRACE=bump: one line on stderr the first time a batch shows a
  * distinct BUMPENVMAP configuration (stage, mode, input stage, the matrix as
  * stored, scale, offset, the stage's and the input's format and size), with
@@ -1375,7 +1834,8 @@ void nv2a_bump_trace(const struct nv2a_pb_vsh *v, const struct nv2a_stage st[4],
                      uint32_t flip);
 
 /* Stage n samples a w x h render target instead of guest memory: linear
- * coordinates are texels of the surface as drawn (1/size), and no snap,
+ * coordinates are texels of the surface as drawn (1/size), normalised ones
+ * span the texture's size, not the target's (texture size / w x h), and no snap,
  * since a scaled target holds host-rate detail the 1x rule would discard. */
 void nv2a_ps_consts_rt(struct nv2a_ps_consts *pc, int n,
                        const struct nv2a_stage *t, uint32_t w, uint32_t h);
@@ -1495,10 +1955,12 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
  *
  * Settled before the title can read (nv2a_occ_settle): a report still pending
  * there is written complete with the last completed count for its address,
- * or NV2A_OCC_VISIBLE when the address has none younger than
- * NV2A_OCC_LATE_US. The executor has the backend settle (its on_poll) at the
- * end of each walk, before GET is stored, and before a semaphore release
- * that follows a GET_REPORT; the backend settles again at the flip
+ * else a lone test's slot beside, else the count the same ordinal got in
+ * the frame before (both below), or NV2A_OCC_VISIBLE when the address has
+ * none younger than NV2A_OCC_LATE_US and the fallbacks have nothing. The
+ * executor has the backend settle (its on_poll) at the end of each walk,
+ * before GET is stored, and before a semaphore release that follows a
+ * GET_REPORT; the backend settles again at the flip
  * (nv2a_occ_flip). On the console the GPU writes a test's count ahead of
  * anything later in the stream, so the title never reads one incomplete;
  * BLiNX 2's LOAD GAME screen reads its two tests 4-12 ms after their
@@ -1510,9 +1972,19 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
  * a frame in all (NV2A_OCC_SETTLE_US; 0: no wait), so a host that keeps up
  * gives exact counts and one far behind pays at most that per frame. 8 ms,
  * as Metal's stage1 results often land 2-8 ms after the walk and D3D11's
- * within 2 ms; the wait ends when they do. The address's last count is what
- * a lagging GPU can give: at most one frame stale when the title reuses one
- * address a frame. A settled report keeps its queries on retired[]; when the
+ * within 2 ms; the wait ends when they do. The wait goes through the
+ * backend's wait op on the oldest pending report's last query, and polls
+ * once it returns: D3D11 reads a fence's value in a loop, Metal blocks on
+ * a command buffer's completed handler. It used to poll every pending
+ * query in a loop: on BLiNX 1's stage 1-3 at 2x on the Deck that was 65k
+ * flushing GetData calls a flip (20k at 1x), and 38% of the walker's
+ * samples on Metal. D3D11 does not block: a walker asleep in
+ * the wait made the rest of the frame ~9 ms slower on the Deck. The
+ * results, and so what the title reads, are the same;
+ * RECOMP_DEBUG=occ_settle_spin brings the loop back for an A/B, and a
+ * backend with no wait op polls. The address's last
+ * count is what a lagging GPU can give: at most one frame stale when the
+ * title reuses one address a frame. A settled report keeps its queries on retired[]; when the
  * late result comes in it updates the address's last count and amends the
  * report: the true count replaces the settled one, but only while the slot
  * still holds what the settle wrote (status 0, the same count) and no later
@@ -1532,8 +2004,27 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
  * fix. It applies only to one test rotating: when another report within
  * NV2A_OCC_NEAR is pending in the same settle or was issued in the same
  * flip, the slots hold different objects at once (JSRF's lights, SSX 3's
- * flares), a neighbour's count says nothing about this one, and the
- * report settles to visible as before.
+ * flares), a neighbour's count says nothing about this one.
+ * After the neighbours, a crowded report with no count of its own takes
+ * the count the same ordinal got in the frame before, or the one before
+ * that (byord[]: the k-th GET_REPORT of a flip, its result in within
+ * NV2A_OCC_LATE_US and no more than two flips back): a title that tests
+ * the same objects in the same order every frame and takes a fresh slot
+ * for each test gets each object's own last count. Quantum
+ * Redshift does: a dozen to forty tests a frame from a slot
+ * allocator that comes back to an address seconds later, its flares and
+ * specular points scaled by the counts, and read in the frame of the test.
+ * At render scale 3 on the Deck the results land 9-10 ms after the report,
+ * past the settle budget, so every test of the frame settled, each one
+ * visible with no history at its address: every flare at full strength,
+ * a flash on each late frame, worse with the scene AO pass's GPU time and
+ * still there with it off. With the ordinal's count the flare keeps the
+ * frame before's brightness for the frame, and the amend corrects the slot
+ * when the result lands. Two flips is the bound because QRS's results land
+ * 9-10 ms after the report, in before the next settle; further back the
+ * index names another object, or another screen's zeros. The ordinal is a
+ * guess, as the neighbour's is: an object that leaves the list shifts the
+ * ones after it by one for a frame.
  * One window is accepted: a title that reset the slot for frame N+1 before
  * frame N's report settles reads frame N's count where the console would
  * read incomplete; the next GET_REPORT makes it pending again.
@@ -1547,7 +2038,22 @@ void nv2a_report_set_pending(uint8_t *mem, uint32_t va);
 #define NV2A_OCC_LAST     64        /* report addresses with a last count */
 #define NV2A_OCC_AGES     8         /* result-age histogram buckets */
 #define NV2A_OCC_SETTLE_US 8000u    /* settle wait budget a frame, default */
+/* The budget a backend starts from when RECOMP_DEBUG=occ_settle_us is unset.
+ * Android waits not at all: on the phone's Mali the
+ * 8 ms went whole into every heavy flip (BLiNX 1's snow stage 25.7 -> 29.9
+ * flips/s without it), and the trade is a late test reading its address's
+ * last count, so a flare reacts about a frame late. Desktop hosts keep the
+ * full budget; golden runs, and deterministic runs meant to be exact, name
+ * theirs (occ_settle_us), since deterministic mode alone does not set one:
+ * an Android deterministic run without it answers by timing, and its GLES
+ * backend fences tests at the pass end (gles_occ_fence) as a player's does. */
+#if defined(__ANDROID__)
+#define NV2A_OCC_SETTLE_US_HOST 0u
+#else
+#define NV2A_OCC_SETTLE_US_HOST NV2A_OCC_SETTLE_US
+#endif
 #define NV2A_OCC_NEAR     0x100u    /* "beside": report slots this close */
+#define NV2A_OCC_ORDS     128       /* reports a flip with a count by ordinal */
 
 struct nv2a_occ_ops {
     void *(*get)(void *ctx);                        /* NULL if none */
@@ -1558,6 +2064,12 @@ struct nv2a_occ_ops {
     int   (*result)(void *ctx, void *q, int flush, uint64_t *count);
     uint64_t (*now_us)(void *ctx);
     void *ctx;
+    /* Optional: wait until q's result is in or us passes, on what the GPU
+     * signals (a fence, a command buffer's completion), not by polling q.
+     * 1 when q's work is done on the GPU, 0 on a timeout, -1 when the
+     * backend cannot wait (no fence: the settle then polls, as with no wait
+     * at all, and does not count it as a wait). */
+    int   (*wait)(void *ctx, void *q, uint64_t us);
 };
 
 struct nv2a_occ_report {
@@ -1565,11 +2077,13 @@ struct nv2a_occ_report {
     int      n, overflow;
     uint64_t t0;
     uint64_t flip;                      /* o->flips at GET_REPORT */
+    unsigned ord;                       /* its place among the flip's reports */
     /* Retired: the count the settle wrote, and whether a late result may
      * still amend the report (no GET_REPORT at va since). */
     uint32_t settled;
     int      amend;
     void    *q[NV2A_OCC_SEG];
+    unsigned qn[NV2A_OCC_SEG];          /* each query's target scale (seg_n) */
 };
 
 /* The last completed count at a report address, guest size (after the
@@ -1580,11 +2094,21 @@ struct nv2a_occ_last {
     uint64_t t0, flip;
 };
 
+/* The last completed count of the k-th report of a flip, and the push time
+ * and flip of the report it came from (see byord[] above). */
+struct nv2a_occ_ord {
+    uint32_t count;
+    uint64_t t0, flip;
+    int      have;
+};
+
 struct nv2a_occ {
     const struct nv2a_occ_ops *ops;
     uint8_t *mem;                       /* guest memory base */
     void    *seg[NV2A_OCC_SEG];         /* since the last clear */
     int      nseg, open, en, ovf;
+    /* nv2a_occ_pause closed the open stretch; resume reopens it. */
+    int      paused;
     struct nv2a_occ_report pend[NV2A_OCC_PENDING];
     int      npend;
     /* Settled, their queries still out: a result updates last[] and amends
@@ -1593,37 +2117,73 @@ struct nv2a_occ {
     int      nret;
     struct nv2a_occ_last last[NV2A_OCC_LAST];
     int      nlast, last_next;          /* filled, next to replace when full */
+    struct nv2a_occ_ord byord[NV2A_OCC_ORDS];
+    /* The flip the next report's ordinal counts in, and the ordinal. */
+    uint64_t ord_flip;
+    unsigned ord_next;
     /* For the flip log: reports, completed visible (count != 0, fallbacks
      * and settles included), late fallbacks, superseded, and microseconds
      * waited in sync mode. */
     uint64_t reports, vis, late, super, sync_us;
-    /* Settled (stale: with the address's last count; beside: with the
-     * youngest count of a slot beside it; first: no count yet, visible),
-     * retired results dropped unread, and microseconds waited
-     * before settling (settle_us), in all and in the current frame. */
+    /* Settled (stale: with the address's last count; ordinal: with the
+     * count its ordinal got in an earlier flip; beside: with the youngest
+     * count of a slot beside it; first: no count yet, visible), retired
+     * results dropped unread, and microseconds waited before settling
+     * (settle_us), in all and in the current frame. */
     uint64_t settled, stale, first, ret_drop, settle_wait_us, frame_wait_us;
     /* Settled reports a late result amended. */
-    uint64_t amended, beside;
+    uint64_t amended, beside, ordinal;
+    /* Settle waits through ops->wait, and the polls the settle made after
+     * its first (one a wake with the wait op, one a loop turn without). */
+    uint64_t waits, settle_polls;
+    /* nv2a_occ_pause calls that closed an open stretch. */
+    uint64_t pauses;
     /* nv2a_occ_flip calls, and the age (GET_REPORT to the poll that found
      * it) of every result taken: <1, <2, <4, <8, <16, <33, <66, >=66 ms. */
     uint64_t flips, age[NV2A_OCC_AGES];
     /* Render scale of the targets counted (0 or 1 = guest size): a count
      * is samples, N*N of them per guest pixel, so it is divided back. */
     unsigned scale;
+    /* The scale of the target being drawn when the backend has named one
+     * (nv2a_occ_target_scale; 0: scale), and each open query's: a target
+     * too large for the GPU at render.scale is made at a lower one
+     * (nv2a_host_size), and its samples are divided by its own N*N. */
+    unsigned target;
+    unsigned seg_n[NV2A_OCC_SEG];
     /* Test hook: a result is not taken before it is delay_us old. The
      * settles of one frame wait up to settle_us in all for results (0: no
      * wait; NV2A_OCC_SETTLE_US from nv2a_occ_init). */
     uint64_t delay_us, settle_us;
+    /* RECOMP_DEBUG=occ_settle_spin: poll in a loop even with a wait op. */
+    int      spin;
+    /* Results are visible or not, never a count: a backend whose queries
+     * answer any-samples-passed, or RECOMP_DEBUG=occ_bool on one that
+     * counts (what such a backend would hand the title). */
+    int      boolean;
     /* RECOMP_TRACE=zpass: print the first 64 settles and, in the summary,
      * the age histogram. */
     int      trace;
     unsigned trace_n;
 };
 
+/* Microseconds every tracker has waited in its settles (settle_wait_us, all
+ * of them), for the [PB-PERF] line: the walker reads it either side of the
+ * settles it asks for and reports the difference as settle, not decode.
+ * Ack thread only, as the settles. */
+extern uint64_t nv2a_occ_wait_us;
+
 void nv2a_occ_init(struct nv2a_occ *o, const struct nv2a_occ_ops *ops,
                    uint8_t *mem);
 void nv2a_occ_zpass(struct nv2a_occ *o, int enable);
 void nv2a_occ_zpass_clear(struct nv2a_occ *o);
+/* Host draws of the backend's own (enhancement passes) between pause and
+ * resume are kept out of the title's visibility test: pause ends the open
+ * stretch, resume begins a new one if ZPASS is still on. A query counts
+ * every sample of the context while it is open, NULL depth target or not,
+ * so a fullscreen pass inside a test reads as the tested object being in
+ * full view (BLiNX 1's lamp flares through walls with AO on). */
+void nv2a_occ_pause(struct nv2a_occ *o);
+void nv2a_occ_resume(struct nv2a_occ *o);
 /* GET_REPORT at va; sync waits (up to NV2A_OCC_LATE_US) for the result. */
 void nv2a_occ_report(struct nv2a_occ *o, uint32_t va, int sync);
 void nv2a_occ_poll(struct nv2a_occ *o, int flush);
@@ -1640,9 +2200,15 @@ void nv2a_occ_flip(struct nv2a_occ *o);
  * divided at the new one would be off by the square of the ratio. Call
  * nv2a_occ_settle first, so nothing pending is read at the new scale either. */
 void nv2a_occ_set_scale(struct nv2a_occ *o, unsigned scale);
+/* The scale of the target the next draws go to (its rt->n). Another than
+ * the open query's ends that query and begins one for it, so no query
+ * counts samples of two scales. */
+void nv2a_occ_target_scale(struct nv2a_occ *o, unsigned n);
 void nv2a_occ_set_delay(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_settle(struct nv2a_occ *o, uint64_t us);
 void nv2a_occ_set_trace(struct nv2a_occ *o, int on);
+void nv2a_occ_set_spin(struct nv2a_occ *o, int on);
+void nv2a_occ_set_boolean(struct nv2a_occ *o, int on);
 /* The running totals under `tag` ("[D3D11]"), and with trace the age
  * histogram: what a run states of its GPU latency. */
 void nv2a_occ_summary(const struct nv2a_occ *o, const char *tag);
@@ -1673,7 +2239,7 @@ enum nv2a_present_surface {
 };
 
 struct nv2a_host_opts {
-    unsigned render_scale;      /* 0 or 1 = guest size; 2..4 */
+    unsigned render_scale;      /* 0 or 1 = guest size; 2 up to nv2a_host_scale_max */
     unsigned aniso;             /* 0 = stock; 2..16: anisotropic filtering
                                  * on mipmapped textures */
     int      present_filter;    /* enum nv2a_present_filter */
@@ -1688,6 +2254,9 @@ struct nv2a_host_opts {
                                  * side edge at present, 0 = stock (nv2a_present_crop) */
     int      snap_2d;           /* render.snap_2d: above scale 1, 2D batches sample
                                  * on the guest grid (nv2a_snap_flat2d); 0 = off */
+    int      detile;            /* textures.detile: stages bound to a pack entry
+                                 * marked XRTP_FLAG_DETILE_HEX sample hex-tiled
+                                 * (nv2a_hex_tile.h); 0 = off */
 };
 
 /* pack_off bits: the whole pack, or one kind of entry (nv2a_tex_pack.h). */
@@ -1701,7 +2270,8 @@ struct nv2a_host_opts {
  * OVERSCAN need nothing from a backend at the flip: the samplers are keyed
  * on the aniso value, the movie placement is read at each movie draw and the
  * crop at each present, so the stored value is the whole change. SNAP2D
- * is read at each draw (nv2a_snap_flat2d) the same way. */
+ * is read at each draw (nv2a_snap_flat2d) the same way, and DETILE at each
+ * draw's stage setup (the texture cache keeps the pack's mark either way). */
 #define NV2A_OPT_SCALE      0x1u
 #define NV2A_OPT_FILTER     0x2u
 #define NV2A_OPT_FULLSCREEN 0x4u
@@ -1710,6 +2280,9 @@ struct nv2a_host_opts {
 #define NV2A_OPT_MOVIE      0x20u
 #define NV2A_OPT_OVERSCAN   0x40u
 #define NV2A_OPT_SNAP2D     0x80u
+#define NV2A_OPT_DETILE     0x100u
+/* nv2a_host_pack_request's: the pack file itself, loaded at the flip. */
+#define NV2A_OPT_PACK_FILE  0x200u
 /* display.overscan's range (enhance.c clamps the key to it): 10% of a
  * 640-wide frame a side, past any TV's overscan. */
 #define NV2A_OVERSCAN_MAX   64u
@@ -1729,12 +2302,99 @@ void nv2a_host_opts_request(const struct nv2a_host_opts *o, unsigned mask);
  * of range or a non-zero overscan with a wide display.aspect is refused
  * with one line (the latter's 4:3 edges are inside the padded frame). */
 unsigned nv2a_host_opts_apply(void);
+/* Load the pack at `path` (resolved: absolute, or as the caller's working
+ * directory has it) at the next flip, or drop the loaded one for NULL or
+ * "" (any thread; the menu's pack picker). The walker swaps it in
+ * nv2a_host_opts_apply, which returns NV2A_OPT_PACK_FILE, logs one
+ * "[ENHANCE] textures.pack live: ..." line and bumps nv2a_tex_pack_gen().
+ * The pack_off bits carry over: they are the player's, not the file's. */
+void nv2a_host_pack_request(const char *path);
+/* How many such loads have been applied, and the last one's outcome into
+ * out ("none", "<n> entries" or the refusal's reason). */
+unsigned nv2a_host_pack_status(char *out, size_t n);
 /* Bumped by every apply that changed a field, after the fields are stored:
  * a reader on another thread (the SDL presenter) that sees a new gen with
  * acquire sees the new values. */
 uint32_t nv2a_host_opts_gen(void);
 /* render_scale as a factor: 1 when unset. */
 unsigned nv2a_host_render_scale(void);
+/* The scale a draw goes at: its target's (rt_n, set by nv2a_host_size),
+ * or render.scale with no target. Consumers of the scale (depth bias,
+ * occlusion counts, the 2D snap, tex-mag) take this, not render.scale, so
+ * a target lowered on its own keeps one scale with its buffers. */
+static inline unsigned nv2a_host_draw_scale(unsigned rt_n)
+{
+    return rt_n ? rt_n : nv2a_host_render_scale();
+}
+
+/* render.scale has no fixed top: the one real limit is the
+ * GPU's largest texture side, past which a host target cannot be made.
+ * A backend sets it where it makes its device (D3D11 16384 at feature
+ * level 11_0, 8192 below; Metal 16384; GLES GL_MAX_TEXTURE_SIZE), before
+ * its first frame; until then NV2A_HOST_MAX_DIM_DEFAULT stands in.
+ * nv2a_host_opts_set, nv2a_host_opts_apply, nv2a_host_set_max_dim and
+ * nv2a_host_scale_frame lower render_scale to nv2a_host_scale_max with one
+ * [ENHANCE] line naming the asked and the used value, so the frame and its
+ * buffers keep one scale; a larger target (a widened square, a surface past
+ * the display mode) still falls back to a lower factor of its own in
+ * nv2a_host_size. Once a flip has run, such a refit goes through the
+ * request queue: the backends see NV2A_OPT_SCALE at the next flip and drop
+ * every target, as for the menu. */
+#define NV2A_HOST_MAX_DIM_DEFAULT 16384u
+/* Not a cap a player meets (the device's is far lower): the largest value
+ * enhance.c takes from the config, so every size in guest pixels times the
+ * scale stays well inside 32 bits. */
+#define NV2A_HOST_SCALE_LIMIT     65535u
+void nv2a_host_set_max_dim(uint32_t max_dim);
+uint32_t nv2a_host_max_dim(void);
+/* The largest render scale whose frame fits the device: the largest
+ * display mode set so far (never below 640x480) with its hor+ padding
+ * (display.aspect), 854x480 at 16:9, so 19 at 16384 (25 at 4:3; 12 once a
+ * title sets 1280x720). The menu's Render scale slider ends there. */
+unsigned nv2a_host_scale_max(void);
+/* At each flip (nv2a_pb_exec present_pick), the display mode's frame size
+ * (xbox_GetDisplayMode; 0 when unknown, which changes nothing). A larger
+ * mode than any before lowers the top, and the scale in use is fitted
+ * again through the request queue. The fit frame only grows, so the scale
+ * never swings back and forth with a title's modes. */
+void nv2a_host_scale_frame(uint32_t w, uint32_t h);
+/* A backend's target, depth buffer or depth-only surface of hw x hh host
+ * pixels at factor n that the device would not make: one [ENHANCE] line per
+ * factor (n > 1; at 1 the backend's own log stands), since past the
+ * texture limit the scale's other bound is video memory. */
+void nv2a_host_target_fail(const char *what, uint32_t hw, uint32_t hh, unsigned n);
+/* render_scale as last asked (nv2a_host_opts_set, an apply), before the
+ * device fit: what a caller that sets the options again hands back, so a
+ * later device limit fits the player's value, not an earlier fit. */
+unsigned nv2a_host_render_scale_asked(void);
+
+/* present.vsync: whether a present waits for the display. Each
+ * presenter has its own stock answer, which it still works out from
+ * RECOMP_PRESENT_VSYNC as before: the SDL renderer and the CAMetalLayer
+ * wait, gpu_present.c waits, the D3D11 backend does not (the guest's vblank
+ * clock paces it). STOCK keeps that answer; ON and OFF replace it on every
+ * path. Outside nv2a_host_opts because it is read at each present on the
+ * presenter's own thread (the SDL main loop, the D3D11 ack thread), never
+ * at the walker's flip, and a change needs no target rebuilt. Indexes match
+ * the key's choices (enhance.c). Without the enhancements layer it stays
+ * STOCK. */
+enum nv2a_vsync {
+    NV2A_VSYNC_STOCK = 0,
+    NV2A_VSYNC_ON,
+    NV2A_VSYNC_OFF
+};
+/* Any thread; a presenter takes it at its next present. A value out of
+ * range is STOCK. */
+void nv2a_host_vsync_set(int mode);
+int nv2a_host_vsync_mode(void);
+/* The answer for a presenter whose stock answer is `stock` (0 or 1). */
+int nv2a_host_vsync(int stock);
+/* A presenter's stock answer from RECOMP_PRESENT_VSYNC's raw value `v`, the
+ * env tier of present.vsync: unset or "stock" is `dflt`, "on" 1, "off" 0,
+ * and any other value the older rule (on unless empty or starting with 0).
+ * The words must not read as the older rule's "on": RECOMP_PRESENT_VSYNC=
+ * stock would then turn the D3D11 backend's stock off into on. */
+int nv2a_host_vsync_stock(const char *v, int dflt);
 
 /* The stages of a draw that a later stage reads as its input
  * (OTHER_STAGE_INPUT): BUMPENVMAP(_LUMINANCE)'s offsets, the dot-product
@@ -1759,6 +2419,41 @@ unsigned nv2a_bump_sources(const struct nv2a_stage st[4], int combiner,
  * pack's key and the dump's file name. A P8 texture's folds its palette in:
  * the same indices under another palette are other texels. */
 uint64_t nv2a_stage_hash(const uint8_t *mem, const struct nv2a_stage *t, uint32_t bytes);
+/* The two halves of a P8 texture's nv2a_stage_hash: the index plane's hash
+ * over nv2a_tex_extent's bytes (a recolour entry's key, the first term of
+ * the stage hash) and the palette's; the stage hash is
+ * plane ^ palette * 31. A 2D stage only: a cube map is never recoloured. */
+uint64_t nv2a_stage_plane_hash(const uint8_t *mem, const struct nv2a_stage *t);
+uint64_t nv2a_stage_palette_hash(const uint8_t *mem, const struct nv2a_stage *t);
+/* The hash of level 0 alone, as nv2a_stage_hash takes it (a P8 texture's
+ * palette folded in): the key a pack built from the game's files has for
+ * a texture whose load rebuilt its small levels, and the dump sidecar's
+ * `top_hash`. 0 when it would add nothing: a one-level upload (its full
+ * hash is this one), a cube map, a linear texture. */
+uint64_t nv2a_stage_top_hash(const uint8_t *mem, const struct nv2a_stage *t);
+struct nv2a_tex_pack_entry;
+/* The pack entry for a 2D stage whose full hash is `hash`: the exact entry
+ * first (the one a dump of this very palette built), then, for a P8 texture
+ * and a pack holding recolour entries, the recolour entry of its index
+ * plane, then the entry keyed by level 0 alone (nv2a_stage_top_hash; off
+ * under RECOMP_DEBUG=tex_pack_exact), counted by nv2a_tex_pack_top_hits.
+ * NULL when none. An exact hit computes no other hash. */
+struct nv2a_tex_pack_entry *nv2a_stage_pack_find(const uint8_t *mem, const struct nv2a_stage *t,
+                                                 uint64_t hash);
+/* The entry's payload for stage t: the texels, or for a recolour entry the
+ * texels under the palette t has bound now. NULL when it cannot be read
+ * (the guest texels go up). */
+const uint32_t *nv2a_stage_pack_texels(const uint8_t *mem, const struct nv2a_stage *t,
+                                       struct nv2a_tex_pack_entry *e);
+/* The stock transcode cache's entry for stage t (textures.stock,
+ * nv2a_tex_pack_load_stock), for a backend that cannot sample the guest's
+ * format: by the full hash, then by level 0's (as nv2a_stage_pack_find;
+ * the level-0 hit counted by nv2a_tex_pack_stock_top_hits, off under
+ * RECOMP_DEBUG=tex_pack_exact). Never a cube map, a P8 texture (the cache
+ * holds no palette) or a linear one. Call it after the pack missed: the
+ * pack answers first. NULL when none or none loaded. */
+struct nv2a_tex_pack_entry *nv2a_stage_stock_find(const uint8_t *mem, const struct nv2a_stage *t,
+                                                  uint64_t hash);
 
 unsigned nv2a_stage_aniso(const struct nv2a_stage *t, int mip, int min_linear,
                           int bump_source);
@@ -1819,6 +2514,22 @@ static inline int nv2a_aspect_picture(uint32_t tex_w, uint32_t w, int bump_src)
     return !bump_src && tex_w * 4u > w;
 }
 
+/* The w a program vertex is drawn at. A w of 0 (a program that never
+ * divided) or +inf draws at w 1 on every path: both screen-space vertex
+ * shaders (d3d8_vsh_msl.c, d3d8_vsh_hlsl.c) and the CPU rasteriser
+ * (nv2a_pb_exec.c). The 2D tests read oPos.w through this so they classify
+ * what is drawn. CRI Sofdec's movie quads leave w at 0: Shadow the
+ * Hedgehog's Op.sfd frame is one 1024x512 texture at 0.53..640.53, every
+ * w 0. Read raw, the quad was no screen layer, so it was placed as 3D and
+ * centred whatever display.movie said. nv2a_aspect_screen_quad reads w
+ * this way too: once a program is settled 3D the scan runs only on its
+ * gate-due batches, so a frame quad at w 0 from it reaches the screen
+ * quad test, and must be taken as the same quad at w 1 is. */
+static inline float nv2a_aspect_draw_w(float w)
+{
+    return w == 0.0f || w == INFINITY ? 1.0f : w;
+}
+
 /* Whether a program vertex's oPos.w puts it on a screen layer. oPos.xy
  * are surface pixels whatever w is (w only steers perspective-correct
  * interpolation and the depth), so a batch is 2D when its vertices share
@@ -1832,6 +2543,30 @@ static inline int nv2a_aspect_picture(uint32_t tex_w, uint32_t w, int bump_src)
 static inline int nv2a_aspect_layer_w(float w)
 {
     return w >= 1.0f && w <= 1024.0f && w == floorf(w);
+}
+
+/* Whether a program batch counts a shadow volume into destination alpha:
+ * the depth test on (not ALWAYS) with depth writes off, blending on and
+ * adding into the target (destination factor ONE), and only alpha written
+ * (color_keep is SET_COLOR_MASK inverted, alpha its top byte). That is no
+ * screen layer whatever its w. BLiNX 1's stage shadows add each volume
+ * face's alpha over the scene, then a full-width pass darkens by it; the
+ * volume's caps at infinity come out of its program at w 1 and z 0, so the
+ * 2D test took those batches for a layer. Centred they were scissored to
+ * the 4:3 columns, stretched they were 1.2x wider than the faces beside
+ * them (16:10), and the face counts stopped cancelling: the shadows broke
+ * up in panes as the camera turned, at a wide aspect only. Drawn as 3D
+ * (x + pad, unscissored) they meet their neighbours as at 4:3. A 2D alpha
+ * mask stays a layer: one that replaces (blend off, or a destination
+ * factor other than ONE), writes depth or passes every depth (ALWAYS).
+ * BLiNX 1's full-frame alpha reset has the depth test off and stays one
+ * too. */
+static inline int nv2a_aspect_volume(int depth_test, int depth_write, uint32_t depth_func,
+                                     int blend, uint32_t dfactor, uint32_t color_keep)
+{
+    return depth_test && !depth_write && depth_func != 0x0207u /* GL ALWAYS */
+           && blend && dfactor == 1u /* GL ONE */
+           && color_keep != 0xFFFFFFFFu && (color_keep & 0x00FFFFFFu) == 0x00FFFFFFu;
 }
 
 /* How a batch is placed. two_d: the batch is 2D (pass-through, or every
@@ -1924,6 +2659,110 @@ static inline int nv2a_snap_2d_on(unsigned n)
     return n > 1 && nv2a_host_opts()->snap_2d;
 }
 
+/* The combiner pixel shader's key, NV2A_PS_KEY_WORDS words, one builder for
+ * every GPU backend (Metal, D3D11 and GLES each copied it before): the
+ * combiner registers (words 0-34), nv2a_ps_stage_key's modes (35), the
+ * variant bits (36), its stage inputs (37) and nv2a_ps_depth_key (38). Two
+ * batches with equal keys take the same shader, and nv2a_ps_key_state turns
+ * a key into the NV2ACombinerState the generators read. The variant bits:
+ * 1 render scale above 1 (nv2a_snap_uv), 2 hor+ (tex_scale.w), 4
+ * render.snap_2d, 8 W-buffered (the w_depth variant), 16 RECOMP_TRACE=tex_mag,
+ * 32 textures.detile (nv2a_hex), 64 raw YUV stages (nv2a_csc), bits 8-23 the
+ * signed channels (nv2a_ps_signed_key) and bits 24-27 the signed stages read
+ * from the stock bytes. The per-backend inputs are in nv2a_ps_key_var. */
+#define NV2A_PS_KEY_WORDS 39
+struct nv2a_ps_key_var {
+    int      w;      /* W-buffered: the w_depth variant */
+    int      mag;    /* RECOMP_TRACE=tex_mag's variant */
+    int      hex;    /* textures.detile: a stage reads through nv2a_hex */
+    int      yraw;   /* a stage bound as raw YUV under CRYCB_TO_RGB */
+    uint32_t sraw;   /* the signed stages bound as the stock bytes, a bit each */
+};
+
+/* key[36]'s bits that come from the settings, not the game's state: render
+ * scale above 1, hor+ and render.snap_2d. A key without them names the same
+ * combiner setup at every setting (the GLES warm list, gles-warmup D3). */
+#define NV2A_PS_KEY_SETTINGS 7u
+static inline uint32_t nv2a_ps_key_settings(void)
+{
+    /* render.scale changes at run time: each scale class has its own text */
+    return (nv2a_host_render_scale() > 1) | (nv2a_host_opts()->aspect_w ? 2u : 0u)
+         | (nv2a_snap_2d_on(nv2a_host_render_scale()) ? 4u : 0u);
+}
+
+static inline void nv2a_ps_key_build(uint32_t key[NV2A_PS_KEY_WORDS],
+                                     const struct nv2a_pb_vsh *v,
+                                     const struct nv2a_stage st[4],
+                                     const struct nv2a_ps_key_var *var)
+{
+    uint32_t modes = 0, inputs = 0;
+    nv2a_ps_stage_key(st, v->other_stage_input, v->dot_rgbmapping, &modes, &inputs);
+    memcpy(key, v->rc_cicw, 32);
+    memcpy(key + 8, v->rc_aicw, 32);
+    memcpy(key + 16, v->rc_cocw, 32);
+    memcpy(key + 24, v->rc_aocw, 32);
+    key[32] = v->rc_ctl;
+    key[33] = v->rc_fcw0;
+    key[34] = v->rc_fcw1;
+    key[35] = modes;
+    key[36] = nv2a_ps_key_settings()
+            | (var->w ? 8u : 0u)
+            | (var->mag ? 16u : 0u)
+            | (var->hex ? 32u : 0u)
+            | (var->yraw ? 64u : 0u)
+            | nv2a_ps_signed_key(st) << 8    /* SET_TEXTURE_FILTER signed */
+            | var->sraw << 24;
+    key[37] = inputs;
+    key[38] = nv2a_ps_depth_key(st);   /* the shadow-map stages */
+}
+
+/* The combiner state a key (nv2a_ps_key_build) stands for, field for field
+ * as both backends set it: the generators' input, and the bytes the
+ * backends hash for their shader caches. */
+static inline void nv2a_ps_key_state(const uint32_t key[NV2A_PS_KEY_WORDS],
+                                     NV2ACombinerState *st)
+{
+    uint32_t inputs = key[37];
+    int n;
+    d3d8_combiners_from_regs(key, key + 8, key + 16, key + 24, key[32], key[33], key[34],
+                             key[35], st);
+    st->fog_input = 1;   /* FOG.a is the interpolated vertex fog factor */
+    st->rect_snap = (int)(key[36] & 1u);        /* nv2a_snap_uv */
+    st->rt_offset = (int)(key[36] >> 1 & 1u);   /* hor+: tex_scale.w, nv2a_aspect_place */
+    st->snap_2d = (int)(key[36] >> 2 & 1u);     /* render.snap_2d: nv2a_snap_uv2d */
+    st->w_depth = (int)(key[36] >> 3 & 1u);     /* Z_PERSPECTIVE: nv2a_w_depth_on */
+    st->tex_mag = (int)(key[36] >> 4 & 1u);     /* RECOMP_TRACE=tex_mag */
+    st->hex_tile = (int)(key[36] >> 5 & 1u);    /* textures.detile */
+    st->csc = (int)(key[36] >> 6 & 1u);         /* raw YUV stages: nv2a_csc */
+    for (n = 0; n < 4; n++) {   /* SET_TEXTURE_FILTER bits 28-31 */
+        st->tex_signed[n] = (int)(key[36] >> (8 + 4 * n) & 0xFu);
+        if (st->tex_signed[n] && !(key[36] >> (24 + n) & 1u))
+            st->tex_signed[n] |= NV2A_TEX_SIGNED_BIASED;
+    }
+    for (n = 0; n < 4; n++) {
+        st->tex_input[n] = (int)((inputs >> (4 * n)) & 0xF);
+        st->dot_map[n] = n ? (int)((inputs >> (16 + 4 * (n - 1))) & 0xF) : 0;
+        st->tex_cube[n] = (int)((inputs >> (28 + n)) & 1u);
+        st->tex_depth[n] = (int)((key[38] >> (2 * n)) & 3u) * 8;   /* shadow maps */
+    }
+    st->bump_on = 1;
+}
+
+/* Whether render.snap_2d leaves a stage as it is with the snap off: the
+ * texture pack replaced its texture at 2x to 15x its width (the entry's
+ * nv2a_stage_pack_scale, above 1; it reads the width only). The snap takes one bilinear sample at the guest pixel's 1x
+ * point, which on an N-times entry falls between pack texels: the 4x font
+ * goes hard-edged with uneven strokes (BLiNX 2's LOAD GAME names), 2x text
+ * loses what the pack added and 3x art fringes. The seam the
+ * snap is for, WRAP pulling a tile's far edge into its edge pixels, spans
+ * half a texel: on an N-times entry a half pack texel, 1/N of the stock
+ * line; on BLiNX 2's loading screen the stages it leaves show only the
+ * faint line the pack shows with the snap off. */
+static inline int nv2a_snap_pack_aside(uint32_t pack_scale)
+{
+    return pack_scale > 1;
+}
+
 /* Hor+: how a batch that is not stretched reads a padded render target.
  * The target's guest columns sit pad in from the left of w + 2 pad, so a
  * read at u (0..1 over the stock target) is taken to u * scale + off. A
@@ -1940,7 +2779,17 @@ static inline void nv2a_rt_guest_read(uint32_t w, uint32_t pad, float *scale, fl
 /* Hor+: how a stretched batch reads a padded w x h render target: across
  * its ratio's pad (nv2a_host_pad_ratio), as a stretch draws into it, so the
  * whole target except a square's overscan columns. Returns 0 when that is
- * the whole target (nothing to change). */
+ * the whole target (nothing to change). The read keeps a guest texel
+ * inside the columns the stretch drew: a title's edge u sits at the
+ * region's edge or a little past it (the 0.53 of its pixel-centre quads),
+ * where a linear sample takes up to half the column beyond. On the stock
+ * target that column is the texture's edge, which the clamp folds back;
+ * here it is the overscan, never drawn, and the black it gave was a dark
+ * line down the frame's last column: Breakdown's 256x256 glow square read
+ * stretched onto the frame. Half a texel left a tenth of the
+ * line at 1x and most of it at render scale 2 (the overreach is in guest
+ * texels, so a host texel there is half as much); a whole one cleared
+ * both. It moves an edge sample by a texel and the centre not at all. */
 static inline int nv2a_rt_stretch_read(uint32_t w, uint32_t h, uint32_t pad, float *scale,
                                        float *off)
 {
@@ -1949,9 +2798,49 @@ static inline int nv2a_rt_stretch_read(uint32_t w, uint32_t h, uint32_t pad, flo
 
     if (!r || r >= pad)
         return 0;
-    *scale = (float)(w + 2u * r) / pw;
-    *off = (float)(pad - r) / pw;
+    *scale = (float)(w + 2u * r - 2u) / pw;
+    *off = (float)(pad - r + 1u) / pw;
     return 1;
+}
+
+/* Hor+: a squeeze pass draws the whole padded frame into a target the pad
+ * leaves alone (neither 4:3 nor square, nv2a_host_pad), squeezed across its
+ * stock width. Breakdown's glow takes the frame's 640x448 window into a
+ * 256x128 bright pass, blurs that into the top half of a 256x256 square
+ * and adds the square back over the frame. The 256x128 had no
+ * pad, so the bright pass read the frame's guest columns only, the blur
+ * taps were centred into the square's stock columns (a flat source,
+ * nv2a_aspect_place), and the wake-up blur and the glow ended at the old
+ * 4:3 edges. Squeezed, the target holds the wide frame, a pass from it is
+ * stretched over the square's ratio region as a padded source's is, and the
+ * glow spans the wide frame. nv2a_rt_squeeze_pass decides which batches
+ * are one. This returns the share of the squeezed width that one side's
+ * pad takes for the source w x h with pad (or, unpadded, the share it
+ * already holds as a squeezed target, squeeze), or 0 when the source rules
+ * the pass out: a square is a reflection or glow map, not the frame
+ * (Burnout 3's unpadded 640x464 frame samples padded squares), and a
+ * target wider than its source is no downsample. The pad is tested first:
+ * a squeezed target that grew padded holds a frame of its own. Stock never
+ * pads, so never squeezes. */
+static inline float nv2a_rt_squeeze_src(uint32_t w, uint32_t h, uint32_t pad, float squeeze,
+                                        uint32_t dst_w)
+{
+    if (dst_w > w)
+        return 0.0f;
+    if (!pad)
+        return squeeze > 0.0f ? squeeze : 0.0f;
+    if (w == h)
+        return 0.0f;
+    return (float)pad / (float)(w + 2u * pad);
+}
+
+/* Hor+: how a centred batch reads a squeezed target (nv2a_rt_squeeze_src's
+ * share f a side): its stock picture is the middle 1 - 2f of the width. A
+ * stretched batch, or another squeeze pass, reads it whole. */
+static inline void nv2a_rt_squeeze_read(float f, float *scale, float *off)
+{
+    *scale = 1.0f - 2.0f * f;
+    *off = f;
 }
 
 /* Per vertex program: whether its batches are 2D. Every BLiNX 2 batch is a
@@ -2042,10 +2931,56 @@ int nv2a_aspect_batch_2d(const uint32_t prog[][4], uint32_t start, float c[][4],
 
 /* Whether a batch's stages let it be a screen quad: it samples a padded
  * render target (padded_rt) and nothing nv2a_aspect_place would centre for
- * (flat_rt, guest_tex). */
-static inline int nv2a_aspect_quad_ok(int padded_rt, int flat_rt, int guest_tex)
+ * (flat_rt, guest_tex), or it samples nothing (untextured). An untextured
+ * one is a clear by drawing, and must also cover the frame's height
+ * (nv2a_aspect_quad_fills): Shadow the Hedgehog clears its 512x384 scene
+ * target each frame with one untextured quad through the world's
+ * perspective program, depth on, in place of a hardware clear. Centred,
+ * it cleared the guest columns alone: the pads kept stale depth and
+ * colour, the world failed the depth test there and gameplay showed a 4:3
+ * picture between white bars. Stretched, as a flat 2D fade is, it clears
+ * the whole padded target. */
+static inline int nv2a_aspect_quad_ok(int padded_rt, int flat_rt, int guest_tex,
+                                      int untextured)
 {
-    return padded_rt && !flat_rt && !guest_tex;
+    return (padded_rt || untextured) && !flat_rt && !guest_tex;
+}
+
+/* Whether the bounding box of a screen quad's n positions spans the w x h
+ * frame and no more on both axes (2 pixels of slack each edge), as an
+ * untextured screen quad's must (nv2a_aspect_quad_ok): a flat untextured
+ * face in the world (a shadow volume's cap, a haze plane) has a box that
+ * overhangs or falls short of the frame. When it does and box is not NULL,
+ * box gets lo_x, lo_y, hi_x, hi_y (for nv2a_aspect_fill_map). */
+int nv2a_aspect_quad_fills(const float (*xy)[2], uint32_t n, uint32_t w, uint32_t h,
+                           float box[4]);
+
+/* The vertex constants of an untextured screen quad that fills the frame
+ * (nv2a_aspect_quad_fills, its box lo_x, lo_y, hi_x, hi_y), already placed
+ * and tie-filled (nv2a_aspect_map, nv2a_vp_tie_fill), remapped so the
+ * quad's snapped box lands on the frame's placed edges: the quad covers the
+ * target edge to edge. Such a clear draws through a perspective program, so
+ * its w is not 1 and the tie shift leaves it: Shadow the Hedgehog's lies at
+ * 0.53..512.53 (the XDK bias), snapped to 0.5..512.5. The NV2A's top-left
+ * rule keeps column and row 0 for that tie, but at render.scale 2 (host
+ * edge 1.0) or under the 16:10 stretch (0.6) the host's first column and
+ * row of pixel centres fall outside it and kept stale white colour and
+ * depth: a 1-2 px line on the left and top. The quad samples nothing, so
+ * the map moves no content; it widens it by at most 2 guest pixels a side
+ * (the slack). Its depth and colour are those of the vertices. The
+ * backends map a quad placed NV2A_PLACE_STRETCH on a padded target, and one
+ * on an unpadded target drawn at another size (nv2a_aspect_fill_quad): at
+ * render.scale 2 the line shows with hor+ off too. */
+void nv2a_aspect_fill_map(struct nv2a_vp_consts *o, const float box[4], uint32_t w, uint32_t h);
+
+/* Whether a matched fill quad (nv2a_aspect_quad_fills on a padded target,
+ * nv2a_aspect_fill_quad on an unpadded scaled one) takes nv2a_aspect_fill_map
+ * as placed: stretched over a padded target, or on an unpadded one. A
+ * padded quad kept CENTRE (a flat render target) covers only the guest
+ * columns, and widening it there would paint the pad. */
+static inline int nv2a_aspect_fill_applies(uint32_t pad, int place)
+{
+    return place == NV2A_PLACE_STRETCH || !pad;
 }
 
 /* Whether a screen quad's x range lo..hi covers the w-wide frame and no
@@ -2061,6 +2996,35 @@ int nv2a_aspect_screen_quad(const uint32_t prog[][4], uint32_t start, float c[][
                             const float *vf, unsigned nf4, const int *slot, uint32_t count,
                             float (*xy)[2], float *lo, float *hi);
 
+/* Whether the host draws an unpadded w x h target at another size (hw x
+ * hh, render.scale): there a guest edge on the 0.5 tie no longer reaches
+ * the first host column and row (nv2a_aspect_fill_quad). At 1:1 the
+ * host's own top-left rule keeps them, and nothing changes. */
+static inline int nv2a_aspect_fill_scaled(uint32_t pad, uint32_t w, uint32_t h, uint32_t hw,
+                                          uint32_t hh)
+{
+    return !pad && (hw != w || hh != h);
+}
+
+/* Whether a small untextured triangle batch into an unpadded scaled target
+ * (nv2a_aspect_fill_scaled) is a clear by drawing for nv2a_aspect_fill_map:
+ * one screen quad (nv2a_aspect_screen_quad) with no vertex at a raw oPos.w
+ * of exactly 1 (the shaders' tie shift, nv2a_vp_tie_fill, moves those, so
+ * that quad is left as it was; a raw w of 0 or +inf draws as 1 but is not
+ * shifted, and takes the map), that spans
+ * the frame (nv2a_aspect_quad_span, nv2a_aspect_full_tris over ntri
+ * triangles of idx) and fills it (nv2a_aspect_quad_fills, its box into
+ * box). Shadow the Hedgehog clears its scene this way every frame, and at
+ * render.scale 2 with hor+ off the first host column and row kept stale
+ * white too. Measured on Metal at render.scale 2 into gameplay
+ * (RECOMP_TRACE=aspect, [aspect.fill]): BLiNX 2 (golden stage1) and
+ * BLiNX 1 (stage 1 replay) match no batch, hor+ off or 16:10, so their
+ * output is unchanged. */
+int nv2a_aspect_fill_quad(const uint32_t prog[][4], uint32_t start, float c[][4],
+                          const float *vf, unsigned nf4, const int *slot, uint32_t count,
+                          const uint32_t *idx, uint32_t ntri, uint32_t w, uint32_t h,
+                          float box[4]);
+
 /* Up to max of a batch's count vertices, spread evenly: their screen xy
  * and stage's texcoord (s, t) into uv, for nv2a_aspect_uv_tracks. prog
  * NULL is a pass-through batch, read straight from vf (position in input
@@ -2071,6 +3035,171 @@ int nv2a_aspect_screen_quad(const uint32_t prog[][4], uint32_t start, float c[][
 uint32_t nv2a_aspect_uv_sample(const uint32_t prog[][4], uint32_t start, float c[][4],
                                const float *vf, unsigned nf4, const int *slot, uint32_t count,
                                unsigned stage, float (*xy)[2], float (*uv)[2], uint32_t max);
+
+/* Hor+: one texture stage of a batch into an unpadded target, for
+ * nv2a_rt_squeeze_pass. kind: NV2A_SQUEEZE_NONE for a stage that is off or
+ * samples nothing the pass cares about (a passthrough, a flat colour or
+ * gradient below nv2a_aspect_picture), NV2A_SQUEEZE_RT for a render target
+ * (w, h, pad, squeeze its own, spans: nv2a_rt_squeeze_spans over the
+ * stage's texcoords), NV2A_SQUEEZE_PICTURE for any other texture that is a
+ * picture by nv2a_aspect_picture: a guest image, a cube or a shadow map.
+ * Both backends fill it the same way, so they decide alike. */
+enum { NV2A_SQUEEZE_NONE = 0, NV2A_SQUEEZE_RT, NV2A_SQUEEZE_PICTURE };
+struct nv2a_squeeze_stage {
+    int      kind;
+    uint32_t w, h, pad;
+    float    squeeze;
+    int      spans;
+};
+
+/* Hor+: whether n screen points (a 2D batch's vertices, surface pixels)
+ * cover the whole w x h target, 2 pixels of slack a side
+ * (nv2a_aspect_full_width on each axis). A strip filled across the width
+ * only (a sky band, a letterbox source) does not. */
+static inline int nv2a_rt_squeeze_covers(const float (*xy)[2], uint32_t n, uint32_t w,
+                                         uint32_t h)
+{
+    float lo_x, hi_x, lo_y, hi_y;
+    uint32_t j;
+
+    if (!n)
+        return 0;
+    lo_x = hi_x = xy[0][0];
+    lo_y = hi_y = xy[0][1];
+    for (j = 0; j < n; j++) {
+        if (!isfinite(xy[j][0]) || !isfinite(xy[j][1]))
+            return 0;
+        lo_x = fminf(lo_x, xy[j][0]);
+        hi_x = fmaxf(hi_x, xy[j][0]);
+        lo_y = fminf(lo_y, xy[j][1]);
+        hi_y = fmaxf(hi_y, xy[j][1]);
+    }
+    return nv2a_aspect_full_width(lo_x, hi_x, w) && nv2a_aspect_full_width(lo_y, hi_y, h);
+}
+
+/* Hor+: whether a stage's n texcoords span its whole tw x th texture, a
+ * 32nd of a side of slack (a blur's offset taps, half-texel centres). su,
+ * sv scale them to texels: the texture's size for a swizzled texture's
+ * normalised coordinates, 1 for a linear one's texels. tw x th is the
+ * guest texture's size, which the coordinates address, not the target's
+ * (aspect_copy_tracks measures a copy's placement, so it takes the
+ * target's). A full-screen pass
+ * that zooms into the frame (a scope, a heat or radial blur) reads a
+ * middle rectangle and is no squeeze: squeezed, it would label a crop
+ * with the pad's share. */
+static inline int nv2a_rt_squeeze_spans(const float (*uv)[2], uint32_t n, float su, float sv,
+                                        uint32_t tw, uint32_t th)
+{
+    float lo_u, hi_u, lo_v, hi_v, eu = (float)tw / 32.0f, ev = (float)th / 32.0f;
+    uint32_t j;
+
+    if (!n || !tw || !th)
+        return 0;
+    lo_u = hi_u = uv[0][0] * su;
+    lo_v = hi_v = uv[0][1] * sv;
+    for (j = 0; j < n; j++) {
+        float u = uv[j][0] * su, v = uv[j][1] * sv;
+        if (!isfinite(u) || !isfinite(v))
+            return 0;
+        lo_u = fminf(lo_u, u);
+        hi_u = fmaxf(hi_u, u);
+        lo_v = fminf(lo_v, v);
+        hi_v = fmaxf(hi_v, v);
+    }
+    return lo_u <= eu && hi_u >= (float)tw - eu && lo_v <= ev && hi_v >= (float)th - ev;
+}
+
+/* Hor+: the share a side of the wide frame a batch into the dst_w-wide
+ * target with pad dst_pad squeezes (nv2a_rt_squeeze_src), or 0 when it is
+ * no squeeze pass. One is a 2D batch of at most NV2A_ASPECT_UV_MAX
+ * vertices (a long batch is no full-screen pass) that covers the target
+ * (covers: nv2a_rt_squeeze_covers), samples at least one render target
+ * and every one of them across its whole texture (nv2a_rt_squeeze_spans)
+ * and as a source of the wide frame (nv2a_rt_squeeze_src), and samples no
+ * other picture. The sources of one pass are one frame (a window copy, a
+ * squeezed downsample, a blur's taps of it), so the first stage's share
+ * stands for them all. Padded targets never squeeze: hor+ widens them. */
+static inline float nv2a_rt_squeeze_pass(const struct nv2a_squeeze_stage st[4],
+                                         uint32_t dst_w, uint32_t dst_pad, uint32_t count,
+                                         int covers)
+{
+    float f = 0.0f;
+    int k;
+
+    if (dst_pad || !covers || !count || count > NV2A_ASPECT_UV_MAX)
+        return 0.0f;
+    for (k = 0; k < 4; k++) {
+        float fk;
+        if (st[k].kind == NV2A_SQUEEZE_PICTURE)
+            return 0.0f;
+        if (st[k].kind != NV2A_SQUEEZE_RT)
+            continue;
+        fk = nv2a_rt_squeeze_src(st[k].w, st[k].h, st[k].pad, st[k].squeeze, dst_w);
+        if (!fk || !st[k].spans)
+            return 0.0f;
+        if (!f)
+            f = fk;   /* the first stage's: one frame */
+    }
+    return f;
+}
+
+/* Whether a batch's blend leaves nothing of the destination: blending
+ * off, or a destination factor of zero with a source factor and equation
+ * that read no destination (min, max and reverse subtract do). A covering
+ * alpha or additive quad (a decay fade over a trail buffer, a vignette)
+ * keeps what it draws over. */
+static inline int nv2a_blend_replaces(int enable, uint32_t sfactor, uint32_t dfactor,
+                                      uint32_t equation)
+{
+    uint32_t sf = nv2a_blend_from_gl(sfactor);
+
+    if (!enable)
+        return 1;
+    if (nv2a_blend_from_gl(dfactor) != NV2A_BF_ZERO)
+        return 0;
+    if (equation == 0x8007 || equation == 0x8008 || equation == 0x800B || equation == 0xF005)
+        return 0;
+    return sf != NV2A_BF_DST_ALPHA && sf != NV2A_BF_INV_DST_ALPHA && sf != NV2A_BF_DST_COLOR
+           && sf != NV2A_BF_INV_DST_COLOR && sf != NV2A_BF_SRC_ALPHA_SAT
+           && sf != NV2A_BF_UNKNOWN;
+}
+
+/* Hor+: the squeeze mark an unpadded target keeps after a batch (pass:
+ * nv2a_rt_squeeze_pass's answer). It marks what the target holds, not what
+ * last drew there: a sprite, a HUD piece, a partial pass or a blended
+ * covering quad over a squeezed glow leaves it squeezed, and only a batch
+ * that covers the target (nv2a_rt_squeeze_covers) with a blend that
+ * replaces it (nv2a_blend_replaces), without squeezing, clears the mark:
+ * the caller passes covers for both. Any batch the 2D test does not cover
+ * (a 3D batch, a long one) keeps the mark. A full colour clear and a grow
+ * reset it on their own. */
+static inline float nv2a_rt_squeeze_mark(float mark, float pass, int covers)
+{
+    if (pass > 0.0f)
+        return pass;
+    return covers ? 0.0f : mark;
+}
+
+/* Hor+: the squeeze mark of a copy of a w-wide window from x of a target
+ * whose own mark is squeeze, as nv2a_rt_window_pad gives its pad: a
+ * window across the target's width holds the squeezed frame, any other is
+ * a crop of it. */
+static inline float nv2a_rt_window_squeeze(uint32_t x, uint32_t tex_w, uint32_t rt_w,
+                                           float squeeze)
+{
+    return x == 0 && tex_w == rt_w ? squeeze : 0.0f;
+}
+
+/* Hor+: whether a batch that is no squeeze pass reads the middle of a
+ * squeezed source (nv2a_rt_squeeze_read; src_squeeze its mark). Not when
+ * it stretches or covers (whole: it wants the wide frame across its
+ * target), nor when its own target holds a squeezed frame too (dst_squeeze,
+ * the mark after this batch): a feedback batch reading its target's self
+ * or window copy, both in squeezed space, reads it as is. */
+static inline int nv2a_rt_squeeze_remap(float src_squeeze, float dst_squeeze, int whole)
+{
+    return src_squeeze > 0.0f && dst_squeeze <= 0.0f && !whole;
+}
 
 /* The thirds of a w x h frame a letterbox band lies in (nv2a_aspect_third). */
 #define NV2A_BAND_TOP 1u
@@ -2265,6 +3394,9 @@ int nv2a_aspect_full_tris_in(const float (*xy)[2], const uint32_t *idx, uint32_t
 void nv2a_aspect_frame_publish(uint32_t w, uint32_t h);
 int nv2a_aspect_frame(uint32_t *w, uint32_t *h);
 
+/* The largest N in 1..scale with w*N and h*N both within max_dim; 1 when
+ * even that does not fit (a target past max_dim at 1x is the guest's). */
+unsigned nv2a_host_scale_fit(unsigned scale, uint32_t w, uint32_t h, uint32_t max_dim);
 /* Host size of a guest w x h target at `scale`: w*N x h*N, N lowered for
  * this target until both fit max_dim. Returns the N used (>= 1). */
 unsigned nv2a_host_size(uint32_t w, uint32_t h, unsigned scale, uint32_t max_dim,
@@ -2291,6 +3423,31 @@ int nv2a_present_rect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t d
  * the surface the config asked for, not the one the chain switched to. */
 int nv2a_present_chain_rect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
                             int filter, int surface_internal, struct nv2a_rect *r);
+
+/* present.surface=internal while the menu holds the output-sized surface
+ * (nv2a_overlay_wants_output): the filter the frame is drawn
+ * with so it stays where the compositor showed it a present earlier, an
+ * aspect fit, never INTEGER (a 640x480 frame on 800 lines would sit at 1x
+ * in the middle). Under a compositor (gamescope) LINEAR, its own scaler's
+ * look; else the Metal layer's rule: NEAREST stays nearest, the rest are
+ * LINEAR. down: the frame is larger than the output (render.scale 3 on a
+ * 1280x800 screen), where NEAREST would drop whole host rows and columns:
+ * LINEAR too. */
+int nv2a_present_held_filter(int filter, int compositor, int down);
+
+/* The swap chain's size while the menu or a shader holds the output
+ * under present.surface=internal: never another shape than the
+ * client area cw x ch the hold found, so the compositor shows the picture
+ * at the same size and place. With a scaling compositor
+ * (gamescope) the window may grow to the largest rectangle of that shape
+ * in the monitor mw x mh, so the menu gets more pixels than the frame;
+ * the monitor Wine reports under gamescope is the nested size, not the
+ * panel (1920x1080 on a 1280x800 Deck), and a monitor-sized surface of
+ * its shape was letterboxed by gamescope. Without one the client area is
+ * what the screen shows 1:1: its own size. A client of 0 (no window yet)
+ * takes the monitor. */
+void nv2a_present_hold_size(int compositor, uint32_t cw, uint32_t ch, uint32_t mw, uint32_t mh,
+                            uint32_t *w, uint32_t *h);
 
 /* present.shader: the chain's input for a frame of host size hw x hh at
  * render scale n. A preset that draws one scanline per source line (lines:

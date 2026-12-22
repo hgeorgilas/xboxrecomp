@@ -9,6 +9,7 @@
 #   cmake --build build/apu_sdl_quit && ctest --test-dir build/apu_sdl_quit
 cmake_minimum_required(VERSION 3.20)
 project(apu_sdl_quit_test C)
+include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/msvc_atomic.cmake)
 if(WIN32)
     return()
 endif()
@@ -22,7 +23,8 @@ add_executable(apu_sdl_quit_test
     test_main.c
     ${XR_SRC}/apu/apu_sdl.c
     ${XR_SRC}/apu/apu_vclock.c
-    ${XR_SRC}/platform/recomp_env.c)
+    ${XR_SRC}/platform/recomp_env.c
+    ${XR_SRC}/platform/recomp_fatal.c)
 target_include_directories(apu_sdl_quit_test PRIVATE ${XR_SRC}/apu ${XR_SRC}/video
     ${XR_SRC}/platform ${XR_SRC})
 target_compile_options(apu_sdl_quit_test PRIVATE -Wall -Wextra)

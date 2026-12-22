@@ -169,9 +169,13 @@ the stock settings, `present.pacing = "spin"` included.
 
 | Key | Type | Values | Default | Env override |
 |---|---|---|---|---|
-| `render.scale` | int | internal resolution factor: 1, 2, 3, ... | `1` | `RECOMP_RENDER_SCALE` |
+| `render.scale` | int | internal resolution factor: 1, 2, 3, ... with no fixed top; the one limit is the GPU's largest target side: 16384 on D3D11 at feature level 11_0 and on Metal, 8192 on D3D11 at 10_x, and on GLES the smallest of `GL_MAX_TEXTURE_SIZE`, `GL_MAX_RENDERBUFFER_SIZE` and `GL_MAX_VIEWPORT_DIMS` (GLES makes its scaled targets and depth buffers at that size too). A scale whose frame would not fit (past 19 at 16:9, 25 at 4:3, on a 16384 GPU, for a 640x480 title; past 12 for a 1280x720 one) is lowered to the largest that fits, with one line naming both; the menu and a save keep the value asked for. The frame is the largest display mode the title has set (640x480 until it sets one), so the scale only ever comes down while it runs, never back and forth between modes. A title whose mode is past 640x480 is fitted again at its first flip: as for a change from the menu, every target, depth buffer and depth-only surface made at the old scale is dropped there and made again at the new one as the title draws to it, and occlusion counts follow. A surface larger than the frame drawn at that scale takes a lower factor of its own, and its depth bias, occlusion counts and 2D snap follow it. Each step multiplies GPU memory and fill: a high scale can run out of video memory or speed first; a scaled target the GPU cannot make logs one line, and what is drawn to it is lost | `1` | `RECOMP_RENDER_SCALE` |
 | `render.aniso` | int | anisotropic filtering on mipmapped textures: `0` (off), `2`..`16` | `0` | `RECOMP_RENDER_ANISO` |
-| `render.snap_2d` | bool | above `render.scale` 1, 2D batches sample their textures on the guest grid, as at 1x (no seams between tiles, blockier 2D art) | `false` | `RECOMP_RENDER_SNAP_2D` |
+| `render.snap_2d` | bool | above `render.scale` 1, 2D batches sample their textures on the guest grid, as at 1x (no seams between tiles, blockier 2D art); textures a texture pack replaced at a whole multiple of their width, 2x to 15x, are left as with it off | `false` | `RECOMP_RENDER_SNAP_2D` |
+| `render.ao` | bool | ambient occlusion on the 3D scene before the HUD, from the depth buffer, on Metal and D3D11 (the CPU rasteriser ignores it); off is stock, and the backends then make no pass and no samplable depth buffer. Also on the menu's Render page | `false` | `RECOMP_RENDER_AO` |
+| `render.ao_strength` | number | with `render.ao`: how dark full occlusion gets, `0.0` to `2.0`; out of range is clamped with a line. Live from the menu | `1.5` | `RECOMP_RENDER_AO_STRENGTH` |
+| `render.ao_radius` | number | with `render.ao`: the occlusion's reach in 480-line guest pixels (times `render.scale` on the host), `2` to `32`; out of range is clamped with a line. Live from the menu | `20` | `RECOMP_RENDER_AO_RADIUS` |
+| `render.ao_suited` | bool | a game's `config.default.toml` sets `false` where AO does not suit the art (cel-shaded): the menu says so and recommends off; the option still works | `true` | `RECOMP_RENDER_AO_SUITED` |
 | `display.aspect` | string | `"W:H"`: `"4:3"` (stock) or a wider ratio such as `"16:9"`, `"16:10"`, `"21:9"`: Hor+ on Metal and D3D11 ([Hor+](#hor-widescreen-displayaspect)); the CPU rasteriser ignores it with a log line | `"4:3"` | `RECOMP_DISPLAY_ASPECT` |
 | `display.movie` | string | `"black"`, `"fit"`, `"fill"`: with a wide aspect, a full-screen movie or still is pillarboxed, stretched to the width, or scaled to cover it (top and bottom cropped) | `"black"` | `RECOMP_DISPLAY_MOVIE` |
 | `display.overscan` | int | guest pixels cropped from each left and right edge at present, top and bottom in proportion: `0` (stock) to `64` ([Overscan](#display-overscan-displayoverscan)); ignored with a wide `display.aspect` and by the CPU rasteriser, each with a log line | `0` | `RECOMP_DISPLAY_OVERSCAN` |
@@ -180,25 +184,50 @@ the stock settings, `present.pacing = "spin"` included.
 | `present.filter` | string | `"nearest"`, `"linear"`, `"integer"` | `"nearest"` | `RECOMP_PRESENT_FILTER` |
 | `present.fullscreen` | bool | borderless fullscreen at start | `false` | `RECOMP_PRESENT_FULLSCREEN` |
 | `present.pacing` | string | `"sleep"`, `"spin"` (stock, the console-original timing): how a lowered guest busy-wait waits | `"sleep"` | `RECOMP_PRESENT_PACING` |
+| `present.vsync` | string | `"stock"`, `"on"`, `"off"`: whether a present waits for the display. `stock` keeps each presenter's own default: the SDL window (Metal, GL, CPU) and the Win32 framebuffer present wait, the D3D11 backend does not. `on` and `off` replace it on every presenter and switch live. The environment's older `1` and `0` mean `on` and `off`; any other value of it (`yes`, an empty one) still wins over the file and leaves each presenter its older reading: on unless empty or starting with `0` (D3D11, the SDL window), on unless starting with `0` (the Win32 framebuffer present). On D3D11, `on` is Present(1) on top of the guest's own vblank clock and flip hold, so two clocks pace the frame: they beat against each other on a 59.94 Hz panel and on any display that is not 60 Hz, with an extra frame of latency; stock keeps the guest's clock alone. A game or host picks another default with `enhance_cfg_set_code_default("present.vsync", "on")` before `xbox_enhance_init`, for instance a Deck build with `if (xbox_host_is_deck())` (`enhance.h`: `SteamDeck=1` or the Deck's SMBIOS names, no SDL needed). Logged as `[ENHANCE] present.vsync=<value>` only when not stock. The legacy d3d8 GL path always waits | `"stock"` | `RECOMP_PRESENT_VSYNC` |
 | `present.profile` | string | `"none"` or a shader profile's slug, its file `config/shader-profiles/<slug>.toml`: a chain of slang presets run in place of the final present, on Metal and D3D11 ([shader profiles](#shaderprofiles)); in the layer that sets it, it wins over `present.shader` | `"none"` | `RECOMP_PRESENT_PROFILE` |
-| `present.shader` | string | `"none"`, `"crt-lottes"`, `"crt-lottes-fast"`, `"crt-hyllian"`, `"fsr"`, or a `.slangp` path: a RetroArch slang preset run by librashader in place of the final present, on Metal and D3D11 ([present.shader](#presentshader)) | `"none"` | `RECOMP_PRESENT_SHADER` |
+| `present.shader` | string | `"none"`, `"crt-lottes"`, `"crt-lottes-fast"`, `"crt-hyllian"`, `"fsr"`, `"smaa"`, `"cas"`, or a `.slangp` path: a RetroArch slang preset run by librashader in place of the final present, on Metal and D3D11 ([present.shader](#presentshader)) | `"none"` | `RECOMP_PRESENT_SHADER` |
 | `present.shader_params.<preset>.<param>` | number | a slang preset's runtime parameter, per preset: `<preset>` is the bundled name or a path's file stem, `<param>` a `#pragma parameter` name. Clamped to the parameter's range ([shader parameters](#shaderparams)) | the preset's own value | none |
-| `present.shader_lib` | string | the librashader library; relative to the executable's directory. Loaded as given, with no hash check (the sha256 pin covers only the build's own copy) | `librashader.dll` beside the executable; macOS `librashader.dylib` beside it, then `../Frameworks/librashader.dylib` | `RECOMP_PRESENT_SHADER_LIB` |
+| `present.shader_lib` | string | the librashader library; relative to the executable's directory. Loaded as given, with no hash check (the sha256 pin covers only the build's own copy) | `librashader.dll` beside the executable; macOS `librashader.dylib` beside it, then `../Frameworks/librashader.dylib`; Linux `librashader.so` beside it | `RECOMP_PRESENT_SHADER_LIB` |
 | `present.shader_lines` | string | `"auto"`, `"guest"`, `"host"`: whether the shader chain gets the guest's line count or the frame at `render.scale` ([pass order](#presentshader)); `auto` decides by the preset's name. Over a profile's `lines` | `"auto"` | none |
 | `present.surface` | string | `"auto"`, `"window"`, `"internal"`: who scales the frame to the screen, the game or the compositor | `"auto"` | `RECOMP_PRESENT_SURFACE` |
-| `textures.pack` | string | a texture pack file ([texture-pack.md](../formats/texture-pack.md)); relative to the executable's directory | none | `RECOMP_TEXTURES_PACK` |
+| `textures.pack` | string | a texture pack file ([texture-pack.md](../formats/texture-pack.md)); a bare file name is looked for in the `textures` folder beside the user `config` folder (the parent of RECOMP_CONFIG's folder, else `<user root>`), then `<exe dir>/textures`; any other relative path is relative to the executable's directory | none | `RECOMP_TEXTURES_PACK` |
+| `textures.art` | string | `"on"`, `"off"`: the pack's art entries (HUD pieces, other images) | `"on"` | `RECOMP_TEXTURES_ART` |
 | `textures.font` | string | `"on"`, `"off"`: the pack's font-atlas entries | `"on"` | `RECOMP_TEXTURES_FONT` |
 | `textures.text` | string | `"on"`, `"off"`: the pack's baked-text entries | `"on"` | `RECOMP_TEXTURES_TEXT` |
 | `textures.world` | string | `"on"`, `"off"`: the pack's world entries (version 3) | `"on"` | `RECOMP_TEXTURES_WORLD` |
+| `textures.edits` | string | an edit pack layered over `textures.pack` ([texture-pack.md](../formats/texture-pack.md), "Edit pack"): its entries replace the pack's of the same hash and add new ones; resolved as `textures.pack`; ignored without a pack | none | `RECOMP_TEXTURES_EDITS` |
+| `textures.stock` | string | a stock transcode cache ([texture-pack.md](../formats/texture-pack.md), "Stock transcode cache"): the game's own textures re-encoded as ASTC for a GPU without BC, uploaded by the GLES backend in place of the CPU decode; resolved as `textures.pack`; independent of the pack and its switches | none | `RECOMP_TEXTURES_STOCK` |
+| `textures.glyphs` | string | a glyph file ([glyph-pages.md](../formats/glyph-pages.md), built by `xbr enhance glyphs`): the glyph-cache pages a game writes as it runs drawn at `render.scale`; resolved as `textures.pack`; independent of the pack | none | `RECOMP_TEXTURES_GLYPHS` |
+| `textures.detile` | string | `"on"`, `"off"`: hex-tile sampling of the world entries the pack marks (version 4) | `"off"` | `RECOMP_TEXTURES_DETILE` |
+| `audio.volume` | int | the master volume, 0 to 100 percent, applied once to the final mix before the host output (SDL, XAudio2, waveOut) and the WAV dump, after the DSP and the software mixer, so every path takes it. The gain is the square of the fraction, close to how loudness is heard: 50 is -12 dB, 0 is silence. At 100 no sample is touched, so the stock output is bit-identical. Live from the menu's Audio page in 5% steps | `100` | `RECOMP_AUDIO_VOLUME` |
 | `overlay.stats` | bool | the stats strip in the window's top right corner: fps, frame ms (average and worst of the last second), pacing, scale and backend, at 2 Hz; never in a frame dump | `false` | `RECOMP_OVERLAY_STATS` |
 | `overlay.ui_scale` | number | the menu's and the overlays' size over the automatic scale (`overlay.ui_fit`), 0.75 to 2 in quarter steps: larger for a TV across the room. Live from the menu: the font atlas is baked again between frames | `1` | `RECOMP_OVERLAY_UI_SCALE` |
 | `overlay.ui_fit` | string | what the automatic scale follows: `"display"` (the larger of the output height over 1080 and the display's floor: the OS's UI scale, and on a Steam Deck's own 1280x800 panel (`SteamDeck=1` or its SMBIOS names) its 216 ppi over 160, held to the output height over 600; [Overlay scale](#overlay-scale)) or `"output"` (the output height over 1080 alone, the rule before the display floor; the height shown, so under gamescope the window's lines after the compositor's fit to the screen). Live from the menu, like `overlay.ui_scale` | `"display"` | `RECOMP_OVERLAY_UI_FIT` |
-| `overlay.menu_size` | string | `"compact"` (a panel at the left, the game beside it) or `"expanded"` (the whole window over a dimmed game). R3 in the menu flips it and writes this key at once, alone; not with `RECOMP_CONFIG=none` | `"compact"` | none |
-| `overlay.menu_hints` | string | where the menu shows the selected row's help: `"tooltip"` (a card beside the row, 350 ms after a pad or key selection settles, 500 ms after the mouse rests), `"inline"` (a line under every row) or `"off"`. L3 (on release), F1 and the header's `?` flip between tooltip and inline (from off: inline) and write this key at once, alone; not with `RECOMP_CONFIG=none` | `"tooltip"` | none |
+| `overlay.menu_size` | string | `"compact"` (a panel at the left, the game beside it) or `"expanded"` (most of the window over a dimmed game, the help in a column beside the rows). R3 and the header's button flip it and write this key at once, alone; not with `RECOMP_CONFIG=none` | `"compact"` | `RECOMP_OVERLAY_MENU_SIZE` |
+| `overlay.menu_hints` | string | where the menu shows the focused row's help: `"detail"` (a pane under the rows, or a column beside them in the expanded size; it never covers a row), `"inline"` (each row's help under it, up to two lines) or `"off"`. `"tooltip"`, the card this pane replaced, is read as `"detail"`. L3 (on release), F1 and the header's `?` cycle detail, inline and off and write this key at once, alone; not with `RECOMP_CONFIG=none` | `"detail"` | `RECOMP_OVERLAY_MENU_HINTS` |
+| `overlay.theme` | string | the overlay's colours: `"stock"` (D8's blue on charcoal) or `"game"`: an accent and a tint from `overlay.accent`, the game's preset or a `theme.toml` (see [Game theme](#game-theme)), every colour held to its contrast guard | `"stock"` | `RECOMP_OVERLAY_THEME` |
+| `overlay.accent` | string | with `overlay.theme = "game"`, the accent as `"#RRGGBB"`, over the game's preset; its tint is the preset's (or the `theme.toml`'s), else its own hue. Ignored under `"stock"` | `""` (the preset's) | `RECOMP_OVERLAY_ACCENT` |
 | `menu.enabled` | bool | the in-game menu, opened by the `menu.open` action ([In-game menu](#in-game-menu-menuenabled)) | `false` | `RECOMP_MENU` |
+| `padrec.clock` | string | the clock an in-game pad record is timed by ([Pad recordings](#pad-recordings)): `"auto"` (the game's `pad_clock`, else `poll` on the game's own pad poll, `flip` on the USB model when flips count, else `poll`), `"poll"` or `"flip"` | `"auto"` | `RECOMP_PADREC_CLOCK` |
+| `padrec.start` | string | when a record or playback started from the menu's Recordings page begins: `"menu_close"` (as the menu closes) or `"now"`; the shortcuts start at once | `"menu_close"` | `RECOMP_PADREC_START` |
+| `overlay.padrec_hud` | string | the strip that shows a record or playback: `"auto"` (sessions started in the game) or `"off"` | `"auto"` | `RECOMP_OVERLAY_PADREC_HUD` |
+| `touch.controls` | string | the on-screen touch controls ([Touch controls](#touch-controls)): `"auto"` (on on iOS and Android, off elsewhere), `"on"` (elsewhere it still needs a touch screen, or `RECOMP_DEBUG=touch_test`) or `"off"` (the iOS "Connect a game controller" banner as before). Menu: Controls | `"auto"` | `RECOMP_TOUCH_CONTROLS` |
+| `touch.opacity` | number | how solid the idle controls are, `0.1` to `1.0` (outside: held to the range, with a line). Menu: Controls | `0.5` | `RECOMP_TOUCH_OPACITY` |
+| `touch.scale` | number | every control's size, `0.5` to `2.0` (held to the range). Menu: Controls ("Touch size") | `1.0` | `RECOMP_TOUCH_SCALE` |
+| `prelaunch.show` | bool | the launch page ([Launch page](#launch-page-prelaunchshow)): the menu on its Start section before the game starts; Start game saves and boots. On the first launch the page turns this off for the player; turned back on, the page shows at every launch. Needs `menu.enabled`. Menu: Files ("Launch page") | `false`; `true` on Android, iOS and iPadOS | `RECOMP_PRELAUNCH` |
+| `prelaunch.seen` | bool | the launch page's first-launch marker: the page writes `true` once the player has been through it (Start game, or a Save while it shows), so a later page opens with its switch as saved. No menu row | `false` | none |
+| `touch.hide` | array of strings | controls left out: the control names of [Touch controls](#touch-controls), or `a`, `b`, `x`, `y` alone; `menu` is refused (the touch player's only way into the menu) | `[]` | none |
+| `touch.layout.<control>` | array | a control moved, `[x, y]`, or moved and resized, `[x, y, size]` ([Touch controls](#touch-controls)) | the default layout | none |
+| `tilt.axis` | string | the game's opt-in to tilt steering ([Tilt steering](#tilt-steering)): the stick axis tilt drives, `"left_x"`, `"left_y"`, `"right_x"` or `"right_y"`; `"none"` offers nothing. Set in the game's `config.default.toml` | `"none"` | `RECOMP_TILT_AXIS` |
+| `tilt.enabled` | bool | steering by tilting the phone or tablet; only on Android and iOS, for a game that set `tilt.axis`, with an accelerometer. Menu: Controls ("Tilt steering") | `false` | `RECOMP_TILT` |
+| `tilt.range` | number | degrees of tilt for full lock, `10` to `90` (held to the range, with a line). Menu: Controls ("Full lock at") | `30` | `RECOMP_TILT_RANGE` |
+| `tilt.dead_zone` | number | degrees around the centre that steer nothing, `0` to `10` and 5 under `tilt.range`. Menu: Controls | `2` | `RECOMP_TILT_DEAD_ZONE` |
+| `tilt.smoothing` | number | `0` (quickest, shakiest) to `1` (smoothest, slowest). Menu: Controls | `0.5` | `RECOMP_TILT_SMOOTHING` |
+| `tilt.invert` | bool | tilt steers the other way. Menu: Controls ("Invert tilt") | `false` | `RECOMP_TILT_INVERT` |
 | `storage.ram_cache` | bool | the title's cache partition (`Z:`, `Partition3`-`5`) lives in memory: capped at the stock 750 MB (a full one answers `STATUS_DISK_FULL`, as FATX does), seeded read-only from `<hdd>/Cache` at the first file call, never written back. For a title that rewrites its cache all the time (BLiNX 1: about 7 GB an hour); the console clears these partitions anyway. On by default for every title; `false` puts the files in `<hdd>/Cache` as stock. Read before the guest starts | `true` | `RECOMP_STORAGE_RAM_CACHE` |
 | `system.language` | string | the dashboard language the title is told (`XC_LANGUAGE`, EEPROM index 7, and `+0x30` of the `XC_MAX_OS` block): `en`, `ja`, `de`, `fr`, `es`, `it`, `ko`, `zh` (traditional Chinese) or `pt` (1 to 9), lower case only. A game that names its languages (game.toml `[system] languages`, built in as `XBOXRECOMP_LANGUAGES`) gets a Language item on the menu's Game page with those only, and any other code is logged and gives English. Read before the guest starts; titles read it once at boot, so a change applies at the next start (kernel_language.h) | `"en"` | `RECOMP_SYSTEM_LANGUAGE` |
-| `mods.<name>` | bool | a mod ([Mods](#mods)) runs; `false` leaves its init out at start. The menu's Mods page writes it | `true` | none |
+| `mods.<name>` | bool | a mod ([Mods](#mods)) runs; `false` leaves its init out at start. The menu's Mods page writes it. For a third-party package (mod API 14) `true` is needed to start it at all, and also turns its enable setting on when no row sets it ([Origins](mods.md#origins-v14)) | `true`; `false` for a third-party package | none |
 
 A title adds its own tables (`[fps]`, `[fx]`, ...) in the same files, and
 lists them with their stock values in its `config.default.toml`. The
@@ -263,7 +292,19 @@ and its title movie at 100:
   - it samples only padded render targets and spans exactly the frame's
     width: a pass laid over the frame (JSRF's Can boost). Such a quad
     wholly in the top or bottom third also marks that third as holding a
-    bar, for this flip and the next;
+    bar, for this flip and the next. A quad that samples nothing counts
+    too when it spans exactly the frame's width and height
+    (`nv2a_aspect_quad_fills`): a clear by drawing. Shadow the Hedgehog
+    clears its scene target that way each frame, depth on; centred, the
+    pads kept stale depth and the world stopped at the 4:3 edges between
+    white bars. Such a clear is also mapped edge to edge
+    (`nv2a_aspect_fill_map`): its edges sit on the 0.5 tie and its `w` is
+    not 1, so the tie shift leaves it, and stretched or at `render.scale`
+    2 the host's first column and row stayed white. The same map applies,
+    with `display.aspect` off, to a quad with no vertex at a raw `w` of 1
+    (a raw 0 or +inf counts: the tie shift tests the raw 1) that samples
+    nothing and fills an unpadded target drawn above `render.scale` 1
+    (`nv2a_aspect_fill_quad`). BLiNX 1 and 2 draw no such quad;
   - it is drawn with the depth test off, over no guest picture, within the
     frame's width and height, reaching its left or right edge, and wholly
     in a third that holds a bar (`nv2a_aspect_band`): a piece of a
@@ -290,7 +331,9 @@ and its title movie at 100:
 `RECOMP_TRACE=aspect` prints one `[aspect.program]` line per program,
 texture and placement, and the target size per flip, and one
 `[aspect.flat]` line per program and `w` the first time a flat near layer
-is clipped.
+is clipped, and an `[aspect.fill]` line for the first four clear quads of
+each program mapped edge to edge (or kept, when placed centred on a padded
+target), with the snapped box and the target.
 
 ### Display overscan (display.overscan)
 
@@ -354,11 +397,20 @@ options generation move and sets the texture's scale mode or calls
 `SDL_SetWindowFullscreen`; the D3D11 window, which the walker thread owns,
 swaps its style with `SetWindowPos` in the same on_flip, and the next
 flip resizes the swap chain. `present.pacing` changes through
-`xbox_enhance_set_pacing(mode)` (`enhance.h`), from any thread. Each shows
+`xbox_enhance_set_pacing(mode)` (`enhance.h`), from any thread, and
+`present.vsync` through `nv2a_host_vsync_set` (`nv2a_backend_common.h`),
+which every presenter reads at its next present on its own thread: the
+D3D11 backend's Present interval, the Win32 framebuffer's, the SDL
+renderer's `SDL_SetRenderVSync` and the Metal layer's
+`displaySyncEnabled` (a renderer that refuses keeps its vsync and logs
+it once, until the value changes again). Each shows
 within two flips. `RECOMP_DEBUG=opts_at=<flip>:<key>=<value>,...` makes the
-same requests at given flips, to check a switch without the menu.
+same requests at given flips, to check a switch without the menu; its
+`ao=0|1` entries toggle `render.ao` the way the Render page does.
 
-- **`render.scale = N`** (1..4; outside that it is clamped, with a line).
+- **`render.scale = N`** (1 and up; below 1 is 1, and a scale whose frame
+  is past the GPU's texture limit is lowered to the largest that fits, with
+  a line: see the table above).
   Metal and D3D11 allocate every colour and depth target at N times its
   guest size and draw with an N-times viewport. The pixel-to-NDC mapping
   stays on the guest size, so every vertex program, the pre-transformed
@@ -379,8 +431,14 @@ same requests at given flips, to check a switch without the menu.
   such textures look as at 1x, in N x N blocks, not with host-rate
   bilinear smoothing, and keep the 1x mip level and min/mag filter through
   explicit gradients. 3D batches and render-target textures are left
-  alone. With it on, the walker does not merge back-to-back batches (as
-  under Hor+), since each batch is classed from its own vertices. The frame the
+  alone, and so is a texture a texture pack replaced at a whole multiple
+  of its width, 2x to 15x (`textures.pack`; another width, or 16x and
+  above, still snaps): its one 1x sample would fall between pack texels,
+  hard-edging a re-rendered font, fringing upscaled art and dropping
+  what upscaled text gained, while its seam is a half pack texel wide,
+  so such a stage samples as with the snap off. With it on, the walker
+  does not merge back-to-back batches (as under Hor+), since each batch
+  is classed from its own vertices. The frame the
   guest sees is still guest-sized: Metal box-filters its write-back to
   guest memory, so `RECOMP_FB_DUMP` and `fb_dump_at` frames stay 640x480.
   The box filter averages the stored (gamma-encoded) values, not linear
@@ -467,6 +525,30 @@ same requests at given flips, to check a switch without the menu.
   `nearest` and linear otherwise; the macOS launcher sets no hint, so
   `auto` gives `window` there unless `RECOMP_HOST_GAMESCOPE` is set by hand. The
   SDL renderer window (the CPU backend) ignores the key with one line.
+
+  While the in-game menu is open, `internal` draws at the output size as
+  `window` does, so the menu is rasterised at the display's own pixels at
+  every `render.scale` instead of being resampled with the frame by the
+  compositor. D3D11 makes the same switch as for a shader
+  (below): under gamescope a borderless window of the client area's shape,
+  as large as fits the monitor Wine reports, else a swap chain at the
+  client area's size, so opening the menu never moves or reshapes the
+  picture. Metal's drawable follows the window. The frame is
+  drawn where the compositor showed it a moment earlier: the aspect fit,
+  centred, never `integer`; linear under gamescope or when the frame is
+  larger than the output, otherwise `nearest` stays nearest and the rest
+  are linear. While the menu is open Steam's *Scaling filter* and FSR do
+  not apply to the frame (the surface is already the output's size), and
+  the switch at open and close can cost a frame on D3D11 (a swap chain
+  resize; the window is restyled only the first time under gamescope).
+  The hold lasts 1.5 s past the close, so a quick reopen or the toast the
+  close shows costs no second switch. Then the window and the swap chain go back to exactly
+  what they were when the menu opened; a `render.scale` change made in
+  the menu resizes them at the next present. The stats strip, toasts, the pad-recording strip and mods'
+  status panels on their own keep the frame-sized surface, so FSR stays on
+  in play; they keep their size but are drawn at the frame's pixels. The
+  dxvk-native D3D11 build (Linux native) has no borderless switch yet and
+  keeps the menu at the frame's pixels.
 - **`present.shader`.** <a id="presentshader"></a>A RetroArch slang
   preset, run by [librashader](https://github.com/SnowflakePowered/librashader)
   0.12, replaces the draw that puts the frame on the screen. Its input is
@@ -479,14 +561,18 @@ same requests at given flips, to check a switch without the menu.
   `shaders/` beside the executable (`assets/shaders`, public domain, MIT
   and Unlicense only, listed in its README): `crt-lottes` and
   `crt-lottes-fast` (shadow mask, scanlines, curvature), `crt-hyllian`
-  (the one-pass fast variant) and `fsr` (AMD FidelityFX Super Resolution
-  1, an upscaler, not a CRT). Any other value with a `/` or ending in
+  (the one-pass fast variant), `fsr` (AMD FidelityFX Super Resolution
+  1, an upscaler, not a CRT), `smaa` (SMAA 1x anti-aliasing at the
+  frame's size) and `cas` (AMD FidelityFX Contrast Adaptive Sharpening,
+  low by default: `CAS_AMOUNT` 0.4 and `CAS_SHARPNESS` 0). Any other value with a `/` or ending in
   `.slangp` is a preset path, relative to the executable's directory; a
   bundled name or path that is not there says so once and the present
   stays stock. The library is loaded on first use, never linked:
   `cmake/librashader.cmake` stages a prebuilt release (pinned by
   sha256; upstream's on macOS, our D3D11-only build of the same source on
-  x86-64 Windows, which needs no DirectX 9 or Visual C++ runtime) beside
+  x86-64 Windows, which needs no DirectX 9 or Visual C++ runtime, and on
+  x86-64 Linux with dxvk-native, the same D3D11 runtime over dxvk, its
+  shaders compiled by the bundled vkd3d-shader) beside
   every executable that links `xbox_enhance`, directly or through the
   `xboxrecomp` umbrella, with no line in the game; a configure that cannot
   download it warns and builds without it. `present.shader_lib` points at
@@ -510,12 +596,15 @@ same requests at given flips, to check a switch without the menu.
   While a shader runs, `present.surface = internal` draws at the output
   size, as `window` does: the chain's mask and scanlines are drawn per
   output pixel and per source line, and a compositor that scaled a
-  frame-sized result (gamescope's 640x480 to 1280x800) resampled them
-  into colour fringes and moiré. D3D11 under gamescope or fullscreen turns
-  the window into a borderless one over the monitor, with the swap chain
-  at that size; otherwise the swap chain follows the window's client
-  area. Metal's drawable follows the window. With the shader set back to
-  `none` the frame-sized surface comes back at the next present.
+  frame-sized result (gamescope's 640x480 to 1280x800) resampled them into
+  colour fringes and moiré. D3D11 under gamescope turns the window into a
+  borderless one of the client area's shape, as large as fits the monitor,
+  with the swap chain at that size: under gamescope Wine reports the
+  nested size (1920x1080 on a 1280x800 Deck), and a surface of the
+  monitor's shape was letterboxed. Otherwise the swap chain
+  follows the window's client area. Metal's drawable follows the window.
+  With the shader set back to `none` the frame-sized surface comes back at
+  the next present.
 
   The pass order, the same on D3D11 and Metal:
   1. The game draws its frame at `render.scale` (1280x960 at 2x).
@@ -651,8 +740,8 @@ maskDark = 0.6
   with one line): the display name; the slug when absent.
 - `stages` (array of strings, 1 to 8; past 8 the first 8 are taken with one
   line): the chain, first stage first. A stage is a bundled name
-  (`crt-lottes`, `crt-lottes-fast`, `crt-hyllian`, `fsr`), `user:<stem>`
-  for `<root>/shaders/<stem>.slangp`, an absolute `.slangp` path, or a
+  (`crt-lottes`, `crt-lottes-fast`, `crt-hyllian`, `fsr`, `smaa`, `cas`),
+  `user:<stem>` for `<root>/shaders/<stem>.slangp`, an absolute `.slangp` path, or a
   relative one, looked up in `<root>/shaders/` and then beside the
   executable. A file in `<root>/shaders/` named like a bundled preset is
   refused, so `fsr` always means the bundled one.
@@ -801,10 +890,17 @@ declares `OriginalSize` in its uniform block) is not a read.
   Metal and D3D11 backends already compute for every upload. A relative
   path is resolved against the executable's directory, where
   `config.default.toml` is, so a bundle's defaults name `enhance/hud.pack`
-  (a `.app` keeps the pack beside the executable too). The layer
+  (a `.app` keeps the pack beside the executable too). A bare file name
+  (no `/` or `\`), as the menu's picker writes it, is looked for in the
+  `textures` folder beside the user `config` folder (the parent of
+  `RECOMP_CONFIG`'s folder, else `<user root>`), then `<exe dir>/textures`,
+  and falls back to the executable's directory. Not the working folder:
+  the macOS bundle and the SteamOS launcher run the game from a logs
+  folder, and a Windows shortcut from its Start-in. Only the key loads a pack: a file in those
+  folders is listed by the menu and nothing more, so stock stays no pack. The layer
   loads the pack's index at startup and logs one line after the settings
   line: `[ENHANCE] textures.pack=none` when unset, or
-  `[ENHANCE] textures.pack=enhance/hud.pack (41 entries: 30 ui, 1 font, 10 text, 0 world; v2; scale 4, text 2; 0 bc1, 10 bc3) textures.font=on textures.text=on textures.world=on`
+  `[ENHANCE] textures.pack=enhance/hud.pack (41 entries: 30 ui, 1 font, 10 text, 0 world; v2; scale 4, text 2; 0 bc1, 10 bc3) textures.art=on textures.font=on textures.text=on textures.world=on`
   (the path ends at the first space). A
   file that is missing, has another magic or version, a non-zero reserved
   field, flags the version does not define, an entry outside the file, an
@@ -832,9 +928,73 @@ declares `OriginalSize` in its uniform block) is not a read.
   ` (text off)` (or art, font), ` (pack off)`, or ` (entry refused)` when
   the backend could not take the entry (a GPU without BC3, such as an
   older iPad, says so once; a texture too large; a failed read).
-- **`textures.font`, `textures.text`, `textures.world` = `"on" | "off"`.** A
+- **`textures.edits = "<file>"`.** An edit pack over the pack
+  ([texture-pack.md](../formats/texture-pack.md), "Edit pack"): a pack of
+  the same format holding only the entries an owner changed or added (`xbr
+  enhance textures repack DIR --edits`), so a customised HD pack is a few
+  MB beside the base instead of a full repack. The path resolves as
+  `textures.pack`'s. At load the two indexes merge: an edit entry wins over
+  the base's of its hash, a new hash is added, and the lookup is still one
+  search. Unset (the default) is stock: nothing is opened and nothing is
+  logged. Set, a line follows the pack's (whose shape does not change):
+  `[ENHANCE] textures.edits=<v> (N entries: R replace, A new)`, or
+  `[ENHANCE] textures.edits=<v>: <reason> (<resolved>); base pack alone`
+  when the edit pack is refused (the base loads as without it), or
+  `[ENHANCE] textures.edits=<v> ignored: no base pack`. The key is read at
+  startup and kept: the menu's picker layers it over the pack it loads
+  (`[ENHANCE] textures.edits live: ...`). The golden check fails a run
+  whose edit pack loaded, as it does a pack.
+- **`textures.stock = "<file>"`.** The stock transcode cache
+  ([texture-pack.md](../formats/texture-pack.md), "Stock transcode cache";
+  `xbr enhance textures stock`): the game's own DXT textures as ASTC, at
+  their own size. On a GPU without BC (a Mali phone) the GLES backend
+  uploads a hit's blocks instead of decoding the texture to RGBA8 on the
+  CPU, a quarter of the bytes or less in video memory and in each sample;
+  a miss, and every other backend, decodes as before. Unset (the default)
+  is stock: nothing is opened or logged. Set, a line follows the pack's:
+  `[ENHANCE] textures.stock=<v> (N entries; v7; ASTC a 4x4, b 5x5, c 6x6,
+  d 8x8)`, or `[ENHANCE] textures.stock=<v>: <reason> (<resolved>);
+  textures decoded as stock`. The GLES backend's 300-flip line counts its
+  hits (`textures.stock N hits (M by level 0), U ASTC uploads (X MB), R
+  refused`); a GPU without ASTC says so once and decodes. The key is read
+  at startup. The golden check fails a run whose cache loaded: ASTC is
+  lossy.
+- **`textures.glyphs = "<file>"`.** Text a game draws as it runs (each
+  new character's bitmap copied into the next cell of a texture page, each
+  character on screen a quad over its cell) has no fixed bytes, so no pack
+  entry can hold it. A glyph file ([glyph-pages.md](../formats/glyph-pages.md),
+  `xbr enhance glyphs`) describes such a page and holds every glyph the
+  game can show, redrawn from an outline font at one or more scales. Set,
+  the Metal and D3D11 uploads take a page of the file's shape, find each
+  cell's glyph by the hash of its bitmap and draw it at the live
+  `render.scale`, coloured with the palette the game has bound; a cell the
+  file lacks (or every cell, at a scale the file lacks) is scaled by the
+  integer xBR. A page of another shape, and every page at `render.scale` 1,
+  goes up as stock. The path resolves as `textures.pack`'s; the key is read
+  at startup. Unset (the default) is stock: nothing is opened and nothing
+  is logged. Set, the line is `[ENHANCE] textures.glyphs=<v> (N glyphs,
+  cell WxH, scales a,b)`, or `[ENHANCE] textures.glyphs=<v>: <reason>
+  (<resolved>); stock text`. `RECOMP_TRACE=glyphs` logs a line per page
+  composed (cells found, unknown, empty). The golden check fails a run
+  whose glyph file loaded. GLES has neither render scale nor packs yet and
+  ignores the key.
+- **`textures.detile` = `"on" | "off"`, default `"off"`.** A version 4 pack
+  can mark world entries `detile = hex` (organic ground: rock, sand, grass;
+  never bricks or planks, whose lines would break). With `on`, a combiner
+  draw that binds a marked entry as a plain 2D stage samples it hex-tiled
+  (Mikkelsen 2022, offsets only): three copies of the texture, each moved by
+  an offset fixed per cell of a triangle grid, blended by weight and
+  brightness, so the repeat of an upscaled tile stops showing. The stage
+  costs three gradient fetches and about 30 ALU; every other stage and draw
+  keeps the stock shader, and `off` is the stock render. A render target, a
+  cube, a snapped 2D stage and a hor+ read keep the stock sample; so does the
+  basic shader (fixed-function draws) and the CPU backend. With it on, the
+  pack line adds `textures.detile=on (N entries marked)`. Live: the next
+  draw follows the menu. A pack with marked entries does not turn it on:
+  only the key does (`tests/enhance_cfg`).
+- **`textures.art`, `textures.font`, `textures.text`, `textures.world` = `"on" | "off"`.** A
   pack marks each entry as art, the font atlas, baked text or (version 3) a
-  texture of the 3D scene; `textures.world` turns those off alone.
+  texture of the 3D scene; each key turns its kind off alone.
   `off` makes the pack skip that kind, so the game's own glyphs or text
   images are drawn, for a player who prefers them or a language the pack
   does not cover. Both are read whether or not a pack is set; with one
@@ -850,6 +1010,12 @@ declares `OriginalSize` in its uniform block) is not a read.
   ([texture-dump.md](../formats/texture-dump.md)).
 - **`RECOMP_DEBUG=tex_pack_keep`.** Keeps a pack entry's payload in RAM after
   its GPU upload, under the 512 MB budget, instead of freeing it, for A/B.
+- **`RECOMP_DEBUG=tex_pack_exact`.** Looks pack entries up by the full texel
+  hash only, without the level-0 fallback
+  ([texture-pack.md](../formats/texture-pack.md), "Level-0 key"), for A/B.
+- **`RECOMP_DEBUG=pack_mip_bias=x`.** The LOD bias, -2 to 2, of a pack entry
+  marked `XRTP_FLAG_MIP_BLEND` under a guest texture of one level (default
+  -0.5), for A/B ([texture-pack.md](../formats/texture-pack.md)).
 - **Texture dump: `RECOMP_DEBUG=tex_dump=<dir>`.** Not a config key: a
   debug entry, off by default. The Metal and D3D11 backends write every
   texture they upload into `<dir>` once per texel hash, the hash a pack
@@ -896,6 +1062,8 @@ table of `src/input/README.md` and no mouse.
 | `input.chord_delay_ms` | int | `0` .. `100`: a member of a host-action pad chord reaches the game this long after its press, so a chord completed inside the window never does ([input.actions], rule 3) | `0` | `RECOMP_INPUT_CHORD_DELAY_MS` |
 | `[input.actions]` | table | an action name to a binding or a list of them; `[]` unbinds (below) | the actions' defaults | none |
 | `[input.pad]` | table | a Duke control to the host pad sources that drive it (below) | the identity: the game sees what it sees with no file | none |
+| `input.joysticks` | bool | wheels, pedals and other joysticks that are not gamepads drive a Duke pad once `[input.joy.<device>]` binds them; `false` lists and opens none (a kill switch: a device with no binding does nothing anyway) | `true` | `RECOMP_INPUT_JOYSTICKS` |
+| `[input.joy.<device>]` | table | a wheel's or joystick's bindings and their tuning (below, "Input: wheels and joysticks") | none | none |
 | `input.pad_deadzone_left` | int | `0` .. `95`: percent of full deflection; the stick is rescaled so it still reaches full. `0` keeps the raw stick | `0` | none (`RECOMP_PAD_DEADZONE` below) |
 | `input.pad_deadzone_right` | int | as above, for the right stick | `0` | none |
 | `input.pad_threshold` | int | `1` .. `100`: percent a trigger or stick direction must reach to press a digital control it is mapped to | `50` | none |
@@ -1101,13 +1269,22 @@ The toolkit's actions:
 
 | Action | Default bindings | Does |
 |---|---|---|
-| `menu.open` | `F10`, `guide+a`, `paddle1` | opens and closes the menu when `menu.enabled` is on |
-| `overlay.stats` | none | toggles the stats strip |
+| `menu.open` | `F10`, `guide+a`, `paddle1`, `back+left_thumb@400` | opens and closes the menu when `menu.enabled` is on |
+| `overlay.stats` | `F3` | toggles the stats strip |
 | `shot.window` | none | a window shot (a log line for now) |
+| `padrec.record` | `F1` | starts or stops a pad recording ([Pad recordings](#pad-recordings)) |
+| `padrec.play` | `F2` | plays the recording picked on the Recordings page, or the last one |
+| `padrec.stop` | `F5` | stops a recording or its playback |
 
-A game's `config.default.toml` adds to these, for example a fallback chord
-for hosts where Guide is not seen (BLiNX 2: `back+left_thumb@400`). A mod
-registers its own actions, named after the mod (`camera.free.toggle`).
+Back+L3 held 0.4 s (`back+left_thumb@400`) is for the hosts that never
+pass Guide on: the Xbox Game Bar on Windows, Steam under Proton, SteamOS.
+It is a chord of two buttons the game uses: a lone Back or L3 press still
+reaches the game, and so does the first of the two until the second is
+down. While both are down the game sees neither; held 0.4 s, they open
+the menu. Every game gets these
+defaults; a game's `config.default.toml` names an action only to change it
+(`xbr doctor` reports a `menu.open` without Back+L3). A mod registers its
+own actions, named after the mod (`camera.free.toggle`).
 
 **A binding** is one of:
 
@@ -1233,11 +1410,18 @@ gets one line and the rest of the action's bindings stand:
    before `back+start+left_thumb@400`'s hold fires neither: one press,
    one action. Such a binding never reads as held down. A binding with no
    longer one beside it fires on its press as before.
-10. Nothing fires while the menu captures a binding, nor on the first
-    keyboard step after it ends, which the key that ended it may reach
-    first. The keys
-    and buttons held during a capture stay spent until they are let go,
-    so the press being captured never fires its old action.
+10. Nothing fires while the menu captures a binding or while a name is
+    being typed (a rename field, the on-screen keyboard), nor on the
+    first keyboard step after either ends, which the key that ended it
+    may reach first. The keys and buttons held during a capture stay
+    spent until they are let go, so the press being captured never fires
+    its old action.
+11. While the menu is open, a key binding on a key the menu reads (the
+    arrows, Enter, Space, Esc, Backspace, Tab, Q, E, PgUp, PgDn, Home,
+    End, Delete, F1, F2, F5, S with Ctrl, and the dialog's access keys
+    while it is up) does not fire; `menu.open`'s own bindings are the
+    exception. Such a press stays spent until the key is let go, so Home
+    held as the menu closes does not reset the free camera then.
 
 The game may stop polling the pad (a loading screen). The flip then reads
 the host pad itself when a port has not been polled for 100 ms, so keys,
@@ -1329,7 +1513,7 @@ the rest of the hook unless another feature key arms it. On, the log names
 the bindings that open it:
 
 ```
-[ENHANCE] menu.enabled=on (F10, guide+a, paddle1)
+[ENHANCE] menu.enabled=on (F10, guide+a, paddle1, back+left_thumb@400)
 ```
 
 `menu.open` opens and closes it. While it is open the game keeps running
@@ -1340,21 +1524,28 @@ a second after the close.
 
 | Pad | Keyboard | Does |
 |---|---|---|
-| D-pad, left stick | arrows | move; left and right change the value. Held: a repeat after 150 ms, then every 60 ms. Down past the last row moves to the footer's buttons (on Save when something is unsaved, else Cancel); Up from the first row stays |
+| D-pad, left stick | arrows | move by the rows that can be acted on (headers, paragraphs and info rows are passed over, but a paragraph taller than the view is read a row at a time first); left and right change the value. Held: a repeat after 150 ms, then every 60 ms. Down past the last row moves to the footer's buttons (on Save when something is unsaved, else Cancel); Up from the first row moves to the rail, and so does Left at a section's root on a row with no value (in a list or a mod's page Left is no way back; B is) |
 | A | Enter, Space | toggle, enter a list, start a capture, run an action, press the focused footer button |
-| B | Esc, Backspace | leave a list or a capture. At a section's top it moves to the section's entry in the toolbar and a second press closes (asking first when something is unsaved) |
-| | Tab, Shift+Tab | the focus round the toolbar, the rows and the footer |
-| LB, RB | Q, E, PgUp, PgDn | the previous or next page |
+| B | Esc, Backspace | leave a list, a mod's page or a capture; at a section's top, to the rail; in the rail, back to the rows. B never closes the menu |
+| | Tab, Shift+Tab | the focus round the rail, the rows and the footer |
+| LB, RB | Q / Ctrl+Shift+Tab, E / Ctrl+Tab | the previous or next section, each where it was left (a mod's page, a folder, a sub-list) |
+| LT, RT | PgUp, PgDn | a view of rows up or down, onto the first or last row in view |
+| | Home, End | the first or last row |
+| right stick | the wheel over the help pane | scroll the help pane (the rows when there is none) |
 | Y | F5, Ctrl+S, Cmd+S | Save |
 | X | Delete | clear an action's bindings |
+| Start (on release) | F10 (`menu.open`) | Close: asking first when something is unsaved |
 | View (on release) | Shift+Esc | Cancel: close, asking first when something is unsaved |
-| L3 (on release) | F1 | the hints: tooltip or inline (`overlay.menu_hints`) |
-| R3 (on release) | | the size: compact or expanded (`overlay.menu_size`) |
+| L3 (on release) | F1 | the hints: detail, inline or off (`overlay.menu_hints`) |
+| R3 (on release) | F2 | the size: compact or expanded (`overlay.menu_size`) |
 
-In the toolbar, Up and Down (or LB and RB) walk the sections and A or
-Right enters one; in the footer, Left and Right pick Cancel or Save and
-Up or B goes back to the row. The global buttons (Y, View, L3, R3, LB,
-RB) do the same everywhere; no page binds them.
+The rail has its own cursor: Up and Down (LT and RT, Home and End to the
+ends) move it and the help pane describes that section while the shown
+page stays; A or Right opens it, B goes back to the rows. In the footer,
+Left and Right pick Cancel or Save, Up or B goes back to the row, and LB
+and RB change section. The global buttons (Y, Start, View, L3, R3, LB,
+RB, the right stick) do the same everywhere; no page binds them. Files'
+Reset to defaults asks in a dialog (Reset or Go Back, R or G on keys).
 
 The mouse works the menu while it is open: the cursor is freed for it
 (a mod holding the mouse gets no motion until the menu closes) and hides
@@ -1363,11 +1554,15 @@ over a row selects it, but only real motion does: a mouse resting on the
 panel never takes the selection from the pad or the keys. A click acts
 on what it hits: a switch flips, the arrows step a choice, a slider
 jumps to the point and follows a drag, a row's label is its A, and the
-header buttons, the footer buttons, the toolbar's entries and the
-dialog's buttons press. The wheel over a slider or a choice steps its
-value, one step a notch, applied as the arrows apply it; anywhere else
-it scrolls the rows without moving the selection, and the next key or
-pad press brings the selection back into view. The right button is B
+footer buttons, the rail's entries and the dialog's buttons press. The
+header buttons light under the pointer and act when the button is let
+go over them. Hovering the rail moves its cursor there (the help pane
+previews that section) without opening it. The scrollbar's thumb drags
+the rows, and a click on its track pages them. The wheel over a slider
+or a choice steps its value, one step a notch, applied as the arrows
+apply it; over the help pane it scrolls the pane; anywhere else it
+scrolls the rows without moving the selection, and the next key or pad
+press brings the selection back into view. The right button is B
 (Go Back in the dialog). Clicks on the dimmed game or outside the panel
 do nothing. Under `present.surface = internal` the pointer maps through
 the presenter's scaling (Metal's letterbox, D3D11's stretch to the
@@ -1385,20 +1580,27 @@ the text cursor. Shift gives one capital. Under Steam (`SteamGameId`, or
 its keys, and the right button cancels.
 
 `RECOMP_TRACE=menu_input` prints the menu's input as it happens: the
-device each event came from, focus moves, pointer hits and clicks, the
-tooltip's shows and the text field's input.
+device each event came from, focus moves, pointer hits and clicks and
+the text field's input.
 
 The menu comes in two sizes. Compact is a panel down the window's left,
-the game in view beside it; expanded fills the window over the game
-dimmed. The header names the game (the window title), and its buttons
-are the hints, the size and close. The sections sit in a toolbar down
-the panel's left: icons while the rows have the focus, unfolded with
-their names when the toolbar has it, drawn over the rows' left edge so
-the rows do not move. LB and RB unfold it for 1.5 s to show where they
-went. The footer holds the selected row's help, the unsaved count, and
-Cancel and Save with the input that fires them (View and Y on a pad,
-Shift+Esc and F5 on the keyboard). Everything scales with the
-automatic scale times `overlay.ui_scale` ([Overlay scale](#overlay-scale)).
+the game in view beside it; expanded fills most of the window over the
+game dimmed. The header is a breadcrumb, `Enhancements · <game> ›
+<section>` with the section shown (the section alone in a narrow
+window), and its buttons are the hints, the size and close. The sections
+sit in a rail down the panel's left: icons in the compact size, icons and
+names in the expanded one, at a width the focus never changes. Nothing
+covers a row but the unsaved-changes dialog and the on-screen keyboard:
+the focused row's help, its default and when it applies sit in a detail
+pane under the rows (a column beside them when expanded, with room), and
+a help longer than the pane ends in `…` and the right stick. The footer
+holds the device's controls, the unsaved count or a status, and Cancel
+and Save with the input that fires them (View and Y on a pad, Shift+Esc
+and F5 on the keyboard); when it is short of room the controls past the
+second go first, then the count. Every size is a whole number of grid
+units (four pixels at 1080 lines) and every run of text on a row sits on
+one baseline. Everything scales with the automatic scale times
+`overlay.ui_scale` ([Overlay scale](#overlay-scale)).
 
 <a id="overlay-scale"></a>
 **Overlay scale.** The theme's sizes are set for 1080 lines; the
@@ -1409,8 +1611,10 @@ whole back buffer or drawable (never the frame's rectangle in it), and its
 height is taken through the window's stretch (`present.surface =
 internal`) and, under gamescope, through the compositor's fit of the
 window to the screen. So `render.scale`, `present.filter` and
-`present.shader` change neither the overlay's size nor its hit areas.
-Under `present.surface = internal` on Windows the window is
+`present.shader` change neither the overlay's size nor its hit areas
+. While the menu is open under `present.surface = internal` the
+surface is the output's (see `present.surface`), so the menu is also
+drawn at the display's pixels. Under `present.surface = internal` on Windows the window is
 held to the screen (aspect kept) and the larger back buffer is stretched
 into it, so a pointer or touch reaches every part of the menu. Under `overlay.ui_fit = "display"`
 the floor is the primary display's, probed once:
@@ -1450,8 +1654,9 @@ the atlas is baked again then (between frames when a layer already drew). A head
 or one whose window does not open, never probes. Tests:
 `tests/overlay` (`test_display_scale`), `tests/enhance_menu_layout`.
 
-The pages are Render, Shaders, Pack, Game (a title's own items, from
-`enhance_menu_add`), Mods, Stats, Controls, Debug and Save.
+The pages are Render, Shaders, Pack, Audio (the master volume), Game (a
+title's own items, from `enhance_menu_add`), Mods, Stats, Controls, Debug,
+Saves, Recordings and Files.
 
 - **Controls** lists every action with its bindings, grouped by owner
   under a header: Toolkit first, then Game (actions a title registered),
@@ -1548,14 +1753,30 @@ points, its live class; the footer names the selected row's:
 
 | Class | Takes effect | Items |
 |---|---|---|
-| live | at the next flip | `render.aniso`, `render.snap_2d`, `present.filter`, `present.shader`, `present.pacing`, `display.overscan`, `display.movie`, `display.hud_margin` (listed while a HUD mod has registered a table; a table only the capture loaded does not count), `overlay.stats`, `overlay.ui_scale`, `overlay.ui_fit`, `input.mouse_capture`, every action binding, a mod with `on_enable` |
-| at the flip | at the next flip, rebuilding the targets or the texture cache | `render.scale`, `present.fullscreen`, `textures.pack`, `textures.font`, `textures.text`, `textures.world` |
+| live | at the next flip | `render.aniso`, `render.snap_2d`, `render.ao`, `render.ao_strength`, `render.ao_radius`, `textures.detile`, `present.filter`, `present.shader`, `present.pacing`, `present.vsync`, `display.overscan`, `display.movie`, `display.hud_margin` (listed while a HUD mod has registered a table; a table only the capture loaded does not count), `audio.volume`, `overlay.stats`, `overlay.ui_scale`, `overlay.ui_fit`, `input.mouse_capture`, every action binding, a mod with `on_enable` |
+| at the flip | at the next flip, rebuilding the targets or the texture cache | `render.scale`, `present.fullscreen`, `textures.pack`, `textures.art`, `textures.font`, `textures.text`, `textures.world` |
 | next stage | at a later game point (a title's item) | none of the toolkit's |
 | next activation | when the mod next turns its feature on | a mod setting the descriptor marks so (the free camera's HUD choice) |
 | at restart | at the next start; the change is saved, not applied | `display.aspect`, `present.surface`, a mod without `on_enable` |
 
-The `textures.pack` toggle turns the loaded pack off for this session only
-and is never saved (the key names the pack's file). A title's items and a
+The Pack page's picker (`textures.pack`) lists `none` and the `.pack` files
+(any case; regular files only, so a folder or a dangling link named so is
+left out) of the `textures` folder beside the user `config` folder and of
+`<exe dir>/textures` (a name in both is the user folder's), up to 32 with
+a `More packs` row counting the rest, plus the value in force when it is
+neither. With no pack loaded the page shows both folders as absolute
+paths (`Packs folder`, `Also from`). A value in force longer than a menu
+row (95 bytes) is picked again by its whole configured path. A choice is
+loaded on the walker at the next flip (`nv2a_host_pack_request`): the old
+pack is dropped, the new one read, the pack gen bumped so both backends
+upload every texture again, and one line logged,
+`[ENHANCE] textures.pack live: <path> (N entries: ...; vN; N marked detile)`,
+`... live: <path>: <reason>; no pack` or `... live: none` (the golden check
+reads only the startup line). Save writes the bare name. The page shows the
+file, the format version, the kinds' rows (a kind the pack lacks says so),
+`Hide tile repeats` only when the pack marks tiles, and the counts. The
+`Use the pack` toggle (`textures.session`) turns the loaded pack off for
+this session only and is never saved. A title's items and a
 mod's items give their own class. Tests: `tests/enhance_menu` (ctest
 `enhance_menu`).
 
@@ -1633,10 +1854,10 @@ hdd/TDATA/<tid>/...      the title's own data, when it has any
   before showing anything: the structure, every name (the FATX rules:
   42 bytes a component, no `..`, no device names, at most 8 deep), the
   sizes (16 MB a file, 64 MB in all, 4096 entries), each CRC, and the
-  manifest. A zip for another title, in a newer format, or made with other
-  console keys is refused, and nothing changes. The preview names the
-  file, the game, when it was exported, the saves in it, and what it
-  replaces.
+  manifest. A zip for another title or in a newer format is refused, and
+  nothing changes. A zip made under other console keys is re-signed (see
+  **Keys**). The preview names the file, the game, when it was exported,
+  the saves in it, and what it replaces.
 - **Import and quit** first exports the saves here to
   `<user dir>/exports/save-backups/<title slug>-saves-backup-<stamp>.zip`
   (a failed backup stops the import), then writes the zip's trees beside
@@ -1654,9 +1875,41 @@ hdd/TDATA/<tid>/...      the title's own data, when it has any
   without saving.
 
 **Keys.** The saves are signed with the console's keys, which this runtime
-leaves at zero, so a save moves between hosts as it is and is never
-re-signed. The manifest's `keys` is `zero`, or a fingerprint of the keys
-in force (`xbox_saves_keys_id`); an import needs the same value.
+leaves at zero (`kernel_keys.c`; the `saves_keys` ctest pins them), so a
+save moves between hosts as it is. The manifest's `keys` is `zero`, or a
+fingerprint of the keys in force (`xbox_saves_keys_id`).
+
+A zip whose `keys` differ (a console's saves, or a hand-edited zip) is
+not refused: each save is re-signed for this build or skipped
+(`saves_sign.c`; openspec pad-recording-ui R6). The recipes come from
+`saves-signing.toml` beside the exe (on macOS also the bundle's
+`Resources`), which `xbr` writes from game.toml `[saves]`; a file of
+that name inside a zip is never read.
+
+```
+format = 1
+signing = "resign"            # or "none": every save imports as it is
+[[signed]]                    # at most 64
+glob = "*/blinx2data.bin"     # below UDATA/<tid>/, any case, at most 128 bytes
+size = 81920                  # the file's exact size
+data = [0, 33972]             # the signed range; 0 <= start < end <= size
+digest = 33972                # 20 bytes, inside the file, outside every range
+key = "roamable"              # any other key is console-locked: skipped
+```
+
+A save with a roamable recipe file gets each recipe's HMAC-SHA1 over its
+range under the zero key at its digest, as `xbr saves import` does. A
+save is skipped when a recipe is not roamable, a file's size is not the
+recipe's, none of its files has a recipe, or there is no usable file (no
+file, no `signing`, or a file refused whole by a bounds check; the log
+says so once). The preview shows each save's line, "re-signed (keys
+differed): re-signed for this build; it may not load on the console it
+came from" or "skipped: this game's non-roamable (console-locked) saves
+aren't supported yet", and "the replay runs without the skipped saves"
+when any was; the log adds a skip's reason. A skipped save is not
+imported, and the import still replaces the whole title folder (after
+the backup); when no save is left, the saves tree is not touched and,
+with no game data either, the zip is refused.
 
 **A save in progress.** The kernel keeps a table of open handles under a
 title's save trees (`xbox_saves_busy`, `kernel_file.c`): export and
@@ -1670,9 +1923,431 @@ handle `NtDuplicateObject` closes with `DUPLICATE_CLOSE_SOURCE` leaves
 the table too.
 
 Tests: `tests/saves_zip` (the zip, the manifest, the checks, the export,
-the swap, its rollback with renames failed on purpose, and a failed
-undo), `tests/kernel_directory_posix` (the busy table and the
+the swap, its rollback with renames failed on purpose, a failed undo,
+and the re-sign: each recipe bound, the C port against Python's `hmac`
+on BLiNX 2's layout over a synthetic file, the derived archive and its
+import), `tests/saves_keys` (the keys stay zero), `tests/kernel_directory_posix` (the busy table and the
 generation), `tests/enhance_menu` (the page).
+
+### Launch page (prelaunch.show)
+
+`prelaunch.show = true` opens the in-game menu before the game starts, on
+its **Start** section ("Before you play"), expanded over a black screen.
+It is on by default on Android, iOS and iPadOS, where the app has no
+launcher and the player no config file at hand, and off everywhere else, so
+a desktop start is unchanged until a player turns it on. On iOS it comes
+after the host's own notices, not in their place: the first-run screen
+(the game files not copied in yet) shows first and the page once the
+files are there, and the "Connect a game controller" banner shows over the
+page as over the game. It needs the menu
+(`menu.enabled`) and a file to save to; without the menu, or under
+`RECOMP_CONFIG=none`, one line says so and the game starts.
+
+The window is up and the guest not started: the window's guest thread
+steps the menu itself, as the flip tick does while a title does not poll,
+and the game boots in the same process once the menu has closed. Pads,
+keys, the mouse and touch work it as they work the in-game menu.
+
+The section holds:
+
+- **Start game**, focused: Save (as the footer's Save), then the boot.
+  When the config cannot be written the game starts all the same; a toast
+  and the log say the settings were not saved.
+- The settings players change first, by group, each only when the run can
+  honour it: Picture (render scale, aspect ratio, scaling filter,
+  anisotropic filtering, ambient occlusion, fullscreen on a desktop), On
+  screen (the stats strip, the overlay scale), Touch controls (where they
+  are offered), Sound (master volume), Game (the title's own rows). A row
+  the renderer does not draw is not offered: one "Not on this renderer
+  yet" row names them. Which ones is the backend's capability
+  (`pb_backend_caps`): Metal and Direct3D 11 draw all, the CPU renderer
+  none of them, OpenGL ES render scale, aspect ratio and anisotropic
+  filtering (not ambient occlusion). On the OpenGL ES renderer (Android)
+  the render scale and aspect ratio rows say what they cost on a phone:
+  1x is the one to pick, 16:9 costs about a seventh more GPU time, and 2x
+  with 16:9 is too slow on a mid-range phone. Metal (iPhone, iPad, Mac)
+  gets no such note.
+- **Show this screen at launch**. On the first launch (no
+  `prelaunch.seen`, and the switch on by the host's default) it is already
+  off as an unsaved change: Start game writes `prelaunch.show = false` and
+  `prelaunch.seen = true`, so the next launches go straight to the game.
+  Turning it on there, or later on the Files section's "Launch page" row,
+  and saving brings the page back at every launch until it is turned off:
+  with the marker written, the page opens with the switch as saved. A
+  switch the player's own file or `RECOMP_PRELAUNCH` turns on (a desktop
+  opt-in) is never turned off for them.
+
+The other sections stay in the rail (Mods, Controls, Files, ...); Stats,
+Debug and Recordings wait for the game. Close and Cancel ask as in the game
+when something is unsaved; Cancel saves nothing, so the page shows again
+next launch. A key the boot has already read applies at the next start, as
+in the game (aspect ratio, present surface, a mod's switch without live
+toggling); the language applies at once, since the title asks for it when
+it boots. Windows and the Direct3D 11 window on Linux have no launch page
+yet: the key says so in one line, and the Files row is read only there.
+
+`RECOMP_DEBUG=prelaunch_at=<ms>[,<key>=<value>...][,start|cancel]` drives
+the page for tests: ms after it opens, those rows are set as a player sets
+them (a read-only or missing row is named in the log), then Start game
+(the default) or Cancel.
+
+```
+[ENHANCE] prelaunch.show=on: the launch page opens before the game
+[ENHANCE] prelaunch: launch page up, the guest waits
+[ENHANCE] prelaunch: closed after 4.2 s (saved); the game starts
+```
+
+### Started outside Steam on a Steam Deck
+
+A native Linux build started on a Steam Deck from a file manager, a
+terminal or a desktop entry gets Steam's desktop controller layout, which
+turns the pad into keys (D-pad = arrows, A = Enter, B = Escape), so the
+game sees a keyboard instead of its pad. When the Deck is known
+(`SteamDeck=1`, or the SMBIOS names Valve Jupiter or Galileo) and neither
+`SteamGameId` nor `SteamAppId` is set, the start logs `[ENHANCE] warning:
+started outside Steam on a Steam Deck ...` and shows a 12 s two-line toast saying
+so and to start the game from its Steam shortcut (two lines, so a toast the
+game raises meanwhile still has its line). `RECOMP_STEAM_HINT=0` (or `off`,
+`false`, `no`, in any case) turns it off (every harness run sets it, so
+goldens and benches never show it), `1` (`on`, `true`, `yes`) shows it
+anywhere; another value keeps the rule. Under Proton umu sets the Steam ids
+itself, so a Proton run outside Steam does not warn. Tests:
+`tests/overlay` (the rule, and the 12 s toast beside a 2 s one).
+
+### Pad recordings
+
+With the menu on (`menu.enabled`), the menu's Recordings page and the
+`padrec.*` actions record player 1's pad and play it back in the game, with
+no environment variable (the `RECOMP_PAD_*` keys still work as before and
+win: while one drives the pad the page is read only). A record is a
+`pad_script` text file (the format of `src/usb/pad_script.h`) under
+`<user dir>/recordings/`, named after the game and the time, with a header
+of `# xbr-pad:` lines under `# xbr-export: pad 1`: the clock, the origin, the
+title, the start point typed on the page, its length.
+
+- **The clock.** Counts start at the session's first poll (`g0`, `f0`), so
+  a record plays back from wherever it is started. `padrec.clock` picks
+  the clock; the pick and why is one `[PADREC]` line.
+- **Start.** A session started from the page waits, ARMED, until the
+  menu closes (`padrec.start = "menu_close"`); a shortcut starts at the
+  next poll. While the menu is open the shortcuts do nothing (F5 is the
+  menu's Save) and the title gets a released pad, which a record takes
+  as idle.
+- **Playback.** Port 0 is the recording's: the host pad's buttons and
+  sticks never reach the title while it plays, a mod's capture is
+  refused (`input_capture_try`, `on_capture_lost`, mod API v9), and the
+  host pad comes back at the record's `@end` or a stop. File anchors
+  (`@open:`) wait for the game's own file opens, as for an env script.
+- **Limits.** A record stops itself at `PAD_STEPS_MAX` steps, with room
+  for its `@end`, so it plays back whole ("recording full" on the strip).
+- **Chains.** Files play one after another, each counted from its own
+  first poll or flip, under one `PAD_STEPS_MAX` for the whole chain (a
+  chain over it is refused before it plays): the page's setup before a
+  recording, "Play setup, then record", and `RECOMP_PAD_SCRIPT=@a.pad;@b.pad`
+  from the command line, whose first file may count from boot (`pad_quit`
+  then waits for the chain's end). A file counted from boot is refused
+  anywhere else. The strip shows `n/m`.
+- **Actions.** `g<poll>:!<name>` (or `f<flip>:!<name>`) fires a host action
+  as its binding would, and presses nothing; a record writes the fires of
+  the actions a mod made pad-fireable (`action_pad_fireable`, mod API v10).
+  The menu's, screenshots', the recorder's, saves', files' and overlay
+  actions never are. A file's actions fire only once the player has
+  confirmed them on Play (the page lists them; a shipped setup and the
+  command line are trusted); otherwise they are skipped with one line each.
+- **Requires.** `# xbr-pad: requires = ["mods.debug_menu.enable"]` names
+  config keys that must be on: Play refuses the file with the key named,
+  and the page offers to turn it on (written to the user file). A mod's
+  switch (its enable setting, `"on"` for a choice, or `mods.<name>`) goes
+  through the Mods page's toggle: it counts only while the mod runs, so a
+  mod that cannot switch live stays unmet until the next start.
+- **Setups.** The page's Setup row picks one (or none): the files of
+  `<exe dir>/pad-setups/` (`../Resources/pad-setups` in a macOS bundle;
+  the CLI stages a game repo's `config/pad-setups/` there), read only and
+  trusted, then the player's recordings whose header says
+  `kind = "setup"`. Play on a recording plays the setup first;
+  "Play setup, then record" records from the setup's `@end`, and the new
+  file's header names the setup.
+- **Bug reports.** A recording's page has "Report note" (one line) and
+  "Export bug report": one zip (`<game>-report-<time>.zip`) holding
+  `xbr-report.toml` (the game, the OS name, the note, the chain), the
+  chain's files under `pad/<n>-<name>.pad` (the page's setup, then the
+  recording) and all of the title's saves as a saves zip lays them out.
+  Import on the page takes it too: checked whole first (every chain file
+  as a `.pad` import, the saves as the Saves page checks and re-signs
+  them), then the recordings are copied in under free names (players'
+  files: their actions are confirmed on Play), then the Saves page's
+  preview imports the saves (backup, confirm, quit). The Saves page reads
+  a bug report as a saves zip for its saves only.
+- **The strip** (`overlay.padrec_hud`) shows the state, name, times, step
+  and count at the bottom of the screen, at the top while the menu is
+  open, and stays 5 s after a playback ends.
+
+The actions need the menu: with `menu.enabled` off a press shows "Pad
+recordings need the menu (menu.enabled)" and does nothing.
+
+Tests: `tests/pad_script` (the header), `tests/pad_session` (the session,
+its threads under TSan, the cap), `tests/usb_pad_game` (a session on the
+game's own pad poll), `tests/enhance_menu` (the page, a bug report out and back),
+`tests/saves_zip` (the report's manifest and checks), `tests/input_actions`
+(the defaults), `tests/mod_status` (API v10).
+
+### Touch controls
+
+On a phone or a tablet with no controller, an Xbox pad is drawn over the
+game and played with the fingers (`touch.controls`, on by default on iOS
+and Android only). It is player 1's pad: the game sees a connected Duke
+in port 1, through the same mapping and deadzones as a real pad
+(`src/input/touch.c`, `input_core.c`). The controls take the place of the
+iOS "Connect a game controller" banner; with `touch.controls = "off"` the
+banner works as before. The overlay draws them (the TOUCH layer,
+`nv2a_overlay_touch.c`), so they look the same on Metal and D3D11.
+
+**The controls.** `left_stick`, `right_stick`, `dpad`, `face` (A, B, X and
+Y in a diamond), `black`, `white`, `left_trigger`, `right_trigger`,
+`back`, `start`, `left_thumb` (L3), `right_thumb` (R3), `menu` (opens
+the in-game menu) and `tilt_centre` (re-centres [tilt
+steering](#tilt-steering); drawn only while tilt is on). Many fingers at once; each finger keeps the control it
+went down on, a stick follows it past its ring, and a finger on a face
+button, Black or White slides to the next one it crosses.
+
+**When they show.** After the game's first pad read and one second more
+(a pad plugged in at launch has time to show up), while no pad is
+connected and no keyboard is in use.
+
+- A pad connecting hides them on the same frame; its going brings them
+  back at once.
+- A key going down hides them (a keyboard counts only once it sends a
+  key); a finger on the screen, or the keyboard put away, brings them back.
+  The finger that brings them back also plays the control it landed on.
+- Every hide lets go of every press first, and so does the app going to
+  the background, a system gesture taking the touches, or a rotation
+  moving the safe area under a held finger.
+- Each change is one log line: `[TOUCH] shown (...)`, `[TOUCH] hidden: a
+  pad connected`, `[TOUCH] hidden: a keyboard key`, `[TOUCH] menu: touches
+  drive the pointer`.
+
+**The menu by touch.** The `menu` button opens the menu when the finger
+lifts (as the `menu.open` action does; with `menu.enabled` off it toasts
+that the menu is off). While the menu is open the controls hide and the
+first finger is the menu's pointer: a tap (a lift within 12 points of
+where the finger went down) clicks where it lifts, and a vertical drag
+scrolls, one wheel step per 40 points. Other fingers are ignored. This
+holds whenever the feature is on, also while a pad or a key hides the
+controls (the menu opened with Guide+A or F10), since SDL's touch-to-mouse
+taps are off then. With the feature off, or when its overlay layer could
+not be set up, those taps reach the menu as before.
+
+**Layout.** A control's centre is `x, y` in the screen's safe area (clear
+of the notch, the Dynamic Island and the home indicator): `0, 0` its top
+left, `1, 1` its bottom right. Its size is a diameter in points (the face
+cluster's: its side), about the same physical size on a phone and a
+tablet. Sizes are multiplied by `touch.scale` and kept to 0.45 of the
+safe area's shorter side; the centre is then held so the whole control
+stays inside. The defaults (landscape):
+
+| Control | x | y | size (pt) |
+|---|---|---|---|
+| `left_trigger` | 0.06 | 0.12 | 70 |
+| `white` | 0.18 | 0.12 | 56 |
+| `left_stick` | 0.12 | 0.58 | 150 |
+| `dpad` | 0.30 | 0.80 | 120 |
+| `left_thumb` | 0.05 | 0.90 | 48 |
+| `back` | 0.42 | 0.08 | 48 |
+| `menu` | 0.50 | 0.08 | 44 |
+| `tilt_centre` | 0.30 | 0.08 | 56 (only while [tilt steering](#tilt-steering) is on) |
+| `start` | 0.58 | 0.08 | 48 |
+| `right_trigger` | 0.94 | 0.12 | 70 |
+| `black` | 0.82 | 0.12 | 56 |
+| `face` | 0.88 | 0.50 | 170 |
+| `right_stick` | 0.70 | 0.80 | 120 |
+| `right_thumb` | 0.95 | 0.90 | 48 |
+
+White sits on the left and Black on the right, where the pad map puts
+them (White is the left shoulder, Black the right).
+
+```toml
+[touch]
+controls = "auto"            # auto | on | off
+opacity = 0.5                # 0.1 .. 1.0, the idle controls
+scale = 1.0                  # 0.5 .. 2.0, every size
+hide = ["black", "white"]    # controls (or a, b, x, y) left out
+layout.left_stick = [0.12, 0.58]        # moved: x, y
+layout.face = [0.88, 0.50, 190]         # moved and resized: x, y, size in points
+```
+
+A game hides the controls it never reads, or moves them, in its
+`config.default.toml`; a player's `config.toml` entry for a control
+replaces the game's for that control only. An unknown control, a
+coordinate outside 0 to 1, a size outside 24 to 400 points, or an array
+that is not two or three numbers is refused with a `[TOUCH] config error:`
+line that names the file and line, and the control keeps its place.
+`menu` cannot be hidden; a layout that puts it under another control
+leaves it hit only near its own centre, and with no pad or keyboard the
+one other way into the menu is Back+L3 held for 0.4 s.
+
+**Elsewhere.** On a Mac, Linux or Windows `auto` is off and nothing about
+input changes. `touch.controls = "on"` there needs a touch screen (the
+Deck's); `RECOMP_DEBUG=touch_test` makes the left mouse button a finger
+and keeps pads and keys from hiding the controls, to check the layout,
+the drawing and the menu by touch at a desk. `RECOMP_TRACE=touch` logs
+every capture, lift and change of the published pad. The menu's Touch
+rows show only where they can work: on a phone or a tablet, under
+`touch_test`, once a touch screen answered (listed at start, or touched,
+with the feature on or off), or once `touch.controls` was set by hand;
+once shown they stay for the session. Under `present.surface = "internal"` (gamescope's default)
+controls placed over the black bars are clipped to the game's picture;
+the default layout sits inside the safe area, not the picture, so a wide
+screen there loses their outer parts (a follow-up).
+
+Tests: `tests/input_touch` (the layout at four safe areas, overrides and
+refusals, hit tests, the stick and D-pad, the show/hide rules, slot 0
+through the input core, the menu by touch), `tests/overlay` (the layer),
+`tests/enhance_menu` (the keys and the Controls rows).
+
+### Tilt steering
+
+On a phone or a tablet, a game can offer steering by tilt: the phone held
+in landscape like a wheel, clockwise steers right (`src/input/tilt.c`,
+`tilt_sdl.c`). It is opt-in twice over. The game names the stick axis tilt
+drives in its `config.default.toml`, and only then is anything offered; the
+player turns it on (`tilt.enabled`, off by default) in the menu's Controls
+page, "Tilt steering". Desktops never start the sensors and never offer it.
+
+```toml
+[tilt]
+axis = "left_x"              # the game's opt-in: none | left_x | left_y | right_x | right_y
+enabled = false              # the player's switch
+range = 30                   # degrees of tilt for full lock, 10 .. 90
+dead_zone = 2                # degrees that steer nothing, 0 .. 10
+smoothing = 0.5              # 0 quickest .. 1 smoothest
+invert = false
+```
+
+- **What it reads.** The accelerometer, with the gyroscope when the phone
+  has one (a phone without one steers with more lag). The angle is the
+  phone's rotation about its screen's normal, so holding it tilted back
+  toward the face, or turning round in a chair, does not steer. Lying
+  near flat, it steers nothing.
+- **The centre.** The way the phone is held, exactly, when tilt turns
+  on, when the app comes back from the background, and at each
+  re-centre: the menu's Re-centre row, the touch controls' `tilt_centre`
+  button (a CENTRE pill shown only while tilt is on; `touch.hide` and
+  `touch.layout.tilt_centre` work on it) or a game's mod at a moment it
+  knows, such as a race's countdown (`api->tilt_recentre`, mod API v15).
+  Either landscape works: turning the phone round to the other one moves
+  the centre with it once it is held there half a second. Portrait is
+  never taken as a new centre.
+- **Near flat.** Lying near flat (gravity's part in the screen's plane
+  under 0.3 of it) it steers nothing, after a tenth of a second; it steers
+  again past 0.4.
+- **A controller wins.** With a real pad connected (a phone in a
+  clip-on controller too), the pad has the axis and tilt steers nothing.
+- **Against the touch stick, last input wins.** A finger on the touch
+  stick of that axis, or that stick past a fifth of its travel, takes
+  over at once; tilt takes back once the stick has been let go for
+  0.2 s and the phone turns more than the dead zone (at least 2 degrees)
+  from where it was when the stick last moved. Tilt drives port 1 only
+  while a pad or the touch controls connect it, and never the menu. A
+  game may also shut it while the player is not driving
+  (`api->tilt_gate`).
+- **The sensors** close while the app is in the background and while
+  tilt is off. An accelerometer that will not open keeps the group on the
+  Controls page, where the Sensors row says so.
+- **The log.** Nothing on a desktop. `[TILT] sensors: ...` once (a game
+  with `tilt.axis`, on a phone), `[TILT] on: ...` and `[TILT] off: ...` as tilt turns on and off,
+  `[TILT] centre ...` at each re-centre. `RECOMP_TRACE=tilt` adds who has
+  the axis and the steer once a second; `RECOMP_DEBUG=tilt_nogyro` leaves
+  the gyroscope closed.
+
+### Input: wheels and joysticks
+
+Wheels, pedals, shifters and flight sticks (joysticks that are not
+gamepads) drive a Duke pad once a table binds them (`src/input/joy.c`,
+`src/enhance/enhance_joy.c`). The menu's Controls page binds them by
+capture ("Wheels and joysticks": turn the wheel, press the pedal); a table
+can also be written by hand. A device with no binding does nothing, and a
+gamepad works as it always did. SDL hosts only for now (macOS, Linux and
+the Deck, Android): the Windows build reads XInput only, and DirectInput
+wheels come with phase 2 of the change.
+
+```toml
+[input]
+joysticks = true                 # the kill switch (RECOMP_INPUT_JOYSTICKS); default true
+
+[input.joy.046d_c24f]            # the USB vendor and product, in hex
+name = "Logitech G29 Driving Force Racing Wheel"   # the menu writes it; for you
+player = 1                       # the pad it drives, 1 .. 4 (default 1)
+axis0 = "left_x"                 # steering
+axis0_range = 0.5                # full lock at half the wheel's travel
+axis2 = "right_trigger"          # throttle
+axis2_mode = "pedal"
+axis2_invert = true              # this pedal rests at +32767
+axis3 = "left_trigger"           # brake
+axis3_mode = "pedal"
+axis3_invert = true
+button0 = "a"
+hat0_up = "dpad_up"
+```
+
+- **The device key.** `<vvvv>_<pppp>`, the vendor and product in lower-case
+  hex, the same on every host; a device that reports neither is
+  `guid_<32 hex digits>`. Two identical devices share a table.
+- **Sources.** `axis0` .. `axis15`, `button0` .. `button63`, `hat0_up`,
+  `hat0_down`, `hat0_left`, `hat0_right` (hats 0 .. 3). Axis numbers are
+  the host's: SDL on Linux orders them by evdev code, so a table copied
+  from another OS may need binding again.
+- **Targets.** A Duke control by its `[input.pad]` name (`a`, `b`, `x`,
+  `y`, `black`, `white`, `left_trigger`, `right_trigger`, `dpad_up` ..,
+  `start`, `back`, `left_thumb`, `right_thumb`), a stick axis (`left_x`,
+  `left_y`, `right_x`, `right_y`), a stick half (`left_x+`, `left_y-` ...:
+  one direction, 0 to full) or `none`. One source has one target; a
+  target may have several sources (the larger wins).
+- **Axis settings** (`axisN_*`):
+  - `_mode`: `full` (a wheel, a flight stick; signed, the default),
+    `pedal` (rests at one end: 0 at rest, full pressed), `upper` or
+    `lower` (two pedals sharing one centred axis: one side each);
+  - `_invert` (applied first; a pedal resting at +32767 is a pedal with
+    invert);
+  - `_dead_zone`, 0 .. 0.5 (default 0 for `full`, 0.02 for the pedal
+    modes): the travel that reads 0, at the centre or the rest end;
+  - `_range`, the dead zone + 0.05 .. 1 (default 1): the travel that gives
+    full output. A 900-degree wheel at 0.3 reaches full lock at 270
+    degrees;
+  - `_min`, 0 .. 0.5 (default 0): the output just past the dead zone.
+    Xbox games have their own stick dead zone, often a quarter of the
+    travel; `_min = 0.25` makes the first degrees of a turn count. With
+    `_min` over 0 the dead zone is at least 0.005, so a centre that
+    jitters by a few steps does not jump the stick to the minimum.
+
+  Past the dead zone `d` the output is `m + (1 - m) * min(1, (t - d) /
+  (r - d))`. A stick axis gets it times 32767, an analog control (A to
+  White, the triggers: a pedal on A is a pressure-sensitive accelerator)
+  times 255, a digital one a press at `input.pad_threshold`. Buttons and
+  hat directions read 0 or 1: a button on `left_x-` is a full left.
+- **Layering**, as `[input.pad]`: a source is decided whole, its target
+  and every `_` setting, by the highest file that names `axisN`
+  (`buttonN`, `hatN_*`); a setting without its source in the same file is
+  an `[INPUT] config error` line and is ignored. `axis0 = "none"` in your
+  file unbinds a binding from `config.default.toml`. `player` and `as` are
+  single keys, the highest file wins.
+- **`as = "joystick"`.** A wheel SDL already maps as a gamepad (its
+  steering on the left stick) can be moved to this side, where its pedals
+  and buttons bind like any joystick's. `as = "gamepad"` (the default)
+  keeps it a pad.
+- **Merging with a pad.** A wheel on player 1 beside a pad merges into
+  it: buttons ORed, analog values the larger, each stick axis on its own
+  the larger magnitude. A wheel alone makes its player connected.
+- **The log.** `[INPUT] joysticks: on: ...` once when a table binds
+  anything; `[INPUT] joystick opened ...` and `closed` as a bound device
+  comes and goes; an axis in `full` mode that rests at an end gets a line
+  naming `_mode = "pedal"`. `RECOMP_TRACE=joy` adds the devices listed,
+  each binding at start, the moved gamepads and the capture.
+
+The menu's device page shows the device's player, a row per Duke target
+(A on a row starts the capture, X clears it), the tuning rows of a bound
+axis with a live `in % -> out %` readout, and the device's type, key and
+counts. Changes apply at once; Save writes only what differs from
+`config.default.toml`, and "Reset this device" removes its keys.
 
 ### Naming rule
 
@@ -1683,6 +2358,36 @@ generation), `tests/enhance_menu` (the page).
   `render.scale` becomes `RECOMP_RENDER_SCALE`.
 - A choice is a string from a fixed list, never a number code.
 
+
+## Game theme
+
+`overlay.theme = "game"` (overlay-menu-rework D9; default `"stock"`) draws
+the menu, the stats strip and the toasts in colours made from two seeds, an
+accent and a tint. The first source that gives a theme wins:
+
+1. `overlay.accent`, with the next source's tint (else its own hue);
+2. the game's reviewed preset, `game.toml [overlay.theme]`, built in by
+   the CLI (`XBOXRECOMP_OVERLAY_THEME`);
+3. `enhance/overlay/theme.toml` beside `config/`, then beside the
+   executable: the seeds `xbr enhance overlay` found in the player's own
+   dump (`[overlay.theme] accent` and `tint`).
+
+A contrast solver (`src/kernel/nv2a_overlay_theme.c`) derives every colour
+from them: the panels on the tint's hue at fixed lightness, the accent at
+the lightness nearest its own that meets every accent guard, the status
+colours on their own hues, pushed apart to an OKLab lightness gap of .08.
+Each is held to its D8 guard with the translucent panel over a white frame
+and over a black one. A colour that cannot meet its guard is drawn at its
+stock value (the trace line says "and still breaks" when stock's misses it
+too); a source whose accent or status colours cannot is skipped, so no
+status colour is drawn under its guard. `RECOMP_TRACE=overlay` prints one
+line per such fallback, with the seeds, the guard and its ratio. Stock
+never runs the solver and logs nothing.
+
+The menu's Render page has the switch as **Menu colours** (stock / game),
+applied live. With no source at all the row is unavailable, its help
+saying why. `xbr enhance overlay` writes `theme.toml` under
+`dist/enhance/overlay/`; `package` does not ship it, so copy it by hand.
 ## Environment
 
 The layer's variables belong to the **config** tier of `recomp_env.h`. They
@@ -1701,12 +2406,18 @@ exist only when the layer is built (`RECOMP_ENV_HAVE_ENHANCE_KEYS`):
 | `RECOMP_PRESENT_FILTER` | overrides `present.filter` |
 | `RECOMP_PRESENT_FULLSCREEN` | overrides `present.fullscreen` |
 | `RECOMP_PRESENT_PACING` | overrides `present.pacing` |
+| `RECOMP_PRESENT_VSYNC` | overrides `present.vsync`; `1` and `0` also mean `on` and `off`, any other value keeps each presenter's older reading of it |
 | `RECOMP_PRESENT_SURFACE` | overrides `present.surface` |
 | `RECOMP_HOST_GAMESCOPE` | set by the SteamOS launcher (`1`) when it runs under gamescope; `present.surface = "auto"` then means `internal`. No file key binds it; a line in the bundle's `config/launch.env` overrides it |
 | `RECOMP_TEXTURES_PACK` | overrides `textures.pack` |
+| `RECOMP_TEXTURES_EDITS` | overrides `textures.edits` |
+| `RECOMP_TEXTURES_GLYPHS` | overrides `textures.glyphs` |
+| `RECOMP_TEXTURES_ART` | overrides `textures.art` |
 | `RECOMP_TEXTURES_FONT` | overrides `textures.font` |
 | `RECOMP_TEXTURES_TEXT` | overrides `textures.text` |
 | `RECOMP_TEXTURES_WORLD` | overrides `textures.world` |
+| `RECOMP_TEXTURES_DETILE` | overrides `textures.detile` |
+| `RECOMP_AUDIO_VOLUME` | overrides `audio.volume` |
 | `RECOMP_OVERLAY_STATS` | overrides `overlay.stats` |
 | `RECOMP_MENU` | overrides `menu.enabled` |
 | `RECOMP_KEYBOARD` | overrides `input.keyboard` (an older name, outside the naming rule) |
@@ -1823,7 +2534,7 @@ The title's glue calls two entries:
 - `xbox_mod_input_captured()` from its pad read. While it returns true, the
   title must see a released pad.
 
-`struct xbox_mod_api` (version 8, `XBOX_MOD_API_VERSION`) holds:
+`struct xbox_mod_api` (version 16, `XBOX_MOD_API_VERSION`) holds:
 
 | Member | What it gives |
 | --- | --- |
@@ -1840,7 +2551,7 @@ The title's glue calls two entries:
 | `setting(desc, idx)` | v3. A descriptor setting's value now (any thread; a relaxed atomic load). A bool is 0/1, an enum the choice's index. |
 | `on_setting(desc, fn, user)` | v3. `fn(idx, value, user)` after the menu changes a setting, from the next `xbox_mod_frame` on the guest's thread, as `on_enable`. A `restart` setting only records the value and never calls back. Init only. |
 | `control_action(desc, idx)` | v3. The action id of an ACTION control, for `action_pressed` and `action_down`; -1 for another kind. |
-| `control_value(desc, idx, out)` | v3. A captured control's value while the mod captures port 0: a STICK's axes from the pad's record (the first binding's stick, `src` which one, so the mod picks its dead zone), a BUTTON's largest binding (0..255; a host key reads 255 while down, even with no pad). Returns 1 when it read a source. Without a capture, or with the pad pulled, the pad part reads 0 and `connected` 0. |
+| `control_value(desc, idx, out)` | v3. A captured control's value while the mod captures port 0 (or, v11, watches it): a STICK's axes from the pad's record (the first binding's stick, `src` which one, so the mod picks its dead zone), a BUTTON's largest binding (0..255; a host key reads 255 while down, even with no pad). Returns 1 when it read a source. Without a capture, or with the pad pulled, the pad part reads 0 and `connected` 0. |
 | `hook(va, pre, post, flags, user)` | v4. Callbacks around each call of the guest function at `va` ([Hooks](#hooks-v4)). Init only. |
 | `active(mod, on)` | v4. The mod's own "doing something now" state, for the `mods=` line. Any thread. |
 | `hud_table(toml, len)` | v5. Registers the game's HUD table ([HUD table](#hud-table-v5)). Init only; one mod per run. |
@@ -1852,6 +2563,24 @@ The title's glue calls two entries:
 | `glyph_name(mod, ref, out, cap, flags)` | v7. The binding of a source, an action or one of the mod's controls, named for the device in use ([Glyphs and the status panel](#glyphs-and-the-status-panel-v7)). Any thread. |
 | `status(mod, text)` | v7. The mod's status panel at the top left of the screen ([Glyphs and the status panel](#glyphs-and-the-status-panel-v7)). Any thread. |
 | `draw3d_begin(mod, view, proj)`, `draw3d_tris(v, n, flags)`, `draw3d_lines(v, n, flags)`, `draw3d_end(mod)` | v8. World-space triangles and lines drawn over the game's 3D frame ([3D debug draw](#3d-debug-draw-v8)). The guest's thread, once a frame. |
+| `input_capture_try(on)` | v9. `input_capture` with an answer: 0 when done, -1 when refused. A pad recording playing back holds port 0 ([Pad recordings](#pad-recordings)), so a capture is refused then (off never is), and `input_capture(1)` is ignored: a v8 mod keeps working, its capture simply does not take. Any thread. |
+| `on_capture_lost(fn, user)` | v9. `fn(user)` once when a playback starts while the mod holds port 0: the toolkit drops the capture, and `xbox_enhance_pad_seen` returns 0 while the recording plays. Called from the next `xbox_mod_frame`, on the guest's thread; a free camera lands there and says so with a toast. Init only; up to `XBOX_MOD_MAX_FRAME` across mods. |
+| `action_pad_fireable(id)` | v10. Lets a pad recording fire the action with a `!<name>` step, and a record write its fires ([Pad recordings](#pad-recordings)). 0, or -1 for an unknown id or a refused action: the menu's, screenshots', the recorder's, saves', files' and overlay toggles never are. Any thread. |
+| `input_watch(mod, on)` | v11. Watches port 0 without taking it: while any mod watches and no capture holds port 0, `control_value` answers BUTTON and STICK controls from the title's own read of port 0 (after `[input.pad]`, the bindings and the consumed-chord mask), and the title keeps its pad. A mod can then follow a button the game also gets, such as a "Skip" control bound to the game's Start by default (an ACTION cannot be: the pad map gives that source to the game). A capture wins while it holds port 0. A record from before the watch started never reads. Dropped when the mod is turned off or fails. 0, or -1 when the mod is not in the table or (for on) not on. Any thread. |
+| `host_image(mod, hashes, n, fn, user)` | v13. The mod's own image for the textures whose pack hashes are listed (up to `XBOX_MOD_IMAGE_HASHES`, the names `debug.tex_dump` gives): `fn(src, scale, out, user)` gets the stock level 0 decoded to A8R8G8B8 and the render scale, and answers one level of any size, or 0 for the stock texture ([Host images and file reads](#host-images-and-file-reads-v13)). Init only; up to `XBOX_MOD_MAX_IMAGE`. |
+| `file_read(mod, path, fn, user)` | v13. `fn(off, buf, len, user)` sees, and may change, the bytes of each read of a guest file whose name ends with `path`, before the title gets them ([Host images and file reads](#host-images-and-file-reads-v13)). Init only; up to `XBOX_MOD_MAX_FILE`. |
+
+v14 adds no member: the title's side gains `xbox_mod_register_origins`, which marks
+third-party packages ([Origins](mods.md#origins-v14)).
+
+v15 adds `tilt_recentre()`: tilt steering takes the way the phone is held
+at its next sensor sample as straight ahead ([Tilt steering](#tilt-steering)),
+for a moment only the game knows, a race starting. Any thread; nothing
+while tilt is off. It also adds `tilt_gate(open)`: shut (0), tilt does not
+steer and the pad or the touch stick passes as it is, for a game whose
+menus read the stick tilt drives (AM reads the left stick as a d-pad
+there); open (1) is the start. Any thread, the last call wins. Check
+`api->size` before calling either.
 
 `struct xbox_mod` gained two fields in v4, after `desc`:
 
@@ -1866,9 +2595,60 @@ The title's glue calls two entries:
   or whose effect hangs on more than one key, should call `api->active()`
   instead: that follows what it actually does, live.
 
-Tables written for v1 to v4 compile unchanged: the new fields are zero.
-`struct xbox_mod` has no size field, so it is a source contract for mods
-linked into the title, not a plugin ABI.
+v16 adds no API member: `struct xbox_mod` gains `flags`, after `follows`.
+`XBOX_MOD_HIDDEN` there marks the game's own glue, not a feature the
+player chooses, such as a mod that only feeds a toolkit setting the
+player turns on elsewhere (AM's `tilt_race` behind Controls > Tilt
+steering). The mod inits and runs as any other (its hooks, `on_frame`,
+the `mods=` line through `active` or `follows`), but nothing lists it:
+no Mods page row, toggle or `menu_add` items, no status panel and no
+entry in the [descriptor dump](#the-descriptor-dump). A hidden mod has no
+player input: `action_register` is refused (-1 and one `[MOD]` line),
+since no Controls group could free or rebind a key it held. An init that
+fails shows in the log only. `mods."<id>"` is read and
+ignored, `false` with one line (`[MOD] <id>: hidden; mods.<id> = false
+ignored`), so neither a key nor the menu can turn it off. Only a mod
+with no descriptor in the game's own table may be hidden: one with a
+descriptor (settings with no page) or from a third-party package (which
+must stay the player's to turn on) fails, `hidden with a descriptor` or
+`hidden from a third-party package`, and is listed with that reason.
+`xbox_mod_hidden(i)` tells a listing which entries to skip.
+
+Tables written for v1 to v4, or before v16, compile unchanged: the new
+fields are zero. `struct xbox_mod` has no size field, so it is a source
+contract for mods linked into the title, not a plugin ABI.
+
+### Host images and file reads (v13)
+
+Two ways to change what the title shows and hears without touching its
+code. Both follow the mod's state as hooks do: while the mod is off
+(inited dormant, or switched off live) none of its callbacks runs, the
+textures upload from the guest and the reads are the file's own bytes.
+Both are taken in init and reach the toolkit after the inits, so a failed
+init leaves nothing behind.
+
+- **`host_image`.** A provider (`src/kernel/nv2a_host_image.h`) for the
+  listed pack hashes. The toolkit adds it to the providers at the first
+  flip after the mod goes on and removes it at the first flip after it goes
+  off; each switch bumps the pack generation, so the cached textures
+  upload again. `fn` runs on the thread that uploads textures, never for a
+  cube map, and reads only `src`; its answer is a pack entry of its own
+  size for the LOD and `render.snap_2d`, and it comes before a texture
+  pack's entry for the same texture. Metal and D3D11 ask it; the CPU
+  rasteriser and GLES show the stock texture. A switched provider is a
+  slot (`nv2a_host_image_slot`, `nv2a_host_image_want`), which any code that
+  must come and go while the guest runs can use too.
+- **`file_read`.** A filter (`src/kernel/file_read_filter.h`) on the files
+  whose name ends with `path`, case-insensitive, `\` and `/` alike, matched
+  against the name the title opens (a name relative to a RootDirectory as
+  given, so a bare file name). `NtCreateFile` notes a matching handle;
+  after each read on it, `fn` gets the file offset of the first byte (the
+  one given, or the file position for a sequential read), the buffer and
+  the bytes read, on the reading thread inside the read, before the title
+  sees them: before the read's I/O status block and its event say it is
+  done, so a guest thread waiting on either gets the changed bytes. A read that fails or reads nothing calls nothing. Files of
+  the RAM file system (`storage.ram_cache`) are not filtered. With no
+  filter, an open and a read cost one load each.
 
 ### Hooks (v4)
 
@@ -1888,6 +2668,12 @@ callback may be NULL, but not both.
     `XBOX_MOD_ARG32(api, c, n)` and `XBOX_MOD_ARGF(api, c, n)` read stack
     argument `n`, counting from 0.
   - `ecx` and `edx` hold their entry values, for thiscall and fastcall.
+  - v12: `in_eax`, `in_ebx`, `in_esi`, `in_edi` and `in_ebp` hold the
+    entry values of those registers, for functions MSVC compiled with a
+    custom convention (an argument in `eax`, `esi` or `edi`). They are
+    read-only: a hook's write reaches neither the guest registers nor the
+    next pre or post in the chain, which each see the entry values. `in_ebp` is the frame the caller last published, so it is
+    the caller's `ebp` only when the caller keeps a frame.
   - `eax` and `edx_ret` hold the return value. A post callback may change
     them. A function that returns on the x87 stack has `st0_valid` set
     and its value in `st0`. A post's change to `st0` is written back.
@@ -2134,7 +2920,8 @@ same flag. A second mod's `hud_table` is refused, and a failed init drops
 the table.
 
 **The schema.** An unknown key or table, a duplicate `ret_va`, or a wrapper
-without a hook slot refuses the whole table with one `[hud]` line:
+projection or split without a hook slot refuses the whole table with one
+`[hud]` line:
 
 ```toml
 version = 1                  # required
@@ -2171,6 +2958,38 @@ kind = "left"
 ret_va = 0x0006B25A
 element = "portrait"
 group = "panel"              # or kind = "...": its own group
+note = "free text"
+
+[[projection]]               # a matrix a screen-space 3D model is drawn with
+fn = 0x00012340              # the function that writes it (hooked by the layer)
+name = "gauge_camera"
+out = "stack:0"              # the matrix pointer: "ecx", "edx" (at entry),
+                             # "eax" (the return value) or "stack:N"
+order = "row"                # "row": clip = v * M, D3D's layout and a column-major
+                             # OpenGL matrix; "column": the 16 floats are M row by
+                             # row and clip = M * v (D3D's transpose)
+caller = 0x00012400          # optional: [esp] at entry must be this
+chain = [0x00012500]         # optional: one of these on the wrapper chain
+group = "right"              # a left, right or centre group: its offset
+viewport_w = 640             # optional: guest px the clip range spans
+                             # (default: the canvas's view width)
+note = "free text"
+
+[[split]]                    # a static mesh widened about its centre
+fn = 0x00012600              # the function that draws it (hooked by the layer)
+name = "frame"
+mesh = "stack:0"             # its record: "ecx", "edx" or "stack:N"
+vertices = [0x1C, 0x04]      # pointer hops from the record to the vertex data
+physical = true              # that pointer is physical (+ 0x80000000)
+stride = 36                  # bytes per vertex, 8..256
+x_off = 0                    # optional: the f32 x, with y after it
+count = 120                  # vertices, 1..1024
+count_at = 0x28              # optional: the record's u32 vertex count; the row
+                             # picks only a mesh whose count is `count`
+bbox = [-32, -24, 32, 24]    # the mesh's x0, y0, x1, y1, to pick it
+tol = 0.05                   # optional: how near each bound must be
+centre = 0                   # optional: the split's x (default the bbox's)
+px_per_unit = 10             # guest px per mesh unit where it is drawn
 note = "free text"
 
 [[capture.draws]]            # level 0 of the mapping capture (below);
@@ -2219,6 +3038,72 @@ allowed on `stretch` and `world` groups. A call whose vertex count is not a mult
 has more than 1024 vertices under `XBOX_HUD_RESTORE`, is left untouched,
 with one `[hud.skip]` trace line per site.
 
+**Projections.** A HUD piece the game draws as a 3D model in camera space,
+under a projection of its own (a tachometer, say; Auto Modellista is the
+first user), is a 3D batch to Hor+, which centres it; no vertex call names it. A
+`[[projection]]` row names the function that writes that projection
+matrix instead. The layer hooks `fn` (it needs a slot in the game's
+`hook_functions`, as a wrapper does) and, when the call's `[esp]` is
+`caller` and one of `chain` is on the wrapper chain (each when given),
+moves the matrix's clip-space x by the group's offset at the call's
+return: `d = 2 * dx / viewport_w`, then `M[i][0] += d * M[i][3]` in row
+order, or `M[0][i] += d * M[3][i]` in column order, with `M[r][c]` the
+float at `4r + c`. The order is the memory layout, not the API: an OpenGL
+matrix is column-major, the same 16 floats as D3D's, so it takes `"row"`.
+`dx` is the group's
+edge offset (`-hud_pad`, `+hud_pad`, or 0 for `centre`), so the model
+moves with the 2D sites of its group. Proportional, world and stretch
+groups are refused. Rows may share a function (one hook); the first row
+that matches a call wins. The shift adds to the matrix in memory, so `fn`
+must write the whole matrix on every call: a function that returns early
+and leaves the last one (a cached matrix) is a wrong `fn` for the row.
+As a guard, a matrix still equal bit for bit to the one the row shifted
+last, at the same address, is not shifted again. The guard keeps one
+matrix per row per thread, for the last address only. A matrix with a
+value that is not finite is left alone. Nothing changes while the layer
+is not active (4:3, the mod off, a capture alone), so stock is unchanged; the change is in the guest's own
+matrix, which the title uploads as constants, so D3D11, Metal and the CPU
+rasteriser see the same picture with no backend change. A pretransformed
+(XYZRHW) piece drawn under the same camera is not moved by it.
+
+**Splits.** A screen-wide frame the game draws as one static mesh (a TV
+around the menus) keeps its 4:3 width under Hor+. A
+`[[split]]` row widens it nine-slice style: while the layer is active,
+every vertex left of `centre` moves left by the frame's Hor+ pad
+(`pad / px_per_unit` mesh units), every one right of it moves right, and a
+vertex on it stays. The pad is the presented frame's, from its ratio alone
+(`nv2a_host_pad_ratio`: no square frame's overscan), whatever target the
+mesh is drawn into. A mesh drawn into an offscreen target of another size
+(Auto Modellista's menus draw into 640x448, whose own pad would be 78
+against the frame's 107) moves by the frame's pad scaled by that target's
+mapping, so it can overshoot or fall short of the visible pad;
+`px_per_unit` is the knob that places it, and a surround that is meant to
+run past the edge can take the overshoot. Only the triangles that cross the centre stretch, so
+corners keep their shape and size. The layer hooks `fn`, follows
+`vertices` from the mesh record (each hop reads a pointer at that offset),
+and picks the mesh by its first `count` vertices' bounds. When the record
+holds the mesh's vertex count, `count_at` (its offset in the record, a
+multiple of 4) makes the row pick only a mesh of exactly `count` vertices:
+a short strip and a longer one whose first vertices share their bounds then
+each take their own row, and a row never reads or writes past a shorter
+mesh's end. The buffer is
+static and the walker reads it after the draw returns, so the split is
+written once into guest memory and kept; a new pad rewrites it from the
+game's values. When the layer goes inactive (the mod off, 4:3) every split
+mesh gets the game's values back, bit for bit. A buffer whose x no longer
+holds what the layer wrote (the game reused it) is forgotten and never
+written; a fresh copy with the bounds is split again. Up to 16 rows and 32
+split meshes at once. When all 32 are taken, the slot of a mesh the game
+has rewritten is reused first, then that of the mesh drawn longest ago
+(put back as the game wrote it first, and split again at its next draw);
+when all 32 were drawn this frame or the last, a new mesh stays as the
+game drew it, with one `[hud.split] ... not split` trace line. A buffer a
+row's bounds did not pick is remembered with the x and y of its first,
+middle and last vertex, and scanned again only once those change, so a
+function that draws every mesh of a scene scans each once. As with
+projections, the change is in guest memory, so every backend draws the
+same.
+
 **The backends.** While the layer is active, Metal and D3D11 give a 2D
 batch drawn on the canvas's target the 3D box (the lift), so moved sprites
 show in the pads. Full-width batches (movies, fades) keep their box. On that
@@ -2234,7 +3119,8 @@ clipped there.
 **Logs.**
 
 - Always:
-  - `[hud] table: N sites, G groups, W wrappers` at registration;
+  - `[hud] table: N sites, G groups, W wrappers` at registration, with
+    `, P projections, S splits` when the table has either;
   - after the inits, with a table and a pad (`hud_pad` > 0), `[ENHANCE] display.hud_aspect=... display.hud_margin=... hud_pad=N`; none at 4:3, so the goldens' logs do not change.
 - With `RECOMP_TRACE=hud`, once per site or change:
   - `[hud.site]`: an element's group, kind and offset;
@@ -2242,7 +3128,11 @@ clipped there.
   - `[hud] lift on|off pad P hud_pad H`;
   - `[hud.unlisted]`: an unlisted site drawn past the 4:3 columns;
   - `[hud.skew]`: a site with a primitive the window cuts that is not axis-aligned, left unclipped;
-  - `[hud.skip]`.
+  - `[hud.skip]`;
+  - `[hud.projection] <name> dx <d>`: a projection row's offset, once per change.
+  - `[hud.split] <name> <va> <n> vertices by <pad> px`: a mesh split.
+  - `[hud.split] <name> <va> not split: 32 meshes split already`: the split
+    table is full (once while the layer stays active).
 
 **The mapping capture** (`src/enhance/hud_capture.h`, design A15 of the
 openspec change hud-anchors) records what the game draws as HUD, for
@@ -2329,7 +3219,11 @@ After the inits, the toolkit prints the mods that run and take effect:
 ```
 [ENHANCE] mods=none
 [ENHANCE] mods=camera.free,hud
+[ENHANCE] mods=hud,demo_shuffle*
 ```
+
+A third-party package (mod API 14, [Origins](mods.md#origins-v14)) is
+printed with a `*`, so a run with a player's mod never reads as stock.
 
 A mod is listed when all of these hold:
 
@@ -2430,8 +3324,8 @@ A value read from a user-file alias goes on the pending-rewrite list
 removes the alias. An ACTION or captured control read from an alias goes
 on the same list, as an array of strings.
 
-**The switch and the init rule.** `mods."<id>"` (bool, default true)
-keeps its meaning. A descriptor may mark one bool or enum setting
+**The switch and the init rule.** `mods."<id>"` (bool, default true;
+false for a third-party package, mod API 14) keeps its meaning. A descriptor may mark one bool or enum setting
 `XBOX_SET_ENABLE`; the Mods page shows it as the mod's Enabled switch, and
 its value is printed at start whether or not the mod is inited:
 
@@ -2449,11 +3343,20 @@ the mod off, it says off and why, whatever the setting holds:
 The Mods page's toggle for such a mod is its enable setting: Save writes
 that key in the setting's own type (an enum's choice text, a bool), never
 `mods."<id>"`, and turning it on removes a `mods."<id>" = false` from the
-user file. A setting's or control's full key must be under 64 bytes (the
-env binding's limit), or the descriptor is refused.
+user file. For a third-party package the toggle also writes
+`mods."<id>" = true` when on and removes it when off (absence is off
+there), and Reset leaves the mod off unless the defaults file sets the
+key; with its enable setting forced (env row, `display.aspect`) the toggle
+stays switchable and is `mods."<id>"` alone, the forced setting unwritten. A
+setting's or control's full key must be under 64 bytes (the env binding's
+limit), or the descriptor is refused.
 
 The mod is inited when `mods."<id>"` is true and either it has no enable
-setting or that setting is on. With the setting off, the menu on
+setting or that setting is on. For a third-party package, `mods."<id>" =
+true` takes its enable setting as on (true, or an enum's first choice that
+is not its default; source `switch`) when no config row, env row or
+`display.aspect` sets it, and without that key it is never inited, dormant
+or not ([Origins](mods.md#origins-v14)). With the setting off, the menu on
 (`menu.enabled`) and the setting's live class `live`, it is inited
 dormant, so the menu can turn it on without a restart. A dormant mod that
 gave no `on_enable` gets one line, and turning it on applies at restart:
@@ -2465,6 +3368,26 @@ gave no `on_enable` gets one line, and turning it on applies at restart:
 Otherwise it is not inited. The menu's change to a setting is clamped and
 snapped the same way, stored at once, and reaches the mod through
 `on_setting` at the next frame. A `restart` setting only records it.
+
+**A switch that follows the aspect.** An enable setting may also carry
+`XBOX_SET_FOLLOWS_ASPECT`, for a mod that only matters on a wide screen
+(BLiNX 1's wide mod). Its value is then the run's
+`display.aspect`: on when wider than 4:3, off at 4:3, with the source name
+`aspect`. The user files' key and its aliases are still read (so they are
+not reported as unknown), but a value that disagrees is ignored with one
+line; the Mods page shows the switch read-only, "set by display.aspect";
+and a mod held off by it is not inited, not even dormant, so a 4:3 run
+registers none of its hooks. Its env row still forces it either way, for
+A/B runs. `mods."<id>" = false` still holds the mod off. The aspect is a
+restart item, so a new one on the menu shows in the mod's State as
+"On at restart" or "Off at restart" until the next start. The flag on a
+setting that is not the enable setting, or on an enum with no second
+choice, refuses the descriptor.
+
+```
+[ENHANCE] mods.wide.enable=on (follows display.aspect)
+[MOD] wide.enable: off ignored: it follows display.aspect (on)
+```
 
 **Link settings (descriptor version 2).** A setting of kind
 `XBOX_SET_LINK` puts a toolkit menu item on the mod's page. Its `key` is

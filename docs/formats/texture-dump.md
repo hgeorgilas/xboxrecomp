@@ -19,6 +19,10 @@ upper-case hex digits. A dumped `<hash>` is the key of the pack entry that
 would replace that texture. A P8 texture's hash has its palette folded in
 (`nv2a_stage_hash`), so an entry built from its dump replaces that one palette:
 the same indices under another palette are another hash and another dump.
+Its sidecar also names the index plane's own hash (`plane_hash`), the key of
+a recolour pack entry that serves every palette. A mipped texture's sidecar
+names the hash of its level 0 alone (`top_hash`), the key a pack built from
+the game's files has for it (texture-pack.md, "Level-0 key").
 
 ## Files
 
@@ -26,6 +30,22 @@ Per hash:
 
 - `<hash>.xtd`: a 64-byte header, then the decoded texels.
 - `<hash>.json`: the facts about the texture (below).
+
+Per P8 index plane, with the first dumped texture of that plane:
+
+- `<plane_hash>.xti`: the `.xtd` header with magic `XRTI`, the plane hash at
+  +8 and the byte count at +48, then the guest's index bytes exactly as
+  `plane_hash` hashed them (swizzled, every level packed, `nv2a_tex_extent`
+  bytes). A reader checks the key with `nv2a_tex_hash` and unswizzles them
+  itself. The indices cannot be read back from the decoded texels where a
+  palette repeats a colour, and some games keep no readable file of the plane
+  (a packed archive), so a recolour entry is built from this file. It is
+  written once per plane; a later palette of the plane adds a `.json` and an
+  `.xtd`, not a second `.xti`. Dumps from before it lack the file, and so
+  can a reused directory: a plane whose address had already reached
+  `NV2A_TEX_DUMP_VOLATILE` in the earlier run is skipped before the `.xti`
+  write. A pack builder treats a missing `.xti` as "no recolour entry for
+  this plane" and falls back to exact entries.
 
 Rewritten at each summary (every 600 flips and at a normal exit), when
 anything changed; a run stopped by a signal (SIGINT from a bench timeout)
@@ -92,6 +112,17 @@ entry, so a dumped texture goes into a pack unchanged.
 - `format`: the D3D name of the guest format, `LIN_` for the linear ones,
   `fmtXX` for one without a name; `format_id` is the register value.
 - `layout`: `swizzled`, `linear` or `dxt`.
+- `plane_hash`, `palette_argb`: a P8 texture's only (`"palette": true`),
+  between `palette_len` and `wrap_u`. `plane_hash` is the hash of its index
+  bytes alone (`nv2a_stage_plane_hash`, the key of a v5 recolour entry in
+  texture-pack.md), 16 hex digits written like `hash`; `palette_argb` is the palette bound at the upload, one
+  string of 8 hex digits (`AARRGGBB`) per entry, `palette_len` entries (256 at
+  most). Older dumps lack both.
+- `top_hash`: the hash of level 0 alone (`nv2a_stage_top_hash`), before
+  `wrap_u`, for a swizzled or DXT texture of more than one level that is not
+  a cube map; the pack's level-0 key. Absent otherwise (a one-level upload's
+  `hash` is that hash already) and in older dumps, where a reader matches
+  level 0's decoded texels instead.
 - `wrap_u`, `wrap_v`: `wrap`, `mirror`, `clamp_edge`, `border`, `clamp`, as
   sampled.
 - `min_filter`: `point`, `linear`, `point_mip_point`, `linear_mip_point`,
@@ -223,27 +254,78 @@ the dump, each hash's `<hash>.json` also has these fields, last, rewritten by
 every summary:
 
 ```
-"mag_max": 12.000,     highest host pixels per source texel
-"mag_scale1": 4.000,   mag_max / render_scale, the figure a pack is built for
-"mag_draws": 3127,     readings folded in
-"render_scale": 3
+"mag_max": 12.000,     highest host pixels per source texel, of any draw
+"mag_scale1": 4.000,   mag_max / render_scale
+"mag_p90": 3.000,      what 9 draws in 10 stay at or under
+"mag_scale1_p90": 1.000, mag_p90 / render_scale, the figure a pack is built for
+"mag_draws": 3127,     readings folded in, one per draw and hash
+"render_scale": 3,
+"uv_span_u": 4.016,    repeats across one draw covered, what 9 draws in 10 stay at or under
+"uv_span_v": 2.000,    the same down
+"uv_span_u_max": 12.500, the most of any draw, across
+"uv_span_v_max": 3.000,  and down
+"uv_span_draws": 2980  span readings folded in
 ```
 
+The `uv_span_*` keys say whether a draw relies on the texture repeating, per
+axis, which the address mode cannot: WRAP is a game's default for most 3D
+surfaces, a UV-unwrapped prop's too. A span is how far the stage's normalised
+coordinate ran over one draw, in repeats of the texture, at the sampled quads
+(1/64 steps). A texture drawn once stays at or under 1 on both axes; a tile
+reads over 1 on the axes it repeats along, so a strip that wraps along u only
+reads over 1 in u and under it in v. Readings are binned by quarter octave
+(2^-6 to 2^12) like the magnification, for the p90. A hash with span readings
+and no magnification reading (a pre-transformed draw whose triangles have no
+area) has the span keys only, never a figure of 0.
+
+The maximum is one draw's word: a sliver, or a texture stretched over a seam,
+reads tens to millions of pixels per texel on a texture every other draw shows
+at a fraction of that. The p90 comes from each hash's count of readings by
+quarter octave (2^-8 to 2^20): it is the largest reading of the quarter octave
+that holds it, so a real reading, at most 19% over the exact p90, and exact
+when that quarter octave's readings agree (a 1:1 texture reads 1.000).
+
 Without it, each hash gets one line at exit:
-`[TEXDUMP] mag <hash> mag_max=... mag_scale1=... draws=... render_scale=...`.
+`[TEXDUMP] mag <hash> mag_max=... mag_scale1=... mag_scale1_p90=... draws=...
+render_scale=... uv_span_u=... uv_span_v=... span_draws=...`, the mag fields
+only with magnification readings and the span fields only with span readings.
 Each summary and exit print `[TEXDUMP] tex_mag: N textures, highest X (<hash>),
-K draws past the frame's slots; an upper bound: occluded fragments count`.
+K draws past the frame's slots; an upper bound: occluded fragments count`,
+N counting the hashes with magnification readings.
 
 Under the trace the combiner shader of a program batch takes one variant
 (`NV2ACombinerState.tex_mag`, in its cache key, so the stock text is untouched)
 that reads each 2D stage's unclamped LOD and keeps the largest with an atomic,
-at one pixel in 64 of a screen tile, in a slot per draw id and stage of a device
+at one 2x2 quad in each 8x8 screen tile, in a slot per draw id and stage of a device
 buffer read a frame or more behind (8192 draws a frame; more are counted). The
 slot holds `(32 - lod) * 1024`, so `2^-lod` is the pixels per texel of what is
 bound; a source texel is `scale` texels of a pack entry, so the fold multiplies
 by the entry's scale. A pre-transformed batch takes no variant: its figure comes
 from up to 64 of its triangles on the CPU (`nv2a_tex_mag_triangle`).
 
-Not measured: 3D, cube, bump and dot-mapped stages, and batches that don't
+The same quads take the repeat span. After its 4 LOD slots, each draw has 4
+per stage (20 in all, `NV2A_TEX_MAG_SLOTS`): u's highest and lowest step, then
+v's. A step is `q = floor(t * 64) + 2^24` of the coordinate `t` the sampler
+wraps (`uv * tex_scale`, before the snap); the shader max's `q + 1` into the
+highest and `2^25 - q` into the lowest, so every slot is a max and a cleared
+one is no sample. The decode is `(q_hi - q_lo) / 64` with `q_hi` the stored
+`q + 1`. A coordinate past 2^18 repeats, or NaN, is not taken. Only true 2D
+stages take a span: cube, 3D, bump-env and dot-product stages read no
+coordinate the texture repeats along. A pre-transformed batch has its span
+from the same triangles' vertices: at most 64 of them, and not stepped to
+1/64.
+
+A span is a lower bound. Only one 2x2 quad per 8x8 tile is sampled, so a
+draw smaller than a tile may be missed, and up to about 7 pixels' worth of
+coordinate is lost at each edge of a draw.
+
+The sampled pixels are a whole quad, never one pixel of it: an LOD comes from
+the derivatives across its quad, and the compiler may move the LOD into the
+branch. Taken where one pixel of a quad runs alone, it read the other three's
+stale values: zero gradients, so no figure at all for most textures, or one off
+by the render scale times the texture's width.
+
+Not measured: 3D, cube, dot-mapped stages and the stage a bump map offsets
+(the bump map itself is a 2D stage and has a figure, though no pack uses it), and batches that don't
 reach the combiner shader or are not triangles. The figure is an upper bound:
 an occluded fragment counts. Off, the only added work is one test per draw.

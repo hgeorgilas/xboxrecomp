@@ -16,11 +16,12 @@ void recomp_exit_hook_set(recomp_exit_hook_fn fn)
     s_hook = fn;
 }
 
-/* The kernel's summary, the present trace, the mouse's clip, the mods and
- * the [MEM] exit line take one each; 8 leaves room. A full table says so
- * on stderr: the hook left out is often the mouse's, added last, whose
- * clip then outlives a Wine exit. */
-#define MORE 8
+/* The kernel's summary, the present trace, the mouse's clip, the mods,
+ * the [MEM] exit line, the profiler, the pad recorder and session, the
+ * texture dump and the image writer's drain take one each: ten, most added
+ * lazily, so the last ones in were the first left out of the eight there
+ * were. 16 leaves room. A full table says so on stderr. */
+#define MORE 16
 static recomp_exit_hook_fn s_more[MORE];
 
 int recomp_exit_hook_add(recomp_exit_hook_fn fn)
@@ -46,6 +47,11 @@ void recomp_exit_hook_run(const char *why)
         if (fn != NULL)
             fn(why);
     }
+    /* The ExitProcess or TerminateProcess that follows skips the CRT's own
+     * flush, and the streams may be buffered (recomp_stdio.h): the hooks'
+     * reports and the lines before them go out here. */
+    fflush(stdout);
+    fflush(stderr);
 }
 
 static recomp_quit_fn volatile s_quit;
@@ -61,4 +67,18 @@ int recomp_quit_post(const char *why)
     if (fn == NULL)
         return 0;
     return fn(why) ? 1 : 0;
+}
+
+static recomp_prelaunch_fn volatile s_prelaunch;
+
+void recomp_prelaunch_set(recomp_prelaunch_fn fn)
+{
+    __atomic_store_n(&s_prelaunch, fn, __ATOMIC_RELEASE);
+}
+
+void recomp_prelaunch_run(const char *unsupported)
+{
+    recomp_prelaunch_fn fn = __atomic_load_n(&s_prelaunch, __ATOMIC_ACQUIRE);
+    if (fn != NULL)
+        fn(unsupported);
 }

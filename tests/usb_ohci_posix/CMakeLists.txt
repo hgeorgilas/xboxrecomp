@@ -1,15 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
 project(usb_ohci_posix_test C)
 # The OHCI register model behind a real POSIX fault: a PROT_NONE aperture, a
-# SIGBUS/SIGSEGV handler and the host's decoder (A64, or x86-64 on Linux).
+# SIGBUS/SIGSEGV handler and an arch decoder (A64 on arm64, x86-64 on Linux).
 # Needs a POSIX arm64 or x86-64 Linux host; elsewhere the model stays off by
 # design and the test exits 77 (skipped).
+include(${CMAKE_CURRENT_LIST_DIR}/../xr_test.cmake)
 if(WIN32)
-    message(FATAL_ERROR "This regression covers the POSIX trap path")
+    xr_test_refuse("This regression covers the POSIX trap path")
+    return()
 endif()
 set(CMAKE_C_STANDARD 11)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-add_subdirectory(../.. runtime)
+# Under tests/CMakeLists.txt the whole suite shares one runtime build.
+if(NOT TARGET xboxrecomp)
+    add_subdirectory(../.. runtime)
+endif()
 
 # The guest window needs an XBE header to map; the synthetic one is enough.
 set(TEST_XBE ${CMAKE_CURRENT_BINARY_DIR}/test.xbe)

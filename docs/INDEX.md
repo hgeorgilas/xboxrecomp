@@ -11,6 +11,7 @@ stuck in.
 - [Getting Started](GETTING_STARTED.md) — End-to-end walkthrough from XBE to a running title
 - [Decompilation Guide](DECOMP.md) — Using the toolkit as a function splitter instead: one byte-exact `.s` per function, with signatures and the call graph
 - [Runtime Implementation Guide](runtime/README.md) — The four pillars every title needs: memory layout, kernel, graphics, input
+- [Environment Variables](runtime/environment-variables.md) — Every `RECOMP_*` switch: default, effect, and the source file that reads it
 - [Contributing](../CONTRIBUTING.md) — Setup, where to focus, code style, how to submit
 
 ## Pipeline Guides
@@ -22,7 +23,7 @@ One per stage, in the order you run them.
 - [Step 3: Function Identification](pipeline/03-function-id.md)
 - [Step 4: x86 to C Lifting](pipeline/04-lifting.md) — including jump tables the pattern match misses, and privileged registers
 - [Step 5: Building the Runtime](pipeline/05-runtime.md) — manual overrides (replace, don't wrap), and `RECOMP_ABI_CHECK` wiring
-- [Step 6: Iterative Debugging](pipeline/06-debugging.md) — including the ABI checker's standing reports, and guest registers in cdb
+- [Step 6: Iterative Debugging](pipeline/06-debugging.md) — including the ABI checker's standing reports, guest registers in cdb, and the store trace (who wrote an address)
 
 ## Technical Deep Dives
 
@@ -41,6 +42,7 @@ One per stage, in the order you run them.
 - [Xbox Kernel Replacement](technical/kernel-replacement.md) — Mapping Xbox kernel ordinals to Win32, and the gotchas
 - [Mods: reference](runtime/mods.md) — The mod API's contract, its calls, and how a mod reaches the game
 - [Write a mod](runtime/mod-howto.md) — A minimal mod with settings, controls, a status panel and a hook; the code is `templates/mod/`
+- [Profiling a frame](runtime/profiling.md) — Splitting a slow scene into game code, toolkit, renderer and GPU time, on the PC and the Deck
 
 ### Graphics
 

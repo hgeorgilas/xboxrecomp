@@ -24,15 +24,23 @@
  * vertex: a rounded rect's fan and feather ring take about 4.5, a glyph
  * quad 1.5. */
 static const uint32_t s_cap_vtx[NV2A_OVL_COUNT] = {
-    [NV2A_OVL_STATS] = 2048, [NV2A_OVL_STATUS] = 4096, [NV2A_OVL_TOAST] = 2048,
+    [NV2A_OVL_STATS] = 2048, [NV2A_OVL_STATUS] = 4096, [NV2A_OVL_PADREC] = 2048,
+    /* Seventeen controls, each a fill and a feathered ring of up to 68
+     * points (4.5 indices a vertex, so the index room binds first). */
+    [NV2A_OVL_TOUCH] = 16384,
+    [NV2A_OVL_TOAST] = 2048,
     [NV2A_OVL_MENU] = 16384, [NV2A_OVL_CURSOR] = 64,
 };
 static const uint32_t s_cap_cmd[NV2A_OVL_COUNT] = {
-    [NV2A_OVL_STATS] = 16, [NV2A_OVL_STATUS] = 32, [NV2A_OVL_TOAST] = 16,
+    [NV2A_OVL_STATS] = 16, [NV2A_OVL_STATUS] = 32, [NV2A_OVL_PADREC] = 16,
+    [NV2A_OVL_TOUCH] = 4,
+    [NV2A_OVL_TOAST] = 16,
     [NV2A_OVL_MENU] = 256, [NV2A_OVL_CURSOR] = 2,
 };
 static const char *const s_layer_name[NV2A_OVL_COUNT] = {
-    [NV2A_OVL_STATS] = "stats", [NV2A_OVL_STATUS] = "status", [NV2A_OVL_TOAST] = "toast",
+    [NV2A_OVL_STATS] = "stats", [NV2A_OVL_STATUS] = "status", [NV2A_OVL_PADREC] = "padrec",
+    [NV2A_OVL_TOUCH] = "touch",
+    [NV2A_OVL_TOAST] = "toast",
     [NV2A_OVL_MENU] = "menu", [NV2A_OVL_CURSOR] = "cursor",
 };
 
@@ -177,7 +185,9 @@ static void free_layer(struct layer *y)
 
 int nv2a_overlay_arm(uint32_t layers, uint32_t out_h)
 {
-    int l, added = 0, menu = (layers & (1u << NV2A_OVL_MENU)) != 0;
+    /* The menu's prompts and the touch controls' pad glyphs both need the
+     * symbol faces in the atlas. */
+    int l, added = 0, menu = (layers & (1u << NV2A_OVL_MENU | 1u << NV2A_OVL_TOUCH)) != 0;
     if (!__atomic_load_n(&s_armed, __ATOMIC_ACQUIRE)) {
         if (nv2a_ovl_font_bake(out_h, menu) < 0)
             return -1;
@@ -386,6 +396,53 @@ void nv2a_overlay_view_fit(int ww, int wh, int ow, int oh, int r[4])
     }
 }
 
+/* a * n / d rounded up (up = 1) or down, for d > 0. */
+static int64_t scale_round(int64_t a, int64_t n, int64_t d, int up)
+{
+    int64_t p = a * n, q = p / d;
+    if (p % d != 0 && ((p < 0) != up))
+        q += up ? 1 : -1;
+    return q;
+}
+
+void nv2a_overlay_safe_place(const int sa[4], int ww, int wh, int wpw, int wph, const int v[4],
+                             int dw, int dh, int r[4])
+{
+    int vx = 0, vy = 0, vw = wpw, vh = wph;
+    int64_t e[4];
+    r[0] = r[1] = 0;
+    r[2] = dw;
+    r[3] = dh;
+    if (!sa || ww <= 0 || wh <= 0 || wpw <= 0 || wph <= 0 || dw <= 0 || dh <= 0)
+        return;
+    if (sa[0] <= 0 && sa[1] <= 0 && sa[0] + sa[2] >= ww && sa[1] + sa[3] >= wh)
+        return;
+    if (v && v[2] > 0 && v[3] > 0) {
+        vx = v[0];
+        vy = v[1];
+        vw = v[2];
+        vh = v[3];
+    }
+    /* Points to window pixels to output pixels, each edge rounded inward
+     * so no pixel of the placement is outside the safe area. */
+    e[0] = scale_round(scale_round(sa[0], wpw, ww, 1) - vx, dw, vw, 1);
+    e[1] = scale_round(scale_round(sa[1], wph, wh, 1) - vy, dh, vh, 1);
+    e[2] = scale_round(scale_round((int64_t)sa[0] + sa[2], wpw, ww, 0) - vx, dw, vw, 0);
+    e[3] = scale_round(scale_round((int64_t)sa[1] + sa[3], wph, wh, 0) - vy, dh, vh, 0);
+    e[0] = e[0] < 0 ? 0 : e[0];
+    e[1] = e[1] < 0 ? 0 : e[1];
+    e[2] = e[2] > dw ? dw : e[2];
+    e[3] = e[3] > dh ? dh : e[3];
+    /* A safe area that leaves nothing (a mid-rotation report) keeps the
+     * whole output for this present rather than an empty menu. */
+    if (e[2] - e[0] <= 0 || e[3] - e[1] <= 0)
+        return;
+    r[0] = (int)e[0];
+    r[1] = (int)e[1];
+    r[2] = (int)(e[2] - e[0]);
+    r[3] = (int)(e[3] - e[1]);
+}
+
 void nv2a_overlay_set_presenter(const char *name)
 {
     __atomic_store_n(&s_presenter, name, __ATOMIC_RELAXED);
@@ -413,6 +470,8 @@ struct nv2a_ovl_build *nv2a_overlay_build_begin(enum nv2a_overlay_layer l,
     y->build.out_w = out_w;
     y->build.out_h = out_h;
     y->build.cut = 0;
+    y->build.dirty_lo = 0;
+    y->build.dirty_hi = UINT32_MAX;
     return &y->build;
 }
 
@@ -437,6 +496,10 @@ void nv2a_overlay_build_publish(enum nv2a_overlay_layer l, uint32_t sum)
     s->list.gen = ++y->gen;
     s->list.atlas_gen = a ? a->gen : 0;
     s->list.sum = sum;
+    s->list.dirty_lo = y->build.dirty_lo < y->build.nvtx ? y->build.dirty_lo : y->build.nvtx;
+    s->list.dirty_hi = y->build.dirty_hi < y->build.nvtx ? y->build.dirty_hi : y->build.nvtx;
+    if (s->list.dirty_hi < s->list.dirty_lo)
+        s->list.dirty_hi = s->list.dirty_lo;
     __atomic_store_n(&s_published, 1, __ATOMIC_RELEASE);
     if (y->build.cut && !y->cut_logged) {
         y->cut_logged = 1;
@@ -512,6 +575,20 @@ uint32_t nv2a_overlay_visible(void)
     return __atomic_load_n(&s_visible, __ATOMIC_RELAXED);
 }
 
+int nv2a_overlay_wants_output(uint32_t visible)
+{
+    return (visible & (1u << NV2A_OVL_MENU)) != 0;
+}
+
+int nv2a_overlay_hold_output(uint32_t visible, double now_ms, double *until)
+{
+    if (nv2a_overlay_wants_output(visible)) {
+        *until = now_ms + NV2A_OVL_HOLD_MS;
+        return 1;
+    }
+    return *until > 0 && now_ms < *until;
+}
+
 const struct nv2a_ovl_list *nv2a_overlay_acquire(enum nv2a_overlay_layer l)
 {
     struct layer *y = &s_layer[l];
@@ -554,24 +631,24 @@ const struct nv2a_ovl_atlas *nv2a_overlay_atlas(void)
 #define TOAST_SHOWN 3
 #define TOAST_MS 2000u
 
-static struct { unsigned seq; char text[TOAST_LEN]; } s_toast[TOASTS];
+static struct { unsigned seq; unsigned ms; char text[TOAST_LEN]; } s_toast[TOASTS];
 static unsigned s_toast_head;       /* atomic: pushes so far */
 
 /* The presenting thread's: what it has drained and what it shows. */
 static unsigned s_toast_read;
-static struct { char text[TOAST_LEN]; uint64_t t0; } s_shown[TOAST_SHOWN];
+static struct { char text[TOAST_LEN]; uint64_t t0; unsigned ms; } s_shown[TOAST_SHOWN];
 static int s_nshown;
 static void (*s_toast_hook)(const char *line);   /* the ctest's */
 static void (*s_toast_mid)(void);                /* the ctest's */
 
-void nv2a_overlay_toast(const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 0)))
+#endif
+static void toast_push(unsigned ms, const char *fmt, va_list ap)
 {
     char line[TOAST_LEN];
-    va_list ap;
     unsigned n, k;
-    va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
-    va_end(ap);
     fprintf(stderr, "[TOAST] %s\n", line);
     if (!nv2a_overlay_armed() || !layer_armed(NV2A_OVL_TOAST))
         return;
@@ -584,9 +661,26 @@ void nv2a_overlay_toast(const char *fmt, ...)
     __atomic_store_n(&s_toast[k].seq, 2 * n + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     memcpy(s_toast[k].text, line, sizeof line);
+    s_toast[k].ms = ms;
     __atomic_store_n(&s_toast[k].seq, 2 * n + 2, __ATOMIC_RELEASE);
     show(NV2A_OVL_TOAST, 1);
     wake();                         /* already visible: the drain is due */
+}
+
+void nv2a_overlay_toast(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    toast_push(TOAST_MS, fmt, ap);
+    va_end(ap);
+}
+
+void nv2a_overlay_toast_for(unsigned ms, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    toast_push(ms ? ms : TOAST_MS, fmt, ap);
+    va_end(ap);
 }
 
 /* New toasts into the shown stack; returns 1 when it changed. */
@@ -597,7 +691,7 @@ static int toast_drain(uint64_t now_ms)
     if (head - s_toast_read > TOASTS)
         s_toast_read = head - TOASTS;
     for (; s_toast_read != head; s_toast_read++) {
-        unsigned n = s_toast_read, k = n % TOASTS, seq;
+        unsigned n = s_toast_read, k = n % TOASTS, seq, ms;
         int d;
         char text[TOAST_LEN];
         seq = __atomic_load_n(&s_toast[k].seq, __ATOMIC_ACQUIRE);
@@ -610,6 +704,7 @@ static int toast_drain(uint64_t now_ms)
         if (d > 0)
             continue;
         memcpy(text, s_toast[k].text, sizeof text);
+        ms = s_toast[k].ms;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         /* The sequence only grows: a change under the copy is a lap. */
         if (__atomic_load_n(&s_toast[k].seq, __ATOMIC_RELAXED) != seq)
@@ -622,11 +717,12 @@ static int toast_drain(uint64_t now_ms)
             s_nshown--;
         }
         memcpy(s_shown[s_nshown].text, text, sizeof text);
+        s_shown[s_nshown].ms = ms ? ms : TOAST_MS;
         s_shown[s_nshown++].t0 = now_ms;
         changed = 1;
     }
     for (i = 0; i < s_nshown;) {
-        if (now_ms - s_shown[i].t0 >= TOAST_MS) {
+        if (now_ms - s_shown[i].t0 >= s_shown[i].ms) {
             memmove(&s_shown[i], &s_shown[i + 1], sizeof s_shown[0] * (size_t)(s_nshown - i - 1));
             s_nshown--;
             changed = 1;

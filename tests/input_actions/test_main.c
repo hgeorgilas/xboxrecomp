@@ -43,6 +43,7 @@
 #define OPEN_TRUNC(p) _open(p, _O_WRONLY | _O_CREAT | _O_TRUNC, 0644)
 #else
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 #define MKDIR(p) mkdir(p, 0755)
 #define DUP dup
@@ -108,12 +109,25 @@ void nv2a_overlay_set_stats(int on) { s_ovl_stats = on; }
 float nv2a_overlay_set_ui_scale(float mul) { return mul; }
 /* The display probe needs a window system. */
 void enhance_display_start(void) {}
+/* The outside-Steam warning reads the host environment. */
+void enhance_display_steam_hint(void);
+void enhance_display_steam_hint(void) {}
 int nv2a_overlay_stats(void) { return s_ovl_stats; }
 static int s_toasts;
 static char s_toast[128];
 /* The menu (tests/enhance_menu has it): enhance.c starts it. */
 void enhance_menu_start(void);
 void enhance_menu_start(void) {}
+/* The touch controls (enhance_touch.c) are not under test here. */
+void enhance_touch_start(void);
+void enhance_touch_start(void) {}
+void enhance_tilt_start(void);
+void enhance_tilt_start(void) {}
+/* Nor are wheels and joysticks (enhance_joy.c). */
+void enhance_joy_start(void);
+void enhance_joy_start(void) {}
+void enhance_prelaunch_start(void);
+void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */
 struct enhance_item;
 const struct enhance_item *enhance_menu_toolkit_item(const char *key);
@@ -130,7 +144,13 @@ void nv2a_overlay_toast(const char *fmt, ...)
 /* ---- the fake pad backend --------------------------------------------- */
 
 /* Win32 virtual-key codes, as the key table holds them. */
+#define VK_F1  0x70
+#define VK_F2  0x71
+#define VK_F3  0x72
+#define VK_F5  0x74
 #define VK_F6  0x75
+#define VK_F7  0x76
+#define VK_F9  0x78
 #define VK_F8  0x77
 #define VK_F10 0x79
 
@@ -191,13 +211,13 @@ static DWORD f_read_raw(DWORD p, InputRaw *raw)
 }
 
 static const xbox_input_backend k_fake = {
-    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL };
+    NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, f_read_raw, NULL, NULL, NULL, NULL, NULL };
 /* A backend with no host-only buttons at all (a pad without Guide). */
 static const xbox_input_backend k_plain = {
-    NULL, f_get_plain, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL };
+    NULL, f_get_plain, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL, NULL, NULL, NULL };
 /* input_core.c's default; never called here. */
 const xbox_input_backend xbox_input_host_backend = {
-    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL };
+    NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL, NULL, NULL, NULL };
 
 static void pad_clear(void)
 {
@@ -692,6 +712,51 @@ static void test_scripts(void)
     xbox_InputKbmScriptReset();
 }
 
+/* ---- pad-fireable: a mod marks its own actions only (review 1, F2) ---- */
+
+static int s_pf_own = -2, s_pf_other = -2, s_pf_tool = -2, s_pf_menu = -2;
+static const struct xbox_mod_api *s_pf_api;
+static int pfa_init(const struct xbox_mod_api *api)
+{
+    s_pf_api = api;
+    static const char *const defs[] = { "F7", NULL };
+    int id = api->action_register("pfa.go", "PF A", defs);
+    s_pf_own = api->action_pad_fireable(id);
+    return 0;
+}
+static int pfb_init(const struct xbox_mod_api *api)
+{
+    /* Mod B tries mod A's action, a toolkit action and an unknown id. */
+    s_pf_other = api->action_pad_fireable(enhance_action_find("pfa.go"));
+    s_pf_tool = api->action_pad_fireable(enhance_action_find("padrec.record"));
+    s_pf_menu = api->action_pad_fireable(-1);
+    return 0;
+}
+static const struct xbox_mod k_pfa = { "pfa", pfa_init, NULL, NULL };
+static const struct xbox_mod k_pfb = { "pfb", pfb_init, NULL, NULL };
+
+static void test_pad_fireable_owner(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_pfa, &k_pfb, NULL };
+    int a;
+
+    printf("pad_fireable_owner\n");
+    start_with(ARMED, &k_fake, mods);
+    a = enhance_action_find("pfa.go");
+    CHECK(a >= 0);
+    CHECK(s_pf_own == 0 && enhance_action_pad_fireable(a));
+    CHECK(s_pf_other == -1 && s_pf_tool == -1 && s_pf_menu == -1);
+    /* Past init the mod API knows no caller: refused. */
+    CHECK(s_pf_api && s_pf_api->action_pad_fireable(a) == -1);
+    /* Straight: only the owner, and the denylist holds for the toolkit. */
+    CHECK(enhance_action_set_pad_fireable(a, -1, 1) == -1);
+    CHECK(enhance_action_set_pad_fireable(a, 1, 1) == -1);
+    CHECK(enhance_action_set_pad_fireable(a, 0, 0) == 0 && !enhance_action_pad_fireable(a));
+    CHECK(enhance_action_find("padrec.record") < 0 ||
+          enhance_action_set_pad_fireable(enhance_action_find("padrec.record"), -1, 1) == -1);
+    xbox_mod_shutdown();
+}
+
 /* ---- 8. disarmed: hook=off, nothing filtered or fired ------------------ */
 
 static int s_probe_id = -2;
@@ -1077,6 +1142,76 @@ static void test_tick_race(void)
     CHECK(enhance_action_down(enhance_action_find("menu.open")) == 0);
 }
 
+/* A tick before the title's first poll: input is not up, so the tick's read
+ * says nothing about the pad, and a binding built while its input is held
+ * stays spent until a release. Read as "no pad", it let paddle1 go, and the
+ * first poll pressed it anew: the menu opened on a pad held through the
+ * start (test_live_rebuild's flake, where the flip thread won the race to
+ * the poll thread's first poll under load). A first read that comes back
+ * busy knows no more. */
+static void test_tick_before_poll(void)
+{
+    const char *cfg = ARMED "[input.actions]\nmenu.open = [\"paddle1\"]\n";
+    int id, reads;
+
+    start_with(cfg, &k_fake, NULL);
+    id = enhance_action_find("menu.open");
+    hold_extra(XBOX_HOST_PADDLE1, 1);
+    reads = f_reads;
+    nv2a_flip_hook_run();
+    CHECK(f_reads == reads);            /* not up: the backend is not read */
+    advance(16);
+    poll0();
+    CHECK(menu_fires() == 0);
+    CHECK(!enhance_action_down(id));
+    advance(16);
+    nv2a_flip_hook_run();
+    poll0();
+    CHECK(menu_fires() == 0);
+    /* Let go and pressed: it fires. */
+    hold_extra(XBOX_HOST_PADDLE1, 0);
+    advance(16);
+    poll0();
+    hold_extra(XBOX_HOST_PADDLE1, 1);
+    advance(16);
+    poll0();
+    CHECK(menu_fires() == 1);
+    CHECK(enhance_action_down(id));
+    pad_clear();
+    advance(16);
+    poll0();
+
+    /* Up, never polled, and the first read is busy. */
+    start_with(cfg, &k_fake, NULL);
+    xbox_InputInit();
+    hold_extra(XBOX_HOST_PADDLE1, 1);
+    f_busy = 1;
+    nv2a_flip_hook_run();
+    f_busy = 0;
+    advance(16);
+    nv2a_flip_hook_run();
+    CHECK(menu_fires() == 0);
+    CHECK(!enhance_action_down(id));
+    /* A read made, a later busy one keeps it: still spent. */
+    advance(16);
+    f_busy = 1;
+    nv2a_flip_hook_run();
+    f_busy = 0;
+    advance(16);
+    nv2a_flip_hook_run();
+    CHECK(menu_fires() == 0);
+    hold_extra(XBOX_HOST_PADDLE1, 0);
+    advance(16);
+    nv2a_flip_hook_run();
+    hold_extra(XBOX_HOST_PADDLE1, 1);
+    advance(16);
+    nv2a_flip_hook_run();
+    CHECK(menu_fires() == 1);
+    pad_clear();
+    advance(16);
+    nv2a_flip_hook_run();
+}
+
 /* ---- 11. the mod API: a v1 mod, a v2 mod, a failed init ----------------- */
 
 static int s_v1_frames;
@@ -1116,7 +1251,7 @@ static void test_mod_api(void)
     const char *out;
     int id;
 
-    CHECK(XBOX_MOD_API_VERSION == 8u);
+    CHECK(XBOX_MOD_API_VERSION == 16u);
     out = start_with("[camera]\nfree = true\n", &k_fake, mods);
     CHECK(strstr(out, "[ENHANCE] actions hook=on (camera.free)\n") != NULL);
     CHECK(s_cam_armed == 1);
@@ -2237,6 +2372,66 @@ static void test_record(void)
     poll0();
 }
 
+/* Version 11: a watch reads port 0 while the title keeps its pad (the
+ * same packet stream, no neutral state); a capture still wins; a record
+ * from before the watch never reads; off drops the watch. */
+static void test_record_watch(void)
+{
+    struct xbox_ctl_value v;
+    XBOX_INPUT_STATE st;
+    DWORD pk;
+
+    start_with(NULL, &k_fake, k_recs);
+    CHECK(s_rec->version >= 11 && s_rec->input_watch);
+    poll0();
+    hold_y(1);
+    poll0();
+    /* Neither captured nor watched: nothing reads. */
+    CHECK(rec_value(1, &v) == 0 && v.raw[0] == 0 && !v.connected);
+    CHECK(s_rec->input_watch(&k_rec, 1) == 0);
+    /* The poll before the watch is stale until the next one. */
+    CHECK(rec_value(1, &v) == 0 && v.raw[0] == 0);
+    st = poll0();
+    pk = st.dwPacketNumber;
+    /* The title keeps Y; the mod reads it too. */
+    CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_Y] == 255);
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 255 && v.connected);
+    f_pad[0].Gamepad.sThumbLX = 12000;
+    st = poll0();
+    CHECK(st.Gamepad.sThumbLX == 12000);
+    CHECK(rec_value(3, &v) == 1 && v.raw[0] == 12000);
+    hold_y(0);
+    poll0();
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 0 && v.connected);
+    hold_y(1);
+    /* A capture over the watch: the neutral pad, the capture's record. */
+    s_rec->input_capture(1);
+    st = poll0();
+    CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_Y] == 0 && st.dwPacketNumber != pk);
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 255);
+    s_rec->input_capture(0);
+    st = poll0();
+    CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_Y] == 255);
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 255);
+    /* Off: nothing reads, the title untouched. */
+    CHECK(s_rec->input_watch(&k_rec, 0) == 0);
+    CHECK(rec_value(1, &v) == 0 && v.raw[0] == 0);
+    st = poll0();
+    CHECK(st.Gamepad.bAnalogButtons[XBOX_BUTTON_Y] == 255);
+    /* A new watch never reads the old record. */
+    CHECK(s_rec->input_watch(&k_rec, 1) == 0);
+    CHECK(rec_value(1, &v) == 0);
+    poll0();
+    CHECK(rec_value(1, &v) == 1 && v.raw[0] == 255);
+    /* Switched off from the menu: the watch goes with it. */
+    xbox_mod_set_enabled(0, 0);
+    CHECK(rec_value(1, &v) == 0);
+    CHECK(s_rec->input_watch(&k_rec, 1) == -1);
+    f_pad[0].Gamepad.sThumbLX = 0;
+    pad_clear();
+    poll0();
+}
+
 /* Guide+Y toggles flight without sinking: the chord's Y is masked before
  * the record, until Y is let go; Y alone sinks. */
 static void test_record_chord(void)
@@ -2372,22 +2567,36 @@ static void *rec_poll_thread(void *u)
     return NULL;
 }
 
-/* No torn read: both axes come from one record. */
+static double rec_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* No torn read: both axes come from one record. Under load the poller
+ * can start after a fixed count of reads is done, which left reads at 0,
+ * so the loop runs until enough reads saw a record, with a deadline. */
 static void test_record_torn(void)
 {
     pthread_t t;
     struct xbox_ctl_value v;
     int torn = 0, reads = 0;
+    double deadline;
 
     start_with(NULL, &k_fake, k_recs);
     s_rec->input_capture(1);
     __atomic_store_n(&s_rec_stop, 0, __ATOMIC_RELEASE);
     pthread_create(&t, NULL, rec_poll_thread, NULL);
-    for (int i = 0; i < 200000; i++)
+    deadline = rec_now() + 20.0;
+    for (long i = 0; i < 200000 || reads < 100000; i++) {
         if (rec_value(3, &v)) {
             reads++;
             torn += v.raw[0] != v.raw[1];
         }
+        if ((i & 4095) == 0 && rec_now() > deadline)
+            break;
+    }
     __atomic_store_n(&s_rec_stop, 1, __ATOMIC_RELEASE);
     pthread_join(t, NULL);
     CHECK(reads > 0 && torn == 0);
@@ -2396,6 +2605,181 @@ static void test_record_torn(void)
     poll0();
 }
 #endif
+
+/* ---- the padrec.* defaults (pad-recording-ui R3, R8) --------------------- */
+
+/* The free camera's defaults, as cat registers them (free_camera.c). */
+static int fc_init(const struct xbox_mod_api *api)
+{
+    static const char *const toggle[] = { "F6", "guide+y", "back+right_thumb@400", NULL };
+    static const char *const hud[] = { "F7", NULL };
+    static const char *const freeze[] = { "End", NULL };
+    static const char *const reset[] = { "Home", NULL };
+    api->action_register("camera.free.toggle", "Toggle flight", toggle);
+    api->action_register("camera.free.hud", "Toggle HUD", hud);
+    api->action_register("camera.free.freeze", "Freeze game", freeze);
+    api->action_register("camera.free.reset", "Reset camera", reset);
+    api->actions_arm("camera.free");
+    return 0;
+}
+static const struct xbox_mod k_fc = { "freecam", fc_init, NULL, NULL };
+
+/* The menu's hook (tests/enhance_menu has the menu): with one set, a
+ * padrec.* fire is a request the menu takes. */
+static void null_hook(unsigned port, uint32_t held, XBOX_INPUT_STATE *st, uint64_t now_ms)
+{
+    (void)port;
+    (void)held;
+    (void)st;
+    (void)now_ms;
+}
+
+static int fires(const char *name)
+{
+    return enhance_action_pressed(enhance_action_find(name));
+}
+
+static void test_padrec_defaults(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_fc, NULL };
+    static const char *const pr[] = { "padrec.record", "padrec.play", "padrec.stop" };
+    const char *out;
+
+    /* Menu off (RECOMP_MENU=0, the goldens): nothing armed, F1, F2 and F5
+     * fire nothing and ask for nothing. */
+    out = start(NULL);
+    (void)out;
+    enhance_actions_padrec_request();
+    tap_key(VK_F1);
+    tap_key(VK_F2);
+    tap_key(VK_F5);
+    CHECK(enhance_actions_padrec_request() == 0);
+    for (int i = 0; i < 3; i++)
+        CHECK(fires(pr[i]) == 0);
+
+    /* Everything a game sets beside them: no refusal line. */
+    out = start_with(ARMED "[input]\nwalk_key = \"LAlt\"\nmouse_release_key = \"F9\"\n"
+                           "[input.actions]\n\"overlay.stats\" = \"F3\"\n",
+                     &k_fake, mods);
+    poll0();
+    if (strstr(out, "refused"))
+        fprintf(stderr, "%s", out);
+    CHECK(strstr(out, "refused") == NULL);
+    CHECK(strstr(out, "config warning") == NULL);
+    /* No menu hook: the fire toasts why nothing happens. */
+    s_toasts = 0;
+    tap_key(VK_F1);
+    CHECK(fires("padrec.record") == 1);
+    CHECK(s_toasts == 1 && strstr(s_toast, "need the menu") != NULL);
+    CHECK(enhance_actions_padrec_request() == 0);
+    enhance_actions_set_menu_hook(null_hook);
+    tap_key(VK_F1);
+    CHECK(fires("padrec.record") == 1);
+    CHECK(fires("padrec.play") == 0 && fires("padrec.stop") == 0);
+    CHECK(fires("camera.free.toggle") == 0 && fires("camera.free.hud") == 0);
+    CHECK(fires("overlay.stats") == 0 && menu_fires() == 0);
+    CHECK(enhance_actions_padrec_request() == 1);
+    tap_key(VK_F2);
+    CHECK(fires("padrec.play") == 1 && fires("padrec.record") == 0);
+    tap_key(VK_F5);
+    CHECK(fires("padrec.stop") == 1 && fires("padrec.play") == 0);
+    CHECK(enhance_actions_padrec_request() == 6);
+    tap_key(VK_F7);
+    CHECK(fires("camera.free.hud") == 1);
+    for (int i = 0; i < 3; i++)
+        CHECK(fires(pr[i]) == 0);
+    tap_key(VK_F6);
+    CHECK(fires("camera.free.toggle") == 1);
+    /* F9 is the mouse's, not an action's. */
+    tap_key(VK_F9);
+    for (int i = 0; i < 3; i++)
+        CHECK(fires(pr[i]) == 0);
+    CHECK(enhance_actions_padrec_request() == 0);
+    enhance_actions_set_menu_hook(NULL);
+    xbox_mod_shutdown();
+    remove("config/config.toml");
+}
+
+/* ---- the toolkit's default sources: every game's menu and strip -------- */
+
+/* The defaults are the one setup every game ships, with no
+ * [input.actions] in any file. Back+L3 is a guest chord, so a lone Back or
+ * L3 is still the game's. With the menu off (the goldens' RECOMP_MENU=0)
+ * the pair is the game's too, but only while nothing else arms the hook:
+ * the stats strip on or a mod's key arms it, and then the pair is masked
+ * and toasts "Menu is off". */
+static void test_default_sources(void)
+{
+    static const char *const menu[] = { "F10", "guide+a", "paddle1", "back+left_thumb@400" };
+    const uint16_t pair = XBOX_GAMEPAD_BACK | XBOX_GAMEPAD_LEFT_THUMB;
+    char l[ENHANCE_ACTION_BINDS][ENHANCE_ACTION_TEXT];
+    XBOX_INPUT_STATE st;
+    const char *out;
+    int n;
+
+    out = start(NULL);
+    CHECK(strstr(out, "[ENHANCE] actions hook=off\n") != NULL);
+    hold_btn(pair, 1);
+    poll0();
+    advance(500);
+    st = poll0();
+    CHECK((st.Gamepad.wButtons & pair) == pair);
+    CHECK(menu_fires() == 0);
+    hold_btn(pair, 0);
+    poll0();
+    advance(16);
+
+    out = start(ARMED);
+    CHECK(strstr(out, "refused") == NULL);
+    CHECK(strstr(out, "inactive") == NULL);
+    n = enhance_action_bindings(enhance_action_find("menu.open"), l, ENHANCE_ACTION_BINDS);
+    CHECK(n == 4);
+    for (int i = 0; i < n && i < 4; i++)
+        CHECK(!strcmp(l[i], menu[i]));
+    n = enhance_action_bindings(enhance_action_find("overlay.stats"), l, ENHANCE_ACTION_BINDS);
+    CHECK(n == 1 && !strcmp(l[0], "F3"));
+
+    /* A lone Back, then a lone L3, held past the hold: the game's. */
+    hold_btn(XBOX_GAMEPAD_BACK, 1);
+    poll0();
+    advance(500);
+    st = poll0();
+    CHECK(st.Gamepad.wButtons & XBOX_GAMEPAD_BACK);
+    hold_btn(XBOX_GAMEPAD_BACK, 0);
+    poll0();
+    advance(16);
+    hold_btn(XBOX_GAMEPAD_LEFT_THUMB, 1);
+    poll0();
+    advance(500);
+    st = poll0();
+    CHECK(st.Gamepad.wButtons & XBOX_GAMEPAD_LEFT_THUMB);
+    hold_btn(XBOX_GAMEPAD_LEFT_THUMB, 0);
+    poll0();
+    advance(16);
+    CHECK(menu_fires() == 0);
+
+    /* The pair held 0.4 s: one fire, and the game never sees it. */
+    capture_begin();
+    hold_btn(pair, 1);
+    st = poll0();
+    CHECK(!(st.Gamepad.wButtons & pair));
+    advance(400);
+    st = poll0();
+    out = capture_end();
+    CHECK(!(st.Gamepad.wButtons & pair));
+    CHECK(menu_fires() == 1);
+    CHECK(strstr(out, "[ACTION] menu.open via back+left_thumb@400\n") != NULL);
+    hold_btn(pair, 0);
+    poll0();
+    advance(16);
+
+    /* F3 shows the strip and hides it again. */
+    s_ovl_stats = 0;
+    tap_key(VK_F3);
+    CHECK(s_ovl_stats == 1);
+    tap_key(VK_F3);
+    CHECK(s_ovl_stats == 0);
+}
 
 int main(void)
 {
@@ -2415,6 +2799,7 @@ int main(void)
     test_stats_toggle();
     test_tick();
     test_tick_race();
+    test_tick_before_poll();
     test_mod_api();
     test_seam();
     test_host_space();
@@ -2429,10 +2814,14 @@ int main(void)
     test_tick_rules();
     test_quiet();
     test_dormant();
+    test_pad_fireable_owner();
 #ifndef _WIN32
     test_live_arm();
 #endif
+    test_padrec_defaults();
+    test_default_sources();
     test_record();
+    test_record_watch();
     test_record_chord();
     test_record_mouse();
     test_record_from_host();

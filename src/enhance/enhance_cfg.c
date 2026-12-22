@@ -78,6 +78,10 @@ static void bind_builtins(void)
     enhance_cfg_bind_env("render.scale", RENV_RENDER_SCALE);
     enhance_cfg_bind_env("render.aniso", RENV_RENDER_ANISO);
     enhance_cfg_bind_env("render.snap_2d", RENV_RENDER_SNAP_2D);
+    enhance_cfg_bind_env("render.ao", RENV_RENDER_AO);
+    enhance_cfg_bind_env("render.ao_strength", RENV_RENDER_AO_STRENGTH);
+    enhance_cfg_bind_env("render.ao_radius", RENV_RENDER_AO_RADIUS);
+    enhance_cfg_bind_env("render.ao_suited", RENV_RENDER_AO_SUITED);
     enhance_cfg_bind_env("display.aspect", RENV_DISPLAY_ASPECT);
     enhance_cfg_bind_env("display.movie", RENV_DISPLAY_MOVIE);
     enhance_cfg_bind_env("display.hud_aspect", RENV_DISPLAY_HUD_ASPECT);
@@ -86,20 +90,45 @@ static void bind_builtins(void)
     enhance_cfg_bind_env("present.filter", RENV_PRESENT_FILTER);
     enhance_cfg_bind_env("present.fullscreen", RENV_PRESENT_FULLSCREEN);
     enhance_cfg_bind_env("present.pacing", RENV_PRESENT_PACING);
+    enhance_cfg_bind_env("present.vsync", RENV_PRESENT_VSYNC);
     enhance_cfg_bind_env("present.surface", RENV_PRESENT_SURFACE);
     enhance_cfg_bind_env("present.shader", RENV_PRESENT_SHADER);
     enhance_cfg_bind_env("present.shader_lib", RENV_PRESENT_SHADER_LIB);
     enhance_cfg_bind_env("present.profile", RENV_PRESENT_PROFILE);
     enhance_cfg_bind_env("textures.pack", RENV_TEXTURES_PACK);
+    enhance_cfg_bind_env("textures.edits", RENV_TEXTURES_EDITS);
+    enhance_cfg_bind_env("textures.stock", RENV_TEXTURES_STOCK);
+    enhance_cfg_bind_env("textures.glyphs", RENV_TEXTURES_GLYPHS);
+    enhance_cfg_bind_env("textures.art", RENV_TEXTURES_ART);
     enhance_cfg_bind_env("textures.font", RENV_TEXTURES_FONT);
     enhance_cfg_bind_env("textures.text", RENV_TEXTURES_TEXT);
     enhance_cfg_bind_env("textures.world", RENV_TEXTURES_WORLD);
+    enhance_cfg_bind_env("textures.detile", RENV_TEXTURES_DETILE);
     enhance_cfg_bind_env("input.pad_square_left", RENV_INPUT_PAD_SQUARE_LEFT);
     enhance_cfg_bind_env("input.pad_square_right", RENV_INPUT_PAD_SQUARE_RIGHT);
+    enhance_cfg_bind_env("input.joysticks", RENV_INPUT_JOYSTICKS);
+    enhance_cfg_bind_env("audio.volume", RENV_AUDIO_VOLUME);
     enhance_cfg_bind_env("overlay.stats", RENV_OVERLAY_STATS);
     enhance_cfg_bind_env("overlay.ui_scale", RENV_OVERLAY_UI_SCALE);
     enhance_cfg_bind_env("overlay.ui_fit", RENV_OVERLAY_UI_FIT);
+    enhance_cfg_bind_env("overlay.menu_size", RENV_OVERLAY_MENU_SIZE);
+    enhance_cfg_bind_env("overlay.menu_hints", RENV_OVERLAY_MENU_HINTS);
+    enhance_cfg_bind_env("overlay.theme", RENV_OVERLAY_THEME);
+    enhance_cfg_bind_env("overlay.accent", RENV_OVERLAY_ACCENT);
     enhance_cfg_bind_env("menu.enabled", RENV_MENU);
+    enhance_cfg_bind_env("padrec.clock", RENV_PADREC_CLOCK);
+    enhance_cfg_bind_env("padrec.start", RENV_PADREC_START);
+    enhance_cfg_bind_env("overlay.padrec_hud", RENV_OVERLAY_PADREC_HUD);
+    enhance_cfg_bind_env("touch.controls", RENV_TOUCH_CONTROLS);
+    enhance_cfg_bind_env("touch.opacity", RENV_TOUCH_OPACITY);
+    enhance_cfg_bind_env("touch.scale", RENV_TOUCH_SCALE);
+    enhance_cfg_bind_env("tilt.axis", RENV_TILT_AXIS);
+    enhance_cfg_bind_env("tilt.enabled", RENV_TILT);
+    enhance_cfg_bind_env("tilt.range", RENV_TILT_RANGE);
+    enhance_cfg_bind_env("tilt.dead_zone", RENV_TILT_DEAD_ZONE);
+    enhance_cfg_bind_env("tilt.smoothing", RENV_TILT_SMOOTHING);
+    enhance_cfg_bind_env("tilt.invert", RENV_TILT_INVERT);
+    enhance_cfg_bind_env("prelaunch.show", RENV_PRELAUNCH);
 #endif
 }
 

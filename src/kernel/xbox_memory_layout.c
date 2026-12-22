@@ -29,6 +29,8 @@
 #include "guest_vmem.h"
 #include "xbe_sections.h"
 #include "platform/host_time.h"
+#include "platform/recomp_fatal.h"   /* the watchdog runs the last words */
+#include "platform/recomp_stdio.h"   /* the watchdog's bounded flush */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,11 +144,16 @@ static void *g_mirror_views[XBOX_NUM_MIRRORS] = {0};
  * question. */
 static void *g_span_base = NULL;
 static size_t g_span_size = 0;
-/* POSIX, with RECOMP_EXT_VMA and always on Linux: the span holds the whole
- * 4 GB guest window, and every fixed-address window is carved out of it
+/* POSIX: always on Linux and Darwin, elsewhere with RECOMP_EXT_VMA, the span
+ * holds the whole 4 GB guest window, and every fixed-address window is carved out of it
  * (layout_map_view, layout_commit_at). See the span reservation in
  * xbox_MemoryLayoutInit. */
 static int g_span_whole_window = 0;
+/* The window xbox_MemoryReserveWindowEarly held before layout init, waiting
+ * to be adopted as the span. NULL once adopted or when nothing reserved it. */
+static void *g_early_window = NULL;
+/* POSIX: what the span reservation turned out to be, for the method line. */
+static const char *g_span_method = "none (fixed base list, nothing held)";
 
 /* POSIX: whether [addr, addr + size) lies inside our span reservation. Only
  * there is releasing a range safe: outside it the addresses belong to someone
@@ -160,9 +167,11 @@ static int span_holds(void *addr, size_t size)
 /* POSIX: hand back the part of our span reservation a fixed-address window is
  * about to take. Only when the span holds the whole window; the stock span
  * covers RAM and the mirrors alone, whose loop frees its own slices. Not
- * atomic: the slice is unmapped, then mapped again with MAP_FIXED_NOREPLACE,
- * and another thread's mmap could land in between. The window's map then fails
- * and says so, as it did before the span held it. */
+ * atomic: the slice is unmapped, then mapped again with MAP_FIXED_NOREPLACE
+ * (or Mach's VM_FLAGS_FIXED), and another thread's mmap could land in
+ * between. The window's map then fails and says so, as it did before the span
+ * held it. Linux and Android no longer come here for a slice of the span:
+ * layout_map_view and layout_commit_at replace it in one MAP_FIXED step. */
 static void span_release_for(void *addr, size_t size)
 {
 #if !defined(_WIN32)
@@ -353,6 +362,12 @@ static void *layout_map_view(HANDLE mapping, size_t size, void *addr)
                                 MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
                                 NULL, 0);
     }
+#elif !defined(__APPLE__)
+    /* Linux and Android: replace our own reservation in one mmap. Released
+     * first, the slice was a hole another thread's mmap could take (the
+     * phone lost one or two RAM mirrors that way on most inits). */
+    if (g_span_whole_window && span_holds(addr, size))
+        return w32_map_view_over(mapping, size, addr);
 #endif
     span_release_for(addr, size);
     return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size, addr);
@@ -373,6 +388,9 @@ static void *layout_commit_at(void *addr, size_t size)
             return NULL;
         return VirtualAlloc(addr, size, MEM_COMMIT, PAGE_READWRITE);
     }
+#elif !defined(__APPLE__)
+    if (g_span_whole_window && span_holds(addr, size))
+        return w32_alloc_over(addr, size, PAGE_READWRITE);
 #endif
     span_release_for(addr, size);
     return VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -1400,7 +1418,7 @@ static int s_pb_exec = 0;
 extern uint32_t nv2a_pb_exec_semaphore_releases(void);
 extern uint32_t nv2a_pb_scan_catchups(void);
 extern uint32_t nv2a_pb_exec_semaphore_last_va(void);
-extern uint32_t nv2a_pb_exec_semaphore_last_value(void);
+extern uint32_t nv2a_pb_exec_semaphore_written_value(void);
 
 /* Mirror "submitted" into "completed" -- now only the fallback.
  *
@@ -1553,7 +1571,9 @@ static int fence_completed(uint32_t *out)
                             " 0x400B10 follows the executor's semaphore releases\n");
             fflush(stderr);
         }
-        *out = nv2a_pb_exec_semaphore_last_value();
+        /* What is in memory: a release occ_sema_defer still queues has not
+         * completed, so the register must not say it has. */
+        *out = nv2a_pb_exec_semaphore_written_value();
         return 1;
     }
     return 0;
@@ -1819,6 +1839,15 @@ uint64_t nv2a_pb_now_ns(void);
 
 #define KICK_NAP_SPIN_BUDGET_NS 2000000ull
 
+/* RECOMP_DEBUG=kick_nap=spindelay[:US]: the naps spin for US
+ * (default 500) after the walker's last work -- a walk, or a kick it acked
+ * -- and sleep beyond. A flip hold is not work, so a held wait sleeps. 0
+ * when the mode is not on. */
+static uint64_t g_kick_spin_ns;
+/* The tick walked a new segment: the ack loop's next pass dates its last
+ * work from there. Ack thread only. */
+static int g_kick_walked;
+
 /* The event wait (nv2a_kick_wake.h). After an ack the guest stores PUT a
  * few instructions on, or after its wake from a sleeping spin (tens of us
  * under Wine): the watch spins this long for it before the walker sleeps. */
@@ -1930,8 +1959,9 @@ static void kick_cleared(uint64_t now)
 }
 
 /*
- * RECOMP_DEBUG=run_ahead: the walker no longer holds the title to the
- * segment it is executing.
+ * RECOMP_DEBUG=run_ahead (on, depth 64, unless =0, a game default of 0
+ * or the deterministic mode): the walker no longer holds the
+ * title to the segment it is executing.
  *
  * The flush ack above is what serialises the frame: the title waits at each
  * KickOff until the walker has finished the segment before it, so a frame
@@ -1945,7 +1975,7 @@ static void kick_cleared(uint64_t now)
  *     method header) GET says how far it has got, so the title's ring and
  *     fence waits see the walk's progress rather than its end;
  *   - at the same checkpoint the flush is acked when the title is waiting
- *     to submit another segment and fewer than N (run_ahead=N, default 1)
+ *     to submit another segment and fewer than N (run_ahead=N, default 64)
  *     are already submitted past this walk (nv2a_run_ahead_may_ack), so the
  *     title fills them while the walker draws this one, and never past a
  *     held flip;
@@ -1956,6 +1986,11 @@ static void kick_cleared(uint64_t now)
  *     GR_NOTIFY_STALL_NS; one that finds another still pending is queued
  *     behind it, and the ack thread watches a pending one to its end.
  * Off, nothing here runs and the walk acks only when caught up.
+ *
+ * The lockstep was the default before run-ahead. In BLiNX 1's stage 1-3 on
+ * the Deck it cost the title 24 ms of every 36-38 ms frame in the KickOff
+ * spin while the walker sat idle 6-8 ms of it; at depth 64 the spin is
+ * 3 ms and the stage holds 30 fps on the walker alone.
  */
 static int g_run_ahead;                       /* RECOMP_DEBUG=run_ahead */
 static uint32_t g_gr_notify_mask = NV2A_GR_NOTIFY_DEFAULT_MASK;
@@ -1968,8 +2003,8 @@ static Nv2aGrState g_gr;
 /* Trace counters: the walker's thread adds, the report reads and resets. */
 static struct {
     long checkpoints, early_acks, notifies, serviced, timeouts, relatched,
-         late;
-    uint64_t stall_ns;
+         late, deferred;
+    uint64_t stall_ns, held_words;
 } g_ra;
 #define RA_ADD(f, n) __atomic_fetch_add(&g_ra.f, (n), __ATOMIC_RELAXED)
 #define RA_TAKE(f) __atomic_exchange_n(&g_ra.f, 0, __ATOMIC_RELAXED)
@@ -1984,6 +2019,20 @@ static struct {
 #define GR_WATCH_NS 200000ull
 
 int xbox_Nv2aRunAheadOn(void) { return g_run_ahead; }
+
+/* InsertCallback's methods delivered (RECOMP_DEBUG=gr_callbacks or the
+ * game's default); the ack thread's watch and the report run for them with
+ * the run-ahead off. */
+static int g_gr_callbacks;
+
+/* The executor's clear-value methods, kept where PGRAPH keeps them: D3D's
+ * InsertCallback passes the callback and its context through them and the
+ * handler of software method 6/7 reads them back (nv2a_gr_notify.h). */
+void xbox_Nv2aGrMirrorClear(int zstencil, uint32_t value)
+{
+    if (g_nv2a_memory)
+        nv2a_gr_mirror_clear(&g_gr, g_nv2a_memory, zstencil, value);
+}
 
 int xbox_Nv2aGrPending(void)
 {
@@ -2064,7 +2113,9 @@ static int gr_raise_due(void)
  * gave up, a late DPC looped for good). */
 static void gr_ack_tick(void)
 {
-    if (!g_run_ahead || !g_nv2a_memory)
+    /* Also with the run-ahead off when callbacks are delivered: one is
+     * raised at any pacing, and its handler is watched the same way. */
+    if (!g_nv2a_memory || (!g_run_ahead && !g_gr_callbacks))
         return;
     if (xbox_Nv2aGrPending()) {
         uint64_t t0 = nv2a_pb_now_ns();
@@ -2093,13 +2144,42 @@ static void run_ahead_checkpoint(uint32_t va)
 {
     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
     volatile uint32_t *kr = (volatile uint32_t *)((char *)regs + NV2A_KICK_REG);
+    extern int nv2a_pb_exec_checkpoint_try(int notify_due);
     extern void nv2a_pb_exec_checkpoint(void);
+    extern uint32_t nv2a_pb_exec_report_owed_va(void);
     extern int nv2a_pb_exec_flip_held(void);
 
     RA_ADD(checkpoints, 1);
     /* The walk's reports first, as at its end: the title may read them
-     * once GET passes them. */
-    nv2a_pb_exec_checkpoint();
+     * once GET passes them. One still on the GPU under occ_ckpt_defer
+     * (nv2a_ckpt_defers): GET goes up to the oldest owed report and no
+     * further, and the ack waits for a later checkpoint, the notify raise,
+     * a semaphore release, the walk end or the flip to settle it. GET
+     * keeps moving so the title's MakeSpace never waits on a walk that has
+     * long passed its space (the KickOff lockstep run-ahead removed); the
+     * held words say what the hold costs. */
+    if (!nv2a_pb_exec_checkpoint_try(nv2a_gr_due(&g_gr))) {
+        volatile uint32_t *get =
+            (volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET);
+        uint32_t owed = nv2a_pb_exec_report_owed_va() & 0x0FFFFFFFu;
+        uint32_t at = va & 0x0FFFFFFFu;
+        uint32_t held = nv2a_ckpt_held_get(owed, at, *get);
+
+        RA_ADD(deferred, 1);
+        if (held) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            *get = held;
+        }
+        if (owed && owed <= at)
+            RA_ADD(held_words, (at - owed) / 4u);
+        xbox_Nv2aPgraphFenceTick();
+        (void)gr_poll_watch();
+        /* A notify that came due meanwhile: settle as the stock checkpoint
+         * does and go on in its order, GET first, then the raise. */
+        if (!nv2a_gr_due(&g_gr))
+            return;
+        nv2a_pb_exec_checkpoint();
+    }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_GET) = va & 0x0FFFFFFFu;
     xbox_Nv2aPgraphFenceTick();
@@ -2137,13 +2217,20 @@ int xbox_Nv2aGrNotify(uint32_t subch, uint32_t param)
 {
     extern void xbox_Nv2aGrRequest(void);
     extern void nv2a_pb_exec_checkpoint(void);
+    extern void nv2a_pb_exec_sema_settle(void);
     uint64_t t0;
     int r;
 
-    if (!g_run_ahead || !g_nv2a_memory
-        || !nv2a_gr_notify_wanted(param, g_gr_notify_mask))
+    if (!g_nv2a_memory || !nv2a_gr_notify_wanted(param, g_gr_notify_mask))
+        return 0;
+    /* BlockOnTime's event (5) matters only to a walker running ahead; a
+     * callback (6, 7) is the title's to wait on at either pacing. */
+    if (!g_run_ahead && !nv2a_gr_notify_is_callback(param))
         return 0;
     t0 = nv2a_pb_now_ns();
+    /* Releases queued behind a report (occ_sema_defer) reach memory before
+     * the walk waits on the title's handler below. */
+    nv2a_pb_exec_sema_settle();
     /* One trap at a time, as on the console: PFIFO stops at the first. A
      * walk that gave up on the last one waits for it here first, and past
      * that queues this one behind it: each far-path BlockOnTime waits on
@@ -2196,16 +2283,31 @@ int xbox_Nv2aGrNotify(uint32_t subch, uint32_t param)
 static void run_ahead_init(void)
 {
     const char *e = recomp_env(RENV_RUN_AHEAD);
+    uint32_t depth;
 
-    /* =N: up to N segments past the walk; any other value but 0 (=1,
-     * =on) one. */
-    g_run_ahead = e && *e && strcmp(e, "0") != 0;
-    if (!g_run_ahead)
-        return;
-    {
-        unsigned long n = strtoul(e, NULL, 10);
-        g_run_ahead_depth = n > 1 ? (n > 1024 ? 1024u : (uint32_t)n) : 1u;
+    /* On by default, off in the deterministic mode unless asked;
+     * =0 off, =N up to N segments past the walk (nv2a_run_ahead_depth). The
+     * deterministic key, not xbox_GuestDetOn: the mode is decided at the
+     * first guest join, after this. */
+    depth = nv2a_run_ahead_depth(e, recomp_env_on(RENV_DETERMINISTIC));
+    g_run_ahead = depth != 0;
+    /* InsertCallback's methods, delivered whatever the pacing once a game
+     * or an A/B asks (RECOMP_DEBUG=gr_callbacks; off by default,
+     * nv2a_gr_callbacks_on). */
+    g_gr_callbacks = nv2a_gr_callbacks_on(recomp_env(RENV_GR_CALLBACKS));
+    if (g_gr_callbacks) {
+        g_gr_notify_mask |= NV2A_GR_NOTIFY_CALLBACK_MASK;
+        fprintf(stderr, "  [NV2A] gr_callbacks: D3D's InsertCallback methods"
+                " (6, 7) delivered as the PGRAPH notify%s\n",
+                g_run_ahead ? "" : " with the run-ahead off");
     }
+    if (!g_run_ahead) {
+        if (e && *e)
+            fprintf(stderr, "  [NV2A] run ahead: off (run_ahead=%s, RECOMP_DEBUG or the game default);"
+                    " the walk acks the KickOff flush only when caught up\n", e);
+        return;
+    }
+    g_run_ahead_depth = depth;
     {
         extern void nv2a_pb_scan_set_checkpoint(void (*fn)(uint32_t));
         nv2a_pb_scan_set_checkpoint(run_ahead_checkpoint);
@@ -2220,20 +2322,21 @@ static void run_ahead_report(void)
     extern void xbox_Nv2aGrDeliveryStats(long *delivered, long *claimed);
     long delivered, claimed;
 
-    if (!g_run_ahead)
+    if (!g_run_ahead && !g_gr_callbacks)
         return;
     xbox_Nv2aGrDeliveryStats(&delivered, &claimed);
     fprintf(stderr, "[PACING]   run ahead: checkpoints %ld early_acks %ld"
             " notifies %ld delivered %ld claimed %ld serviced %ld (late %ld)"
             " timeouts %ld queued %ld dropped %ld relatched %ld stall_ms %.1f"
-            " pending %d\n",
+            " pending %d deferred %ld held_kwords %.1f\n",
             RA_TAKE(checkpoints), RA_TAKE(early_acks), RA_TAKE(notifies),
             delivered, claimed, RA_TAKE(serviced), RA_TAKE(late),
             RA_TAKE(timeouts),
             __atomic_exchange_n(&g_gr.queued, 0, __ATOMIC_RELAXED),
             __atomic_exchange_n(&g_gr.dropped, 0, __ATOMIC_RELAXED),
             RA_TAKE(relatched), RA_TAKE(stall_ns) / 1e6,
-            xbox_Nv2aGrPending());
+            xbox_Nv2aGrPending(), RA_TAKE(deferred),
+            RA_TAKE(held_words) / 1e3);
 }
 
 uint32_t xbox_Nv2aKickStats(uint64_t *wait_ns)
@@ -2256,8 +2359,11 @@ static DWORD WINAPI nv2a_kick_thread(LPVOID param)
                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
             last_kick = now;
         }
-        /* Fine-grained while the title is kicking, 1 ms when it is not. */
-        kick_nap_us(now - last_kick < 200000000ull ? 50 : 1000, 0);
+        /* Fine-grained while the title is kicking, 1 ms when it is not.
+         * Never a spin: this observer runs for the flip log only, and an A/B
+         * nap mode is meant for the walker. */
+        xbox_HostNapColdNs((now - last_kick < 200000000ull ? 50u : 1000u)
+                           * 1000ull);
     }
     return 0;
 }
@@ -2292,20 +2398,24 @@ static void kick_nap_init(void)
     const char *e = recomp_env(RENV_FAST_KICK);
     const char *n = recomp_env(RENV_KICK_NAP);
     XboxNapMode asked = XBOX_NAP_AUTO;
+    unsigned spin_us;
+    int ok;
     char nap[160];
 
     g_kick_fast = !(e && *e == '0');
-    if (n && !strcmp(n, "hybrid"))
-        asked = XBOX_NAP_HYBRID;
-    else if (n && !strcmp(n, "timer"))
-        asked = XBOX_NAP_TIMER;
-    else if (n && !strcmp(n, "delay"))
-        asked = XBOX_NAP_DELAY;
-    else if (n && !strcmp(n, "spin"))
-        asked = XBOX_NAP_SPIN;
-    else if (n && *n)
-        fprintf(stderr, "  NV2A KickOff flush: kick_nap=%s unknown"
-                " (hybrid | timer | delay | spin); the host default\n", n);
+    ok = xbox_HostNapModeParse(n, &asked, &spin_us);
+    if (ok < 0)
+        fprintf(stderr, "  NV2A KickOff flush: kick_nap=%s: the spin is"
+                " 1-1000000 us; using %u us\n", n, spin_us);
+    else if (!ok) {
+        asked = XBOX_NAP_AUTO;
+        if (n && *n)
+            fprintf(stderr, "  NV2A KickOff flush: kick_nap=%s unknown"
+                    " (hybrid | timer | delay | spin | yield | spindelay[:US]);"
+                    " the host default\n", n);
+    }
+    if (asked == XBOX_NAP_SPINDELAY)
+        g_kick_spin_ns = (uint64_t)spin_us * 1000u;
     xbox_HostNapModeSet(asked);
 
     if (xbox_HostNapMode() == XBOX_NAP_HYBRID) {
@@ -2323,9 +2433,19 @@ static void kick_nap_init(void)
     } else {
         unsigned p50 = kick_nap_p50_us(0);
         const char *name;
+        char sd[64];
         switch (xbox_HostNapMode()) {
         case XBOX_NAP_SPIN:
             name = "spin";
+            break;
+        case XBOX_NAP_YIELD:
+            name = "yield";
+            break;
+        case XBOX_NAP_SPINDELAY:
+            /* p50 below is the cold nap, the delay. */
+            snprintf(sd, sizeof sd, "spindelay (spin %u us after work, then"
+                     " delay)", (unsigned)(g_kick_spin_ns / 1000u));
+            name = sd;
             break;
 #ifdef _WIN32
         case XBOX_NAP_TIMER:
@@ -2506,8 +2626,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             if (!flip_held
                     && (put != g_scanned_put
                         || (!det && (now_ms - last_put_ms) > 2000))) {
-                if (put != g_scanned_put)
+                if (put != g_scanned_put) {
                     det_worked = 1;
+                    g_kick_walked = 1;
+                }
                 /* Survey the segment the title just submitted, once. */
                 {
                     extern void nv2a_pb_scan(uint32_t, uint32_t);
@@ -2603,9 +2725,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                  * with the completed fence, so two hosts' logs can be lined up
                  * by time and by GPU progress (Proton's fence was seen
                  * advancing ~100x slower than macOS's). */
-                /* One write for the whole line: stderr is unbuffered, so
-                 * four calls were four writes, each of which another
-                 * thread's line could land between. */
+                /* One write for the whole line: on an unbuffered stderr
+                 * (a console, POSIX) four calls were four writes, each of
+                 * which another thread's line could land between. */
                 if (s_nv2a_trace) {
                     uint32_t g = *(volatile uint32_t *)
                                  ((char *)regs + NV2A_USER_DMA_GET);
@@ -2659,8 +2781,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * held a whole core (99% in top on both). A 1 ms tick bounds how
          * long a guest poller waits for an ack. On macOS it also doubled the
          * executor's flip rate (20 -> 41 per s, RECOMP_PB_EXEC=1), with the
-         * thread at ~14%. A native Windows host needs timeBeginPeriod(1)
-         * for this, as the kernel timer's Sleep(10) already does. */
+         * thread at ~14%. A native Windows host needs the 1 ms timer
+         * period for this, which xbox_kernel_init asks for
+         * (xbox_HostTimerResolutionInit). */
         if (det) {
             xbox_GuestDetDeviceDone(XBOX_DET_DEV_NV2A, det_worked);
             continue;
@@ -2675,8 +2798,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * rest of the tick keeps its ~1 ms rate or slower. Idle for 200 ms,
          * it is a plain Sleep(1) again. */
         {
-            static uint64_t last_active;
+            static uint64_t last_active, last_work;
             uint64_t t0 = nv2a_pb_now_ns(), now = t0;
+            if (g_kick_walked) {        /* the tick just walked */
+                last_work = t0;
+                g_kick_walked = 0;
+            }
             volatile uint32_t *kr =
                 (volatile uint32_t *)((char *)regs + NV2A_KICK_REG);
             for (;;) {
@@ -2707,6 +2834,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     *kr &= ~NV2A_KICK_BIT;
                     kick_cleared(now);
                     last_active = now;
+                    last_work = now;
                     acked = 1;
                 }
                 if (now - t0 >= 1000000ull)
@@ -2750,7 +2878,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     Sleep(1);
                     break;
                 }
-                kick_nap_us(50, now - last_active < KICK_NAP_SPIN_BUDGET_NS);
+                kick_nap_us(50, g_kick_spin_ns
+                                ? now - last_work < g_kick_spin_ns
+                                : now - last_active < KICK_NAP_SPIN_BUDGET_NS);
                 now = nv2a_pb_now_ns();
             }
         }
@@ -3627,6 +3757,14 @@ static int watch_arm(uint32_t va)
 #endif
 }
 
+int xbox_PeekRead32(uint32_t va, uint32_t *out)
+{
+    if (!peek_readable(va))
+        return 0;
+    *out = *(const volatile uint32_t *)((const uint8_t *)g_memory_offset + va);
+    return 1;
+}
+
 /* Print the RECOMP_PEEK globals. Shared, because the two moments worth
  * sampling are a hang and an early exit, and only the first had it: a title
  * whose main() returns during init never reaches the watchdog, so the one
@@ -3769,8 +3907,14 @@ static DWORD WINAPI xbox_watchdog_thread(LPVOID unused)
         if (hi + lo)
             fprintf(stderr, "  [FILE] missing at watchdog: %u high, %u low\n",
                     (unsigned)hi, (unsigned)lo);
-        fflush(stderr);
+        /* What the buffered streams hold (recomp_stdio.h), stdout then
+         * stderr, written by the backstop thread and waited on a bounded
+         * time: the wedged thread may hold a stream's lock, and _exit must
+         * still come. */
+        recomp_stdio_flush_from_backstop(250);
     }
+    /* And the debug writers' last words (the store trace's rings). */
+    recomp_fatal_run_on_death();
     _exit(3);
     return 0;
 }
@@ -3826,6 +3970,36 @@ volatile uint64_t g_icall_count = 0;
 
 static void xbox_heap_reset_base(void);
 
+BOOL xbox_MemoryReserveWindowEarly(void)
+{
+#if defined(_WIN32)
+    return FALSE;
+#else
+    if (g_early_window || g_span_base)
+        return TRUE;
+    /* The same reservation layout init makes for itself, only sooner. */
+    g_early_window = VirtualAlloc(NULL, (size_t)1 << 32, MEM_RESERVE,
+                                  PAGE_NOACCESS);
+    if (!g_early_window) {
+        fprintf(stderr, "xbox_MemoryReserveWindowEarly: could not reserve the"
+                " 4096 MB guest window\n");
+        return FALSE;
+    }
+    fprintf(stderr, "xbox_MemoryReserveWindowEarly: 4096 MB guest window held"
+            " at %p\n", g_early_window);
+    return TRUE;
+#endif
+}
+
+int xbox_MemoryPageSizeOk(long page_size, int android)
+{
+    /* The mirrors, the traps and the guest's own page protections are laid
+     * out in 4 KB host pages. Android 15 devices may run 16 KB pages; the
+     * other hosts (Apple silicon's 16 KB included) carve their views at
+     * 64 KB boundaries already and are not refused here. */
+    return !android || page_size == 4096;
+}
+
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
     g_force_return = recomp_env(RENV_FORCE_RETURN) != NULL;
@@ -3836,6 +4010,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         fprintf(stderr, "xbox_MemoryLayoutInit: already initialized\n");
         return FALSE;
     }
+#if defined(__ANDROID__)
+    if (!xbox_MemoryPageSizeOk(sysconf(_SC_PAGESIZE), 1)) {
+        fprintf(stderr, "xbox_MemoryLayoutInit: this device runs %ld KB memory pages;"
+                " the guest layout needs 4 KB pages (16 KB-page devices are not"
+                " supported yet)\n", sysconf(_SC_PAGESIZE) / 1024);
+        return FALSE;
+    }
+#endif
 
     /*
      * Calculate the full range we need to map.
@@ -3960,9 +4142,14 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          * Linux always holds the whole window. Its top-down placement puts a
          * fresh 2 GB span directly under other mappings, so the contiguous
          * window right above it (guest 0x80000000) failed with EEXIST and the
-         * first touch of the kernel page faulted. The Mac places bottom-up and
-         * keeps the stock span. */
-#if defined(__linux__)
+         * first touch of the kernel page faulted.
+         *
+         * Darwin holds it too. Claiming each window at base + VA without
+         * holding the range first works only while nothing sits there: Mac
+         * Catalyst lost that race in one of two ipados-spike runs, and on iOS
+         * UIKit, Metal and SDL map memory before the title gets here. One
+         * shape on both also means Mac runs test the layout an iPad runs. */
+#if defined(__linux__) || defined(__APPLE__)
         const int whole_window = 1;
 #else
         const int whole_window = ext_vma_span(g_span_size) != 0;
@@ -3971,20 +4158,52 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
             g_span_size = (size_t)1 << 32;
             g_span_whole_window = 1;
         }
-        g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE, PAGE_NOACCESS);
+        if (whole_window && g_early_window) {
+            /* The host held the window before its frameworks started; a
+             * second 4 GB reservation now could find no gap left. */
+            g_span_base = g_early_window;
+            g_early_window = NULL;
+            g_span_method = "early window adopted";
+        } else {
+            /* A host without the whole window cannot use an early one: give
+             * it back rather than hold 4 GB beside the span. */
+            if (g_early_window) {
+                VirtualFree(g_early_window, (size_t)1 << 32, MEM_RELEASE);
+                g_early_window = NULL;
+            }
+            g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE,
+                                       PAGE_NOACCESS);
+            g_span_method = whole_window ? "held window" : "span";
+        }
         if (g_span_base) {
-            VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
-            g_memory_base = MapViewOfFileEx(g_mapping_handle,
-                                            FILE_MAP_ALL_ACCESS, 0, 0,
-                                            g_memory_size, g_span_base);
+#if !defined(__APPLE__)
+            /* Linux and Android: map RAM over the head of our own span in one
+             * MAP_FIXED step, as layout_map_view does for the other windows.
+             * Releasing the slice first left a hole another thread's mmap
+             * could take, and the release of the whole span below would then
+             * have unmapped that thread's mapping. Mapped over, a failure is
+             * a plain mmap error and the span is still all ours to free. */
+            if (g_span_whole_window)
+                g_memory_base = w32_map_view_over(g_mapping_handle,
+                                                  g_memory_size, g_span_base);
+            else
+#endif
+            {
+                VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
+                g_memory_base = MapViewOfFileEx(g_mapping_handle,
+                                                FILE_MAP_ALL_ACCESS, 0, 0,
+                                                g_memory_size, g_span_base);
+            }
             if (!g_memory_base) {
                 VirtualFree(g_span_base, g_span_size, MEM_RELEASE);
                 g_span_base = NULL;
                 g_span_size = 0;
                 g_span_whole_window = 0;
+                g_span_method = "none (fixed base list, nothing held)";
             }
         } else {
             g_span_whole_window = 0;
+            g_span_method = "none (fixed base list, nothing held)";
         }
 #endif
 
@@ -4026,6 +4245,19 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         fprintf(stderr, ", %zu MB held\n", g_win_window_size >> 20);
     else
         fprintf(stderr, "\n");
+#endif
+#if !defined(_WIN32)
+    fprintf(stderr, "xbox_MemoryLayoutInit: guest window reservation: %s,"
+            " base %p, %zu MB held\n", g_span_method, g_memory_base,
+            g_span_base ? g_span_size >> 20 : (size_t)0);
+#endif
+#if !defined(_WIN32)
+    /* The iOS sandbox refuses shm_open, and RAM then lives in a Mach memory
+     * entry; an Android vendor policy may refuse memfd_create, and RAM then
+     * lives in ASharedMemory (win32_compat.c): say which one this run's
+     * views alias. */
+    fprintf(stderr, "xbox_MemoryLayoutInit: RAM backing: %s\n",
+            w32_filemap_backing(g_mapping_handle));
 #endif
 
     /* Guest page zero: no access.
@@ -4121,6 +4353,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         memcpy(XBOX_VA(XBOX_BASE_ADDRESS), xbe, header_size);
         fprintf(stderr, "  XBE header: %u bytes at %p (Xbox VA 0x%08X)\n",
                 header_size, XBOX_VA(XBOX_BASE_ADDRESS), XBOX_BASE_ADDRESS);
+        /* The utility drive's cluster size lives in the init flags; the
+         * file layer reports it for the cache partitions. */
+        if (xbe_size >= 0x128)
+            xbox_file_set_init_flags(*(const DWORD *)(xbe + 0x0124));
     }
 
     /*
@@ -5089,12 +5325,13 @@ void xbox_MemoryLayoutShutdown(void)
         VirtualFree(g_contig_memory, 0, MEM_RELEASE);
         g_contig_memory = NULL;
     }
-#if defined(_WIN32)
+    /* On every host: the POSIX shim backs it with an shm or memfd descriptor
+     * (a Mach memory entry on iOS), and left open each init/shutdown cycle
+     * kept another 64 MB object and descriptor alive. */
     if (g_contig_mapping) {
         CloseHandle(g_contig_mapping);
         g_contig_mapping = NULL;
     }
-#endif
     if (g_mcpx_memory) {
         VirtualFree(g_mcpx_memory, 0, MEM_RELEASE);
         g_mcpx_memory = NULL;
@@ -5121,6 +5358,11 @@ void xbox_MemoryLayoutShutdown(void)
         g_span_base = NULL;
         g_span_size = 0;
         g_span_whole_window = 0;
+    }
+    /* An early window that layout init never adopted (init failed first). */
+    if (g_early_window) {
+        VirtualFree(g_early_window, (size_t)1 << 32, MEM_RELEASE);
+        g_early_window = NULL;
     }
 #if defined(_WIN32)
     /* The rest of the Windows guest window: the leftover placeholders and
@@ -5380,8 +5622,10 @@ static int g_heap_alloc_count = 0;
  * neighbour check. */
 #define XBOX_HEAP_MAX_BLOCKS 65536
 /* req only feeds the exhaustion report: what was asked for, since a reused
- * block can be far larger. */
-static struct { uint32_t addr; uint32_t size; uint32_t req; uint8_t free; }
+ * block can be far larger. `named`: MmGetPhysicalAddress was given an address
+ * inside this live block (xbox_PhysNoteRamName); cleared whenever the block is
+ * handed out or freed. */
+static struct { uint32_t addr; uint32_t size; uint32_t req; uint8_t free; uint8_t named; }
     g_heap_blocks[XBOX_HEAP_MAX_BLOCKS];
 static int g_heap_block_count = 0;
 
@@ -5422,38 +5666,55 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
     }
     g_heap_blocks[at].addr = addr;
     g_heap_blocks[at].size = size;
-    g_heap_blocks[at].free = 1;
+    g_heap_blocks[at].free = 1; g_heap_blocks[at].named = 0;
+    /* The empty slots after a reused one kept addresses from inside the block
+     * that was carved, which can be below `addr` now. Left there they break
+     * the address order heap_block_at searches by: DOAX's replayed movie ring
+     * sat at the front of such a block, lookups in its second half found the
+     * free remainder (not named), and the APU read those pages from the
+     * window instead of the RAM the title wrote. */
+    for (int j = at + 1; j < g_heap_block_count && g_heap_blocks[j].size == 0 &&
+                         g_heap_blocks[j].addr < addr; j++)
+        g_heap_blocks[j].addr = addr;
     return 1;
 }
 
-/* Take exactly `size` bytes, aligned, out of the first free block that has room
- * for them; what is left in front of and behind the piece stays free. Returns 0
- * when no free block fits. Caller holds g_heap_lock. */
+/* Take exactly `size` bytes, aligned, out of free block `i`; what is left in
+ * front of and behind the piece stays free. Returns 0 when the block has no
+ * room for them. Caller holds g_heap_lock. */
+static uint32_t heap_carve_block(int i, uint32_t size, uint32_t alignment)
+{
+    uint32_t a, start, end, front, back;
+    if (!g_heap_blocks[i].free || g_heap_blocks[i].size < size)
+        return 0;
+    a = g_heap_blocks[i].addr;
+    start = (a + alignment - 1) & ~(alignment - 1);
+    end = a + g_heap_blocks[i].size;
+    if (start + size > end || start + size < start)
+        return 0;   /* not enough room once aligned */
+    front = start - a;
+    back = end - (start + size);
+    if (front && !heap_insert_free(i, a, front))
+        return 0;   /* table full: leave this block alone */
+    if (front)
+        i++;        /* the taken piece moved up one slot */
+    g_heap_blocks[i].addr = start;
+    g_heap_blocks[i].size = size;
+    g_heap_blocks[i].req = size;
+    g_heap_blocks[i].free = 0; g_heap_blocks[i].named = 0;
+    if (back && !heap_insert_free(i + 1, start + size, back))
+        g_heap_blocks[i].size += back;   /* table full: keep it attached */
+    memset((void *)((uintptr_t)start + g_memory_offset), 0, size);
+    return start;
+}
+
+/* The same, out of the first free block that has room. */
 static uint32_t heap_carve_free(uint32_t size, uint32_t alignment)
 {
     for (int i = 0; i < g_heap_block_count; i++) {
-        uint32_t a, start, end, front, back;
-        if (!g_heap_blocks[i].free || g_heap_blocks[i].size < size)
-            continue;
-        a = g_heap_blocks[i].addr;
-        start = (a + alignment - 1) & ~(alignment - 1);
-        end = a + g_heap_blocks[i].size;
-        if (start + size > end || start + size < start)
-            continue;   /* not enough room once aligned */
-        front = start - a;
-        back = end - (start + size);
-        if (front && !heap_insert_free(i, a, front))
-            continue;   /* table full: leave this block alone */
-        if (front)
-            i++;        /* the taken piece moved up one slot */
-        g_heap_blocks[i].addr = start;
-        g_heap_blocks[i].size = size;
-        g_heap_blocks[i].req = size;
-        g_heap_blocks[i].free = 0;
-        if (back && !heap_insert_free(i + 1, start + size, back))
-            g_heap_blocks[i].size += back;   /* table full: keep it attached */
-        memset((void *)((uintptr_t)start + g_memory_offset), 0, size);
-        return start;
+        uint32_t r = heap_carve_block(i, size, alignment);
+        if (r)
+            return r;
     }
     return 0;
 }
@@ -5898,9 +6159,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
     }
     contig_unlock();
 
-    if (result)
+    /* Freed pages keep any protection the title gave them (MmSetAddressProtect):
+     * make them writable before zeroing. Callers then apply what they asked for. */
+    if (result) {
+        DWORD old;
+        VirtualProtect((void *)((uintptr_t)result + g_memory_offset),
+                       (size_t)n * CONTIG_PAGE, PAGE_READWRITE, &old);
         memset((void *)((uintptr_t)result + g_memory_offset), 0,
                (size_t)n * CONTIG_PAGE);
+    }
     return result;
 }
 
@@ -6079,10 +6346,44 @@ static volatile uint8_t g_phys_ram_named[CONTIG_PAGES];
  * image. If XeUnloadSection ever frees pages, it must clear their marks
  * here. */
 
+/* The heap block holding `va`, live or free, or -1 when none does. Index
+ * order is address order (empty slots keep the address they had), so the
+ * search finds the last slot starting at or below `va` and steps back over
+ * empty ones. Caller holds g_heap_lock (shared is enough). */
+static int heap_block_at(uint32_t va)
+{
+    int lo = 0, hi = g_heap_block_count - 1, at = -1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g_heap_blocks[mid].addr <= va) {
+            at = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    for (; at >= 0; at--) {
+        if (!g_heap_blocks[at].size)
+            continue;
+        return (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
+    }
+    return -1;
+}
+
 void xbox_PhysNoteRamName(uint32_t va)
 {
     if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
+        int i;
         g_phys_ram_named[va / CONTIG_PAGE] = 1;
+        /* The block too: a page can hold the end of a window buffer and the
+         * start of a heap block the title named, and only the block says
+         * which bytes the name covers (xbox_PhysRamNamedAt). A byte store
+         * under the shared lock: nothing moves the table meanwhile. */
+        AcquireSRWLockShared(&g_heap_lock);
+        i = heap_block_at(va);
+        if (i >= 0 && !g_heap_blocks[i].free)
+            g_heap_blocks[i].named = 1;
+        ReleaseSRWLockShared(&g_heap_lock);
     } else if (va >= g_xbox_image_lo && va < g_xbox_image_hi
                && va < XBOX_CONTIG_SIZE) {
         uint32_t q = va / CONTIG_PAGE;
@@ -6104,6 +6405,78 @@ void xbox_PhysNoteRamName(uint32_t va)
             fflush(stderr);
         }
     }
+}
+
+/* Whether physical byte `pa` is RAM the title named, at byte precision.
+ *
+ * The page map says a heap page was named; a page is 4 KB and is shared.
+ * Def Jam: Fight for NY's six-channel mix buffer is a window allocation
+ * whose last 344 bytes share their physical page with a heap block that
+ * starts after them and that the title named (MmGetPhysicalAddress), so the
+ * page map sent those bytes to RAM: the last 28 frames of every lap of the
+ * buffer played whatever RAM held there, a click 20 times a second in the
+ * opening scene. Here a named page only counts for the bytes inside a live
+ * block that was named. Bytes the heap table does not place in a block keep
+ * the page's answer, as before. */
+int xbox_PhysRamNamedAt(uint32_t pa)
+{
+    int i, named;
+    if (pa >= XBOX_CONTIG_SIZE || !g_phys_ram_named[pa / CONTIG_PAGE])
+        return 0;
+    AcquireSRWLockShared(&g_heap_lock);
+    i = heap_block_at(pa);
+    named = i < 0 || (!g_heap_blocks[i].free && g_heap_blocks[i].named);
+    ReleaseSRWLockShared(&g_heap_lock);
+    return named;
+}
+
+/* A heap page's physical number in the first RAM mirror.
+ *
+ * The record above cannot settle one case: a live heap block the title named
+ * and a live window buffer on the same physical numbers. Whichever copy the
+ * APU picks, one of the two plays the other's bytes. In Def Jam: Fight for NY
+ * the music stream is a window buffer; a string table 21 KB larger (a
+ * translation) moved a named heap page over its numbers, and the stream read
+ * RAM for those pages: about 1,300 one-slice gaps a minute in the opening
+ * scene, heard as crackling.
+ *
+ * So the heap is not given those numbers at all. A heap page below 64 MB is
+ * named va + the RAM size, which is where the first mirror shows the same
+ * bytes; the console's memory controller wraps such an address back onto the
+ * page too. The window keeps every number below 64 MB to itself, and each
+ * device reads the right copy without a guess: the APU and the OHCI wrap the
+ * alias (mcpx_apu_phys, bus_resolve), and the NV2A executor, finding it above
+ * the window's high-water mark, reads it as a guest address in the mirror. The
+ * OHCI cannot read it there: its bounds check admits RAM only below the mapped
+ * size, so without the wrap XAPI's pad report buffer (a heap block) got no
+ * reports and Splinter Cell's pad was dead from the first menu. With no
+ * first mirror (a map too large for one) or RECOMP_PHYS_RAM_ALIAS=0 the name
+ * is the identity and the record above decides, as before. */
+uint32_t xbox_PhysRamAlias(void)
+{
+    static int alias = -1;
+    if (alias < 0) {
+        const char *e = recomp_env(RENV_PHYS_RAM_ALIAS);
+        alias = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+        if (alias)
+            fprintf(stderr, "  Physical names: heap pages below 64 MB alias"
+                            " into the first RAM mirror\n");
+    }
+    return alias && g_mirror_views[0] && g_memory_size >= XBOX_CONTIG_SIZE &&
+           g_memory_size <= 2u * XBOX_CONTIG_SIZE ? (uint32_t)g_memory_size : 0;
+}
+
+uint32_t xbox_PhysRamName(uint32_t va)
+{
+    if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
+        uint32_t alias = xbox_PhysRamAlias();
+        if (alias)
+            return va + alias;
+    }
+    /* The identity: recorded for a heap page, and for an image page the
+     * arena must keep off (xbox_PhysImageNameMap). */
+    xbox_PhysNoteRamName(va);
+    return va;
 }
 
 /* Heap block m is free (and merged with any free neighbours): its pages name
@@ -6339,7 +6712,25 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
             if (g_heap_blocks[i].addr & (alignment - 1)) {
                 continue;   /* wrong alignment for this request */
             }
-            g_heap_blocks[i].free = 0;
+            /* A freed block far bigger than the request is split, not handed
+             * out whole. Kung Fu Chaos frees a level's 6.8 MB buffers when it
+             * leaves a match load with B; the next small requests each took one
+             * of them whole (15 MB of slack in reused blocks), and reloading
+             * the menu then found no room for its own 6.8 MB buffer: malloc
+             * returned 0, the asset stayed empty and the game crashed. Small
+             * slack keeps the old behaviour, so most reuse is unchanged.
+             * RECOMP_HEAP_SPLIT=0 hands blocks out whole again. */
+            static int split = -1;
+            if (split < 0) {
+                const char *e = recomp_env(RENV_HEAP_SPLIT);
+                split = !(e && e[0] == '0');
+            }
+            if (split && g_heap_blocks[i].size - size >= 0x10000u) {
+                result = heap_carve_block(i, (size + 15) & ~15u, alignment);
+                if (result)
+                    return result;
+            }
+            g_heap_blocks[i].free = 0; g_heap_blocks[i].named = 0;
             g_heap_blocks[i].req = size;
             result = g_heap_blocks[i].addr;
             memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
@@ -6374,7 +6765,7 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
         g_heap_blocks[g_heap_block_count].addr = result;
         g_heap_blocks[g_heap_block_count].size = size;
         g_heap_blocks[g_heap_block_count].req = size;
-        g_heap_blocks[g_heap_block_count].free = 0;
+        g_heap_blocks[g_heap_block_count].free = 0; g_heap_blocks[g_heap_block_count].named = 0;
         g_heap_block_count++;
     }
 
@@ -6441,7 +6832,7 @@ static void heap_free_locked(uint32_t xbox_va)
         if (g_heap_blocks[i].addr != xbox_va || g_heap_blocks[i].free) {
             continue;
         }
-        g_heap_blocks[i].free = 1;
+        g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
         /* Under the lock, so the block cannot be handed out again (and
          * zeroed) while it is still read-only. Heap blocks are not
          * page-aligned, so this rounds out to whole guest pages and also
@@ -6461,7 +6852,10 @@ static void heap_free_locked(uint32_t xbox_va)
          * test. Keeps large contiguous requests satisfiable after a lot of
          * small churn. Under RECOMP_HEAP_RECLAIM the neighbour search steps
          * over the empty slots (size 0) earlier merges leave behind; without
-         * that, one merge stops every later one dead. */
+         * that, one merge stops every later one dead.
+         *
+         * An emptied slot keeps its address: heap_block_at binary-searches
+         * the table by address. */
         {
             int n = i + 1, p = i - 1, m = i;
             if (xbox_HeapReclaimEnabled()) {
@@ -6472,13 +6866,11 @@ static void heap_free_locked(uint32_t xbox_va)
                 g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[n].addr) {
                 g_heap_blocks[i].size += g_heap_blocks[n].size;
                 g_heap_blocks[n].size = 0;
-                g_heap_blocks[n].addr = 0;
             }
             if (p >= 0 && g_heap_blocks[p].free &&
                 g_heap_blocks[p].addr + g_heap_blocks[p].size == g_heap_blocks[i].addr) {
                 g_heap_blocks[p].size += g_heap_blocks[i].size;
                 g_heap_blocks[i].size = 0;
-                g_heap_blocks[i].addr = 0;
                 m = p;
             }
             /* After the merge, so a page this block shared with a neighbour

@@ -14,6 +14,7 @@
 
 #include "enhance_actions.h"
 #include "enhance_menu.h"
+#include "enhance_padrec.h"
 #include "enhance_text.h"
 #include "host_pad.h"
 #include "keyboard.h"
@@ -116,7 +117,7 @@ static int safe_inset(int side)
 
 int enhance_mod_status_compose(mu_Context *ctx, uint32_t out_w, uint32_t out_h)
 {
-    const struct nv2a_ovl_theme *t = &nv2a_ovl_theme_default;
+    const struct nv2a_ovl_theme *t = nv2a_ovl_theme();
     float s = nv2a_ovl_ui_scale(out_h);
     mu_Font ft = OVL_FONT(OVL_FONT_BODY, nv2a_ovl_px(s, t->font_body), 0);
     mu_Font fl = OVL_FONT(OVL_FONT_SMALL, nv2a_ovl_px(s, t->font_small), 0);
@@ -162,7 +163,7 @@ int enhance_mod_status_compose(mu_Context *ctx, uint32_t out_w, uint32_t out_h)
         if (ctx) {
             mu_Rect r = mu_rect(x, y, w, h);
             nv2a_ovl_ui_shadow(ctx, r, radius, shadow, t->shadow_alpha);
-            nv2a_ovl_ui_rrect(ctx, r, radius, 1.0f, t->bg);
+            nv2a_ovl_ui_rrect(ctx, r, radius, 1.0f, t->surface);
             ly = y + pad * 3 / 4;
             nv2a_ovl_ui_rrect(ctx, mu_rect(x + pad, ly + (th - dot) / 2, dot, dot), dot / 2,
                               1.0f, t->accent);
@@ -213,6 +214,9 @@ void enhance_mod_status_tick(int stopping)
     int px, py, w, h, dev, family;
     mu_Context *ctx;
 
+    /* The pad recording strip shares the hook: the tick that shows the
+     * mods' panels shows it, under the same arming (rule 6). */
+    enhance_padrec_strip_tick(stopping);
     if (stopping) {
         stop();
         return;

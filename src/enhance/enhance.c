@@ -7,12 +7,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <direct.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
+#include "../apu/apu_gain.h"
 #include "enhance_actions.h"
 #include "enhance_cfg.h"
 #include "enhance_display.h"
 #include "enhance_input.h"
 #include "enhance_menu.h"
+#include "enhance_prelaunch.h"
+#include "enhance_touch.h"
+#include "enhance_tilt.h"
+#include "enhance_joy.h"
 #include "hud_anchor.h"
 #include "kernel_language.h"
 #include "kernel_pacing.h"
@@ -21,13 +33,14 @@
 #include "nv2a_backend_common.h"
 #include "nv2a_overlay.h"
 #include "nv2a_present_chain.h"
+#include "nv2a_scene_ao.h"
+#include "nv2a_glyph_pages.h"
 #include "nv2a_tex_pack.h"
 #include "recomp_env.h"
 #include "recomp_exe_dir.h"
 #include "shader_profile.h"
 
 #define LOGP "[ENHANCE] "
-#define SCALE_MAX 4
 
 static int path_is_absolute(const char *p)
 {
@@ -105,44 +118,251 @@ static void load_shader_params(void)
     }
 }
 
-/* textures.pack: a pack file, relative to the executable's directory,
- * where config.default.toml (which --hud-pack writes the key into) and the
- * pack ship, so a bundle names enhance/hud.pack; not relative to `root`,
- * the user data root. A bad or missing pack is said and the run stays
- * stock; nothing in the backends runs until nv2a_tex_pack_count() > 0. */
-static void load_tex_pack(const struct nv2a_host_opts *o)
-{
-    const char *root = recomp_exe_dir();
-    const char *pack = enhance_cfg_string("textures.pack", "");
-    char path[1024], err[128];
-    int n;
+/* The user data root xbox_enhance_init was given: where the packs folder
+ * sits when there is no config folder to put it beside. */
+static char s_root[1024] = ".";
 
-    if (!pack || !*pack || !strcmp(pack, "none")) {
-        nv2a_tex_pack_unload();     /* a re-init's "none" is true too */
-        fprintf(stderr, LOGP "textures.pack=none\n");
+/* The process's working folder, UTF-8 (wide on Windows, so a non-ASCII
+ * user name survives). */
+static int cwd_utf8(char *out, size_t n)
+{
+#ifdef _WIN32
+    wchar_t w[1024];
+    return _wgetcwd(w, 1024)
+        && WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL) > 0;
+#else
+    return getcwd(out, n) != NULL;
+#endif
+}
+
+/* `d` made absolute against the working folder, for a row a player reads:
+ * "./textures" says nothing when the launcher's cwd is a logs folder. */
+static void abs_dir(const char *d, char *out, size_t n)
+{
+    char cwd[1024];
+    if (path_is_absolute(d) || !cwd_utf8(cwd, sizeof cwd)) {
+        snprintf(out, n, "%s", d);
         return;
     }
-    if (root && *root && !path_is_absolute(pack))
-        snprintf(path, sizeof path, "%s/%s", root, pack);
+    while (d[0] == '.' && (d[1] == '/' || d[1] == '\\'))
+        d += 2;
+    if (!*d || !strcmp(d, "."))
+        snprintf(out, n, "%s", cwd);
     else
-        snprintf(path, sizeof path, "%s", pack);
+        snprintf(out, n, "%s/%s", cwd, d);
+}
+
+/* The folder the config folder sits in: the parent of the user config's
+ * directory (RECOMP_CONFIG's, or <root>/config), so a pack goes in a
+ * textures folder beside config/ wherever the launcher keeps it (the
+ * macOS bundle and the SteamOS launcher run from a logs folder, a Windows
+ * shortcut from its Start-in). <root> when there is no user config. */
+static void user_base(char *out, size_t n)
+{
+    char d[1024];
+    size_t len;
+    if (!enhance_cfg_user_dir(d, sizeof d) || !d[0]) {
+        abs_dir(s_root, out, n);
+        return;
+    }
+    len = strlen(d);
+    while (len > 1 && (d[len - 1] == '/' || d[len - 1] == '\\'))
+        d[--len] = 0;
+    while (len > 0 && d[len - 1] != '/' && d[len - 1] != '\\')
+        len--;
+    if (!len)
+        snprintf(d, sizeof d, ".");
+    else
+        /* Keep a root's own slash: "/" or "C:\\". */
+        d[len > 1 && d[len - 2] != ':' ? len - 1 : len] = 0;
+    abs_dir(d, out, n);
+}
+
+static int file_present(const char *path)
+{
+    return nv2a_tex_pack_is_file(path);
+}
+
+int xbox_enhance_pack_dirs(char *user, char *exe, size_t n)
+{
+    const char *x = recomp_exe_dir();
+    char base[1024];
+    if (user && n) {
+        user_base(base, sizeof base);
+        snprintf(user, n, "%s/textures", base);
+    }
+    if (exe && n)
+        snprintf(exe, n, "%s/textures", x && *x ? x : ".");
+    return 0;
+}
+
+/* textures.pack's value to a file. A path (absolute, or relative with a
+ * folder in it) keeps the rule it always had: relative to the executable's
+ * directory, where config.default.toml (which --hud-pack writes the key
+ * into) and a bundle's enhance/hud.pack ship; never relative to the user
+ * data root. A bare file name, which the menu's picker writes, is looked
+ * for in the textures folder beside the config folder, then <exe
+ * dir>/textures, then beside the executable as before, so an older bare
+ * value still finds its file. */
+int xbox_enhance_pack_path(const char *v, char *out, size_t n)
+{
+    const char *root = recomp_exe_dir();
+    char user[1024], exe[1024];
+
+    if (!v || !*v || !strcmp(v, "none"))
+        return 0;
+    if (path_is_absolute(v)) {
+        snprintf(out, n, "%s", v);
+        return 1;
+    }
+    if (!strchr(v, '/') && !strchr(v, '\\')) {
+        xbox_enhance_pack_dirs(user, exe, sizeof user);
+        snprintf(out, n, "%s/%s", user, v);
+        if (file_present(out))
+            return 1;
+        snprintf(out, n, "%s/%s", exe, v);
+        if (file_present(out))
+            return 1;
+    }
+    if (root && *root)
+        snprintf(out, n, "%s/%s", root, v);
+    else
+        snprintf(out, n, "%s", v);
+    return 1;
+}
+
+/* textures.edits after the pack's line, which keeps its shape for the
+ * tools that parse it: said only when the key is set. */
+static void log_edits(const char *edits, const char *path, int base)
+{
+    if (!edits)
+        return;
+    if (!base)
+        fprintf(stderr, LOGP "textures.edits=%s ignored: no base pack\n", edits);
+    else if (nv2a_tex_pack_edits_loaded())
+        fprintf(stderr, LOGP "textures.edits=%s (%u entries: %u replace, %u new)\n", edits,
+                nv2a_tex_pack_edits_count(), nv2a_tex_pack_edits_replaced(),
+                nv2a_tex_pack_edits_count() - nv2a_tex_pack_edits_replaced());
+    else
+        fprintf(stderr, LOGP "textures.edits=%s: %s (%s); base pack alone\n", edits,
+                nv2a_tex_pack_edits_error(), path);
+}
+
+/* textures.pack (xbox_enhance_pack_path): a bad or missing pack is said
+ * and the run stays stock; nothing in the backends runs until
+ * nv2a_tex_pack_count() > 0. Only the key loads a pack: a file in a
+ * textures folder is listed by the menu, never loaded for being there. */
+static void load_tex_pack(const struct nv2a_host_opts *o)
+{
+    const char *pack = enhance_cfg_string("textures.pack", "");
+    const char *edits = enhance_cfg_string("textures.edits", "");
+    char path[1024], epath[1024], err[128];
+    int n;
+
+    /* Before the "none" return: a pack the menu loads later keeps it too. */
     nv2a_tex_pack_set_keep(recomp_env_on(RENV_TEX_PACK_KEEP));
+    nv2a_tex_pack_set_exact_only(recomp_env_on(RENV_TEX_PACK_EXACT));
+    /* The edit pack layers over whatever pack loads, this one or the
+     * menu's pick; unset, nothing of it runs (stock). */
+    if (xbox_enhance_pack_path(edits, epath, sizeof epath))
+        nv2a_tex_pack_set_edits(epath);
+    else {
+        nv2a_tex_pack_set_edits(NULL);
+        edits = NULL;
+    }
+    if (!xbox_enhance_pack_path(pack, path, sizeof path)) {
+        nv2a_tex_pack_unload();     /* a re-init's "none" is true too */
+        fprintf(stderr, LOGP "textures.pack=none\n");
+        log_edits(edits, epath, 0);
+        return;
+    }
     n = nv2a_tex_pack_load(path, err, sizeof err);
     if (n < 0)
         fprintf(stderr, LOGP "textures.pack=%s: %s (%s); no pack\n", pack, err, path);
     else
         fprintf(stderr, LOGP "textures.pack=%s (%d entries: %u ui, %u font, %u text, %u world;"
-                " v%u; scale %u, text %u; %u bc1, %u bc3) textures.font=%s textures.text=%s"
-                " textures.world=%s\n",
+                " v%u; scale %u, text %u; %u bc1, %u bc3) textures.art=%s textures.font=%s"
+                " textures.text=%s textures.world=%s\n",
                 pack, n, nv2a_tex_pack_kind_count(XRTP_KIND_ART),
                 nv2a_tex_pack_kind_count(XRTP_KIND_FONT),
                 nv2a_tex_pack_kind_count(XRTP_KIND_TEXT),
                 nv2a_tex_pack_kind_count(XRTP_KIND_WORLD), nv2a_tex_pack_version(),
                 nv2a_tex_pack_scale(), nv2a_tex_pack_text_scale(), nv2a_tex_pack_bc1_count(),
                 nv2a_tex_pack_bc3_count(),
+                (o->pack_off & NV2A_PACK_OFF_ART) ? "off" : "on",
                 (o->pack_off & NV2A_PACK_OFF_FONT) ? "off" : "on",
                 (o->pack_off & NV2A_PACK_OFF_TEXT) ? "off" : "on",
                 (o->pack_off & NV2A_PACK_OFF_WORLD) ? "off" : "on");
+    log_edits(edits, epath, n >= 0);
+    if (n >= 0 && o->detile)
+        fprintf(stderr, LOGP "textures.detile=on (%u entries marked)\n",
+                nv2a_tex_pack_detile_count());
+    /* A line of its own, so the load line a tool parses keeps its shape. */
+    if (n >= 0 && nv2a_tex_pack_recolour_count())
+        fprintf(stderr, LOGP "textures.pack: %u recolour entries (P8 planes, any palette)\n",
+                nv2a_tex_pack_recolour_count());
+    if (n >= 0 && nv2a_tex_pack_blend_count())
+        fprintf(stderr, LOGP "textures.pack: %u entries blend their mips when drawn minified\n",
+                nv2a_tex_pack_blend_count());
+}
+
+/* textures.stock (nv2a_tex_pack_load_stock), resolved as textures.pack:
+ * the game's own textures re-encoded for a GPU without the guest's codec
+ * (ASTC for a phone without BC), at their own size. Independent of the
+ * pack and its switches; only the GLES backend reads it. Unset, nothing is
+ * opened or said. */
+static void load_tex_stock(void)
+{
+    const char *v = enhance_cfg_string("textures.stock", "");
+    char path[1024], err[128];
+    int n;
+
+    if (!xbox_enhance_pack_path(v, path, sizeof path)) {
+        nv2a_tex_pack_unload_stock();
+        return;
+    }
+    n = nv2a_tex_pack_load_stock(path, err, sizeof err);
+    if (n < 0)
+        fprintf(stderr, LOGP "textures.stock=%s: %s (%s); textures decoded as stock\n", v, err,
+                path);
+    else
+        fprintf(stderr, LOGP "textures.stock=%s (%d entries; v%u; ASTC %u 4x4, %u 5x5, %u 6x6,"
+                " %u 8x8)\n", v, n, nv2a_tex_pack_stock_version(),
+                nv2a_tex_pack_stock_astc_count(XRTP_ASTC_4X4),
+                nv2a_tex_pack_stock_astc_count(XRTP_ASTC_5X5),
+                nv2a_tex_pack_stock_astc_count(XRTP_ASTC_6X6),
+                nv2a_tex_pack_stock_astc_count(XRTP_ASTC_8X8));
+}
+
+/* textures.glyphs (nv2a_glyph_pages.h), resolved as textures.pack: a
+ * glyph file registers the provider that draws the game's glyph-cache
+ * pages at render.scale; unset, or a file that fails, leaves the run
+ * stock. Independent of the pack: either can be on alone. */
+static void load_glyphs(void)
+{
+    const char *v = enhance_cfg_string("textures.glyphs", "");
+    char path[1024], err[128];
+    unsigned sc[NV2A_GLYPH_SCALES], ns, k;
+    uint32_t cw, ch;
+    int n, at;
+    char scales[48];
+
+    nv2a_glyph_pages_set_trace(recomp_env_on(RENV_GLYPHS_TRACE));
+    if (!xbox_enhance_pack_path(v, path, sizeof path)) {
+        nv2a_glyph_pages_unload();
+        return;     /* stock says nothing: the golden check's log stays */
+    }
+    n = nv2a_glyph_pages_load(path, err, sizeof err);
+    if (n < 0) {
+        fprintf(stderr, LOGP "textures.glyphs=%s: %s (%s); stock text\n", v, err, path);
+        return;
+    }
+    nv2a_glyph_pages_geometry(&cw, &ch);
+    ns = nv2a_glyph_pages_scales(sc, NV2A_GLYPH_SCALES);
+    for (k = 0, at = 0, scales[0] = 0; k < ns && at < (int)sizeof scales; k++)
+        at += snprintf(scales + at, sizeof scales - (size_t)at, k ? ",%u" : "%u", sc[k]);
+    fprintf(stderr, LOGP "textures.glyphs=%s (%d glyphs, cell %ux%u, scales %s)\n", v, n, cw,
+            ch, scales);
 }
 
 static const char *const s_filters[] = { "nearest", "linear", "integer", NULL };
@@ -150,12 +370,44 @@ static const char *const s_filters[] = { "nearest", "linear", "integer", NULL };
 static const char *const s_pacing[] = { "spin", "sleep", NULL };
 /* present.shader_lines, in NV2A_PRESENT_LINES_* order. */
 static const char *const s_shader_lines[] = { "auto", "guest", "host", NULL };
+/* present.vsync: indexes match enum nv2a_vsync. */
+static const char *const s_vsync[] = { "stock", "on", "off", NULL };
 /* present.surface: "auto" (index 0) is resolved here, never stored. */
 static const char *const s_surface[] = { "auto", "window", "internal", NULL };
-/* textures.font, .text and .world: words, as the menu shows them. */
+/* textures.art, .font, .text and .world: words, as the menu shows them. */
 static const char *const s_onoff[] = { "off", "on", NULL };
 /* Indexes match enum nv2a_movie_mode. */
 static const char *const s_movie[] = { "black", "fit", "fill", NULL };
+
+/* render.ao (nv2a_scene_ao.h): off is stock, and the backends then never
+ * call the trigger, make a pass or a samplable depth buffer. Read either
+ * way so the keys are never reported unused; named only when on. A game
+ * whose art the effect does not suit (cel-shaded) sets render.ao_suited =
+ * false in its config.default.toml: the menu says so, the default stays
+ * off as everywhere. */
+static void load_ao(void)
+{
+    struct nv2a_ao_cfg c;
+    double v, r, vc, rc;
+    nv2a_ao_cfg_default(&c);
+    c.on = enhance_cfg_bool("render.ao", 0);
+    v = enhance_cfg_float("render.ao_strength", c.strength);
+    r = enhance_cfg_float("render.ao_radius", c.radius);
+    vc = v < 0.0 ? 0.0 : v > 2.0 ? 2.0 : v;
+    rc = r < 2.0 ? 2.0 : r > 32.0 ? 32.0 : r;
+    c.strength = (float)vc;
+    c.radius = (float)rc;
+    if (vc != v || rc != r)
+        fprintf(stderr, LOGP "render.ao_strength=%g render.ao_radius=%g out of range:"
+                " clamped to %g and %g (0..2, 2..32)\n", v, r, vc, rc);
+    (void)enhance_cfg_bool("render.ao_suited", 1);
+    c.view = recomp_env_on(RENV_AO_VIEW);
+    c.fb_force = recomp_env_on(RENV_AO_FB_FORCE);
+    nv2a_ao_cfg_set(&c);
+    if (c.on)
+        fprintf(stderr, LOGP "render.ao=1 render.ao_strength=%g render.ao_radius=%g%s\n",
+                c.strength, c.radius, c.view ? " (ao_view)" : "");
+}
 
 int xbox_enhance_init(const char *root, const char *title)
 {
@@ -165,14 +417,17 @@ int xbox_enhance_init(const char *root, const char *title)
     int rc, pacing, surface, shader_lines;
     char surface_txt[48], overscan_txt[64] = "", hud_txt[96] = "", shader[512];
 
+    snprintf(s_root, sizeof s_root, "%s", root && *root ? root : ".");
     rc = enhance_cfg_init(root, title) < 0 ? -1 : 0;
     memset(&o, 0, sizeof o);
 
     scale = enhance_cfg_int("render.scale", 1);
-    if (scale < 1 || scale > SCALE_MAX) {
-        long long c = scale < 1 ? 1 : SCALE_MAX;
-        fprintf(stderr, LOGP "render.scale=%lld out of range 1..%d; using %lld\n",
-                scale, SCALE_MAX, c);
+    /* No top of its own: the GPU's texture limit lowers it
+     * where the backend makes its device (nv2a_host_set_max_dim). */
+    if (scale < 1 || scale > NV2A_HOST_SCALE_LIMIT) {
+        long long c = scale < 1 ? 1 : NV2A_HOST_SCALE_LIMIT;
+        fprintf(stderr, LOGP "render.scale=%lld out of range 1..%u; using %lld\n",
+                scale, NV2A_HOST_SCALE_LIMIT, c);
         scale = c;
     }
     o.render_scale = (unsigned)scale;
@@ -209,6 +464,48 @@ int xbox_enhance_init(const char *root, const char *title)
      * before the guest, since titles read it once at boot; the menu's
      * choice applies at the next start. */
     xbox_SetLanguage(enhance_cfg_string("system.language", "en"));
+    /* The master volume (apu_gain.h): 100 is stock and touches
+     * no sample. A line only when it is set, so the stock log stays as it
+     * was; the menu's slider changes it live. The default is
+     * APU_MASTER_VOLUME_MAX written as a literal, since the CLI's
+     * config-defaults check reads each default from the call as written. */
+    {
+        _Static_assert(APU_MASTER_VOLUME_MAX == 100, "audio.volume's literal default");
+        long long vol = enhance_cfg_int("audio.volume", 100);
+        int got = apu_master_volume_set(vol < 0 ? 0 : vol > APU_MASTER_VOLUME_MAX
+                                                      ? APU_MASTER_VOLUME_MAX : (int)vol);
+        if (got != vol)
+            fprintf(stderr, LOGP "audio.volume=%lld out of range 0..%d; using %d\n", vol,
+                    APU_MASTER_VOLUME_MAX, got);
+        else if (enhance_cfg_source_of("audio.volume") != ENHANCE_SRC_DEFAULT)
+            fprintf(stderr, LOGP "audio.volume=%d\n", got);
+    }
+    /* Whether a present waits for the display (nv2a_host_vsync).
+     * "stock" leaves each presenter's own answer: the SDL window and the
+     * CAMetalLayer wait, the D3D11 backend does not. RECOMP_PRESENT_VSYNC
+     * is the key's env tier and keeps its older 1 and 0. A game or host
+     * picks another default with enhance_cfg_set_code_default before
+     * xbox_enhance_init (a Deck build on: `if (xbox_host_is_deck())
+     * enhance_cfg_set_code_default("present.vsync", "on");`). Named only when not stock, so the stock log
+     * stays as it was; the menu changes it live. */
+    {
+        const char *ev = enhance_cfg_env("present.vsync");
+        int vs;
+        if (ev && (!strcmp(ev, "1") || !strcmp(ev, "0")))
+            vs = ev[0] == '1' ? NV2A_VSYNC_ON : NV2A_VSYNC_OFF;
+        else if (ev && strcmp(ev, "stock") && strcmp(ev, "on") && strcmp(ev, "off")) {
+            /* Any other value is an older spelling ("yes", "", "00"): it
+             * still wins over the file, and each presenter reads it as it
+             * always did (nv2a_host_vsync_stock), so stock here. */
+            vs = NV2A_VSYNC_STOCK;
+            fprintf(stderr, LOGP "present.vsync: RECOMP_PRESENT_VSYNC=\"%s\" read as"
+                    " before by each presenter\n", ev);
+        } else
+            vs = enhance_cfg_choice("present.vsync", s_vsync, NV2A_VSYNC_STOCK);
+        nv2a_host_vsync_set(vs);
+        if (vs != NV2A_VSYNC_STOCK)
+            fprintf(stderr, LOGP "present.vsync=%s\n", s_vsync[vs]);
+    }
     /* Who scales the frame to the screen. Under gamescope the compositor
      * should: its filter (Steam's FSR) upscales only a surface smaller than
      * its output, and a window at the screen size leaves it nothing to do.
@@ -275,12 +572,19 @@ int xbox_enhance_init(const char *root, const char *title)
 
     /* The pack's kinds a player can turn off; read whether or not a pack
      * is configured, so the keys are never reported unused. */
+    if (!enhance_cfg_choice("textures.art", s_onoff, 1))
+        o.pack_off |= NV2A_PACK_OFF_ART;
     if (!enhance_cfg_choice("textures.font", s_onoff, 1))
         o.pack_off |= NV2A_PACK_OFF_FONT;
     if (!enhance_cfg_choice("textures.text", s_onoff, 1))
         o.pack_off |= NV2A_PACK_OFF_TEXT;
     if (!enhance_cfg_choice("textures.world", s_onoff, 1))
         o.pack_off |= NV2A_PACK_OFF_WORLD;
+    /* Hex tiling of the entries the pack marks (nv2a_hex_tile.h): off is
+     * stock, and a pack that marks entries does not turn it on: it is the
+     * player's own switch (the user, 2026-11-08). Named in the pack line
+     * only when on. */
+    o.detile = enhance_cfg_choice("textures.detile", s_onoff, 0);
 
     nv2a_host_opts_set(&o);
     fprintf(stderr, LOGP "render.scale=%u render.aniso=%u present.filter=%s"
@@ -320,6 +624,9 @@ int xbox_enhance_init(const char *root, const char *title)
         break;
     }
     load_tex_pack(&o);
+    load_tex_stock();
+    load_glyphs();
+    load_ao();
     enhance_input_init();
     /* The toolkit's host actions before the mods register theirs. */
     enhance_actions_init();
@@ -376,6 +683,20 @@ int xbox_enhance_init(const char *root, const char *title)
     /* The menu (menu.enabled) arms its own layer and the actions hook's
      * menu step; off, it logs that and nothing more. */
     enhance_menu_start();
+    /* The touch controls after the menu's arm (their glyphs ride its
+     * atlas) and before the window loop, which reads their config. */
+    enhance_touch_start();
+    /* Tilt steering after the touch controls, whose tilt_centre button
+     * it shows; also before the window loop, which opens its sensors. */
+    enhance_tilt_start();
+    /* Wheels and joysticks: their tables, published before the first
+     * poll, whose rescan opens the bound devices (input-wheel). */
+    enhance_joy_start();
+    /* The launch page (prelaunch.show) once the menu and the touch
+     * controls are armed: it is the menu, and its rows ask for touch. */
+    enhance_prelaunch_start();
+    /* After the toast layer's arm, so the warning shows as well as logs. */
+    enhance_display_steam_hint();
     /* No enhance_cfg_report_unused() here: the title reads its own keys
      * (game.mode, say) after this, and calls it then. */
     return rc;

@@ -72,6 +72,35 @@ To see the mod, build with `-DXBOXRECOMP_ENHANCE=ON` and add to
 The log says `[MOD demo] on` and `[ENHANCE] mods=demo`, and the panel appears at
 the top left.
 
+## Or ship it as a package
+
+A game whose CLI has `<game> mods` builds mods as packages instead of a hand
+list in `main.c` ([Packages](mods.md#packages)):
+
+- `<game> mods new <id>` writes the package from `templates/mod/`: the sources, a
+  `mod.toml` manifest with `mod_api` set to this toolkit's version, a README.
+  Hook entries go in the manifest's `[hooks]`, not in `game.toml`.
+- The game calls `xboxrecomp_mods(<target>)` once in its `CMakeLists.txt` and
+  `xbr_mods_register()` before `xbox_enhance_init`, under `#ifdef
+  XBR_HAVE_MOD_TABLE`: with the enhancements layer off there is no table and no
+  such function. The CLI generates the table
+  from the build set; no game source changes when a package comes or goes.
+- A third-party package (one a player added) starts off. The player turns it on
+  with `mods."<id>" = true` (`<game> mods enable <id>`), which also turns its
+  enable setting on, and the log names it `<id>*`:
+
+  ```toml
+  [mods]
+  demo = true
+  ```
+
+- Its own env rows, if any, are `[[env]]` rows in the manifest, named
+  `RECOMP_<ID>_...`; they reach the table through `recomp_env_mods.h`
+  ([Env rows from packages](mods.md#env-rows-from-packages)). A README lists
+  them.
+- A package needs mod API 14 for its third-party switch; the CLI refuses one on
+  an older toolkit.
+
 ## The minimal mod
 
 The guard, an id, an `init`, and an accessor. The rest of this page adds to it.
@@ -248,6 +277,10 @@ if (!api->hook(XBR_VA(hud_draw), on_call, NULL, 0, NULL))
 ```
 
 - A pre runs before the function, a post after. A post can change `c->eax`.
+- `c->ecx` and `c->edx` are the entry values. Since v12, so are `c->in_eax`,
+  `c->in_ebx`, `c->in_esi`, `c->in_edi` and `c->in_ebp`, for a function that
+  takes an argument in one of them. They are read-only: a write reaches
+  neither the guest nor the next hook on the function.
 - `XBOX_MOD_HOOK_MAY_SKIP` lets a pre set `c->skip`, and the slot does the body's
   `ret n`.
 - Several mods can hook one function. Pres run in table order, posts in reverse.
@@ -259,6 +292,27 @@ if (!api->hook(XBR_VA(hud_draw), on_call, NULL, 0, NULL))
 `gen/` until the next `analyze` and `recomp`. That's the point: the slot is
 regenerated with the function, and the mod's source doesn't change. Adding a slot
 does change the generated code, so run the game's goldens.
+
+### Change a texture or a file
+
+Since v13, a mod can answer a texture with its own image, or change the bytes of a
+file as the game reads it, without a hook:
+
+```c
+static const uint64_t k_logo[] = { 0x53177A294C58F76Eull };   /* tex_dump's name */
+api->host_image(&s_mod, k_logo, 1, logo_image, NULL);
+api->file_read(&s_mod, "afs00.afs", trim_voice, NULL);
+```
+
+- `logo_image(src, scale, out, user)` gets the stock texels (A8R8G8B8) and the
+  render scale, and returns 1 with its own image in `out`, or 0 for the stock one.
+  It runs on the render thread. Metal and D3D11 only.
+- `trim_voice(off, buf, len, user)` gets each read of a file whose name ends with
+  the path, with the file offset of `buf[0]`, and may change the bytes.
+- Both are silent while the mod is off, and a switch takes effect at the next flip
+  (images) or read (files).
+- Build what you draw from the player's own files (`src`, the bytes read); never
+  ship the game's data in the mod.
 
 ### Call a game function
 

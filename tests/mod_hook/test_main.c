@@ -21,7 +21,8 @@
  * a hook writes to st0_valid or st0; a VA without a slot, or an unknown
  * flag, refused; a failed init's hooks dropped; a recursive hooked call;
  * a mod's hooks silent while it is dormant or switched off, and every
- * hook silent after shutdown. Runs in its working directory, where it writes
+ * hook silent after shutdown. v12: the entry eax, ebx, esi, edi and ebp,
+ * read-only. Runs in its working directory, where it writes
  * config/config.toml, and writes config.default.toml beside the
  * executable.
  */
@@ -30,11 +31,13 @@
 #include "enhance_cfg.h"
 #include "enhance_input.h"
 #include "enhance_menu.h"
+#include "file_read_filter.h"
 #include "input_backend.h"
 #include "input_names.h"
 #include "mod.h"
 #include "hud_anchor.h"
 #include "nv2a_backend_common.h"
+#include "nv2a_host_image.h"
 #include "nv2a_overlay.h"
 #include "nv2a_pb_state.h"
 #include "recomp_env.h"
@@ -98,10 +101,23 @@ void nv2a_overlay_set_stats(int on) { (void)on; }
 float nv2a_overlay_set_ui_scale(float mul) { return mul; }
 /* The display probe needs a window system. */
 void enhance_display_start(void) {}
+/* The outside-Steam warning reads the host environment. */
+void enhance_display_steam_hint(void);
+void enhance_display_steam_hint(void) {}
 int nv2a_overlay_stats(void) { return 0; }
 void nv2a_overlay_toast(const char *fmt, ...) { (void)fmt; }
 void enhance_menu_start(void);
 void enhance_menu_start(void) {}
+/* The touch controls (enhance_touch.c) are not under test here. */
+void enhance_touch_start(void);
+void enhance_touch_start(void) {}
+void enhance_tilt_start(void);
+void enhance_tilt_start(void) {}
+/* Nor are wheels and joysticks (enhance_joy.c). */
+void enhance_joy_start(void);
+void enhance_joy_start(void) {}
+void enhance_prelaunch_start(void);
+void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */
 struct enhance_item;
 const struct enhance_item *enhance_menu_toolkit_item(const char *key);
@@ -139,8 +155,10 @@ static DWORD f_get_raw(DWORD p, InputRaw *raw, DWORD *packet, int extras)
     return ERROR_DEVICE_NOT_CONNECTED;
 }
 static DWORD f_set(DWORD p, const XBOX_VIBRATION *v) { (void)p; (void)v; return ERROR_SUCCESS; }
-static const xbox_input_backend k_fake = { NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL };
-const xbox_input_backend xbox_input_host_backend = { NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL };
+static const xbox_input_backend k_fake = { NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL,
+    NULL, NULL, NULL };   /* no joysticks */
+const xbox_input_backend xbox_input_host_backend = { NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL,
+    NULL, NULL, NULL };   /* no joysticks */
 
 /* ---- files, env and stderr --------------------------------------------- */
 
@@ -431,7 +449,7 @@ static void test_token_live(void)
 /* ---- 2. the hook slots (5.4) ------------------------------------------ */
 
 /* The guest registers, as xbox_memory_layout.c defines them. */
-RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp, g_esp;
 RECOMP_TLS double g_fp_stack[8];
 RECOMP_TLS int g_fp_top;
 
@@ -521,6 +539,7 @@ static uint32_t guest_call(void (*fn)(void), const uint32_t *args, int nargs)
 
 static const struct xbox_mod_api *s_hapi;
 static uint32_t s_pre_ecx, s_pre_edx, s_pre_esp, s_post_esp, s_pre_arg1, s_post_arg1;
+static uint32_t s_pre_in[5], s_post_in_eax, s_post_in_esi, s_b_pre_in_esi;
 static int s_post_skip, s_post_st0v;
 
 static void a_pre(struct xbox_mod_call *c, void *u)
@@ -531,6 +550,14 @@ static void a_pre(struct xbox_mod_call *c, void *u)
     s_pre_edx = c->edx;
     s_pre_esp = c->esp;
     s_pre_arg1 = XBOX_MOD_ARG32(s_hapi, c, 1);
+    s_pre_in[0] = c->in_eax;
+    s_pre_in[1] = c->in_ebx;
+    s_pre_in[2] = c->in_esi;
+    s_pre_in[3] = c->in_edi;
+    s_pre_in[4] = c->in_ebp;
+    /* Read-only: the guest registers and the later hooks keep the entry
+     * values. */
+    c->in_esi = 0xBADu;
 }
 static void a_post(struct xbox_mod_call *c, void *u)
 {
@@ -538,11 +565,18 @@ static void a_post(struct xbox_mod_call *c, void *u)
     say("a.post");
     s_post_esp = c->esp;
     s_post_arg1 = XBOX_MOD_ARG32(s_hapi, c, 1);
+    s_post_in_eax = c->in_eax;
+    s_post_in_esi = c->in_esi;
+    c->in_esi = 0xBADu;
     s_post_skip = c->skip;
     s_post_st0v = c->st0_valid;
     c->eax += 100;
 }
-static void b_pre(struct xbox_mod_call *c, void *u) { (void)c; say((const char *)u); }
+static void b_pre(struct xbox_mod_call *c, void *u)
+{
+    s_b_pre_in_esi = c->in_esi;
+    say((const char *)u);
+}
 static void b_post(struct xbox_mod_call *c, void *u)
 {
     (void)c;
@@ -690,11 +724,25 @@ static void test_hooks(void)
     s_log[0] = 0;
     g_ecx = 0xCCCCu;
     g_edx = 0xDDDDu;
+    /* v12: the registers a custom convention passes in (an argument in
+     * eax, as Auto Modellista's vehicle code takes its player). */
+    g_eax = 0xA0A0u;
+    g_ebx = 0xB0B0u;
+    g_esi = 0x5151u;
+    g_edi = 0xD1D1u;
+    g_ebp = 0xBEBEu;
     capture_begin();
     entry = guest_call(sub_plain, args, 2);
     out = capture_end();
     CHECK(strcmp(s_log, "a.pre b.pre rogue.pre body b.post a.post ") == 0);
     CHECK(s_pre_ecx == 0xCCCCu && s_pre_edx == 0xDDDDu);
+    CHECK(s_pre_in[0] == 0xA0A0u && s_pre_in[1] == 0xB0B0u && s_pre_in[2] == 0x5151u
+          && s_pre_in[3] == 0xD1D1u && s_pre_in[4] == 0xBEBEu);
+    /* The post sees the entry eax beside the body's return. */
+    CHECK(s_post_in_eax == 0xA0A0u);
+    /* a.pre wrote in_esi; b.pre and a.post still read the entry value. */
+    CHECK(s_b_pre_in_esi == 0x5151u && s_post_in_esi == 0x5151u);
+    CHECK(g_esi == 0x5151u && g_ebx == 0xB0B0u && g_edi == 0xD1D1u && g_ebp == 0xBEBEu);
     CHECK(s_pre_esp == entry && s_post_esp == entry);
     CHECK(s_pre_arg1 == 0x22222222u && s_post_arg1 == 0x22222222u);
     CHECK(g_eax == 107 && g_esp == entry + 4 && s_post_skip == 0);
@@ -1030,6 +1078,143 @@ static void test_hud_capturing(void)
     frame_out();
 }
 
+/* ---- 5. version 13: host images and file reads ------------------------ */
+
+#define MED_HASH 0x1122334455667788ull
+static const struct xbox_mod_api *s_mapi;
+static uint32_t s_med_src[4], s_med_img[16], s_med_scale;
+static int s_med_calls, s_file_calls;
+static uint64_t s_file_off;
+static uint32_t s_file_len;
+
+/* The answer: the stock texels, each pixel scale x scale, inverted. */
+static int med_image(const struct xbox_mod_texture *src, unsigned scale,
+                     struct xbox_mod_image *out, void *user)
+{
+    uint32_t x, y;
+    (void)user;
+    s_med_calls++;
+    if (src->width != 2 || src->height != 2 || scale > 2 || src->hash != MED_HASH)
+        return 0;
+    memcpy(s_med_src, src->texels, sizeof s_med_src);
+    s_med_scale = scale;
+    for (y = 0; y < 2 * scale; y++)
+        for (x = 0; x < 2 * scale; x++)
+            s_med_img[y * 2 * scale + x] = ~src->texels[(y / scale) * 2 + x / scale];
+    out->width = out->height = 2 * scale;
+    out->texels = s_med_img;
+    return 1;
+}
+
+static void med_file(uint64_t off, uint8_t *buf, uint32_t len, void *user)
+{
+    (void)user;
+    s_file_calls++;
+    s_file_off = off;
+    s_file_len = len;
+    memset(buf, 0, len);
+}
+
+static void med_enable(int on, void *u) { (void)on; (void)u; }
+static int med_init(const struct xbox_mod_api *api)
+{
+    static const uint64_t hashes[] = { MED_HASH };
+    s_mapi = api;
+    api->on_enable(med_enable, NULL);   /* a live switch, not "at restart" */
+    if (api->version < 13u || api->size < offsetof(struct xbox_mod_api, file_read)
+            + sizeof api->file_read)
+        return 1;
+    CHECK(!api->host_image(NULL, hashes, 0, med_image, NULL));         /* no hashes */
+    CHECK(!api->file_read(NULL, "", med_file, NULL));                   /* no path */
+    return !api->host_image(NULL, hashes, 1, med_image, NULL)
+        || !api->file_read(NULL, "\\AFS\\afs00.afs", med_file, NULL);
+}
+static const struct xbox_mod k_med = { "med", med_init, NULL, NULL, 0, NULL };
+
+static int med_ask(unsigned scale, struct nv2a_host_image *hi, uint64_t hash)
+{
+    struct nv2a_stage t;
+    memset(&t, 0, sizeof t);
+    t.offset = 0x10C0u;         /* 2x2 P8: a 2x2 swizzle is row order */
+    t.color = 0x0Bu;
+    t.width = t.height = 2;
+    t.levels = 1;
+    t.palette = 0x10D0u;
+    t.pal_len = 4;
+    return nv2a_host_image_get((const uint8_t *)xbox_GetMemoryOffset(), &t, hash, scale, hi);
+}
+
+static void test_media(void)
+{
+    static const struct xbox_mod *const mods[] = { &k_med, NULL };
+    static const uint32_t pal[4] = { 0xFF000000u, 0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu };
+    struct nv2a_host_image hi;
+    uint8_t buf[8];
+    unsigned mask;
+    const char *out;
+    int med;
+
+    s_guest[0xC0] = 3; s_guest[0xC1] = 2; s_guest[0xC2] = 1; s_guest[0xC3] = 0;
+    memcpy(s_guest + 0xD0, pal, sizeof pal);
+    out = start(NULL, NULL, mods);
+    HAS(out, "[MOD] 1 host image, 1 file filter");
+    med = index_of("med");
+    CHECK(med >= 0 && xbox_mod_state(med) == XBOX_MOD_ON);
+
+    /* The provider joins the table at the next flip, and answers only its
+     * hash, with the stock texels decoded through the palette. */
+    CHECK(nv2a_host_image_count() == 0);
+    nv2a_host_image_flip(2);
+    CHECK(nv2a_host_image_count() == 1);
+    s_med_calls = 0;
+    CHECK(!med_ask(2, &hi, MED_HASH ^ 1u) && s_med_calls == 0);
+    CHECK(med_ask(2, &hi, MED_HASH) && hi.width == 4 && hi.height == 4);
+    CHECK(s_med_scale == 2 && s_med_src[0] == pal[3] && s_med_src[3] == pal[0]);
+    CHECK(hi.texels && hi.texels[0] == ~pal[3] && hi.texels[15] == ~pal[0]);
+
+    /* The file filter: the suffix matches either slash and any case; the
+     * callback sees the offset and changes the bytes, only while on. */
+    mask = xbox_file_read_filter_match("\\Device\\CdRom0\\SRC\\AFS\\AFS00.AFS");
+    CHECK(mask != 0);
+    CHECK(xbox_file_read_filter_match("D:/src/afs/afs00.afs") == mask);
+    CHECK(xbox_file_read_filter_match("\\AFS\\xafs00.afs") == 0
+          && xbox_file_read_filter_match("afs00.afs") == 0);
+    xbox_file_read_filter_opened((const void *)(uintptr_t)0x55u, mask);
+    CHECK(xbox_file_read_filter_of((const void *)(uintptr_t)0x55u) == mask);
+    memset(buf, 0xAB, sizeof buf);
+    s_file_calls = 0;
+    xbox_file_read_filter_run(mask, 0x1A382800u, buf, sizeof buf);
+    CHECK(s_file_calls == 1 && s_file_off == 0x1A382800u && s_file_len == 8 && buf[7] == 0);
+
+    /* Off: no answer once the flip applies it, no callback, stock bytes. */
+    CHECK(xbox_mod_set_enabled(med, 0) == XBOX_MOD_OFF);
+    frame_out();
+    nv2a_host_image_flip(2);
+    CHECK(nv2a_host_image_count() == 0);
+    s_med_calls = 0;
+    CHECK(!med_ask(2, &hi, MED_HASH) && s_med_calls == 0);
+    memset(buf, 0xAB, sizeof buf);
+    xbox_file_read_filter_run(mask, 0, buf, sizeof buf);
+    CHECK(s_file_calls == 1 && buf[0] == 0xAB);
+
+    /* On again: back at the next flip. */
+    CHECK(xbox_mod_set_enabled(med, 1) == XBOX_MOD_ON);
+    frame_out();
+    nv2a_host_image_flip(2);
+    CHECK(nv2a_host_image_count() == 1 && med_ask(1, &hi, MED_HASH) && hi.width == 2);
+    xbox_file_read_filter_closed((const void *)(uintptr_t)0x55u);
+    CHECK(xbox_file_read_filter_of((const void *)(uintptr_t)0x55u) == 0);
+
+    /* A re-init holds one filter and one provider, not two. */
+    start(NULL, NULL, mods);
+    nv2a_host_image_flip(2);
+    CHECK(xbox_file_read_filter_count() == 1 && nv2a_host_image_count() == 1);
+    /* Switched off by the user file: not inited, nothing registered. */
+    start("[mods]\nmed = false\n", NULL, mods);
+    nv2a_host_image_flip(2);
+    CHECK(xbox_file_read_filter_count() == 0 && nv2a_host_image_count() == 0);
+}
+
 int main(void)
 {
     MKDIR("config");
@@ -1040,6 +1225,7 @@ int main(void)
     test_hook_state();
     test_hud_table();
     test_hud_capturing();
+    test_media();
     xbox_mod_shutdown();
     remove("config/config.toml");
     printf("mod_hook: %d checks, %d failed\n", s_checks, s_fail);

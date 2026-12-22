@@ -28,7 +28,7 @@ static uint64_t q_now(void *c) { (void)c; return 0; }
 
 static uint32_t occ_run(unsigned scale, uint64_t samples)
 {
-    static const struct nv2a_occ_ops ops = { q_get, q_put, q_begin, q_end, q_result, q_now, NULL };
+    static const struct nv2a_occ_ops ops = { q_get, q_put, q_begin, q_end, q_result, q_now, NULL, NULL };
     static struct nv2a_occ o;
     static uint32_t mem[64];
     nv2a_occ_init(&o, &ops, (uint8_t *)mem);
@@ -173,18 +173,18 @@ static int test_stage_lod(void)
     struct nv2a_stage_lod l;
 
     /* Stock: what the backends' clamps always were, and no key bits. */
-    l = nv2a_stage_lod(0, 3, 9, 1, 1);
+    l = nv2a_stage_lod(0, 3, 9, 1, 1, 0, 0.0f);
     CHECK(l.mip == 0 && l.min == 0.0f && l.max == 0.0f && l.key == 0);
-    l = nv2a_stage_lod(2, 1, 5, 1, 6);
+    l = nv2a_stage_lod(2, 1, 5, 1, 6, 0, 0.0f);
     CHECK(l.mip == 2 && l.min == 1.0f && l.max == 5.0f && l.key == 0);
-    l = nv2a_stage_lod(1, 0, 5, 0, 6);
+    l = nv2a_stage_lod(1, 0, 5, 0, 6, 0, 0.0f);
     CHECK(l.mip == 1 && l.min == 0.0f && l.max == 5.0f && l.key == 0);
 
     /* A guest chain: max follows the shift; min moves only when the guest
      * set one, or level 0, the new detail, could never be reached. */
     for (k = 0; k < 4; k++)
         for (gmin = 0; gmin < 2; gmin++) {
-            l = nv2a_stage_lod(2, gmin, 5, scales[k], 6);
+            l = nv2a_stage_lod(2, gmin, 5, scales[k], 6, 0, 0.0f);
             CHECK(l.mip == 2);
             CHECK(feq(l.max, 5.0f + shifts[k]));
             CHECK(feq(l.min, gmin ? 1.0f + shifts[k] : 0.0f));
@@ -197,21 +197,185 @@ static int test_stage_lod(void)
     /* A guest of one level under a chain: the nearest level, over the
      * levels above the guest's own. */
     for (k = 1; k < 4; k++) {
-        l = nv2a_stage_lod(0, 0, 0, scales[k], 4);
+        l = nv2a_stage_lod(0, 0, 0, scales[k], 4, 0, 0.0f);
         CHECK(l.mip == 1 && l.min == 0.0f && feq(l.max, shifts[k]));
         CHECK(l.key >> NV2A_STAGE_LOD_FORCED_BIT & 1u);
     }
     /* A one-level entry has nothing to follow: no mip filter of its own. */
-    l = nv2a_stage_lod(0, 0, 0, 2, 1);
+    l = nv2a_stage_lod(0, 0, 0, 2, 1, 0, 0.0f);
     CHECK(l.mip == 0 && l.min == 0.0f && l.max == 0.0f);
 
+    /* A chain marked blend (XRTP_FLAG_MIP_BLEND) under a guest of one
+     * level: two levels blended over the same range, with the bias, and a
+     * sampler of its own. */
+    for (k = 1; k < 4; k++) {
+        l = nv2a_stage_lod(0, 0, 0, scales[k], 3, 1, -0.5f);
+        CHECK(l.mip == 2 && l.min == 0.0f && feq(l.max, shifts[k]) && l.bias == -0.5f);
+        CHECK(l.key >> NV2A_STAGE_LOD_FORCED_BIT & 1u);
+        CHECK(l.key >> NV2A_STAGE_LOD_BLEND_BIT & 1u);
+        CHECK(l.key != nv2a_stage_lod(0, 0, 0, scales[k], 3, 0, -0.5f).key);
+        CHECK(nv2a_stage_lod(0, 0, 0, scales[k], 3, 0, -0.5f).bias == 0.0f);
+    }
+    /* The mark changes nothing where the guest mips, on a one-level entry,
+     * or on stock: the guest's own filter and bias rule there. */
+    l = nv2a_stage_lod(2, 0, 5, 4, 6, 1, -0.5f);
+    CHECK(l.mip == 2 && feq(l.max, 7.0f) && l.bias == 0.0f
+          && !(l.key >> NV2A_STAGE_LOD_BLEND_BIT & 1u));
+    l = nv2a_stage_lod(1, 0, 5, 4, 6, 1, -0.5f);
+    CHECK(l.mip == 1 && l.bias == 0.0f);
+    l = nv2a_stage_lod(0, 0, 0, 4, 1, 1, -0.5f);
+    CHECK(l.mip == 0 && l.bias == 0.0f && !(l.key >> NV2A_STAGE_LOD_BLEND_BIT & 1u));
+    l = nv2a_stage_lod(0, 0, 0, 1, 1, 1, -0.5f);
+    CHECK(l.mip == 0 && l.bias == 0.0f && l.key == 0);
+
+    /* RECOMP_DEBUG=pack_mip_bias: a number within [-2, 2], else the
+     * default. */
+    CHECK(nv2a_stage_blend_bias(NULL) == NV2A_STAGE_BLEND_BIAS);
+    CHECK(nv2a_stage_blend_bias("-0.25") == -0.25f);
+    CHECK(nv2a_stage_blend_bias("0") == 0.0f);
+    CHECK(nv2a_stage_blend_bias("abc") == NV2A_STAGE_BLEND_BIAS);
+    CHECK(nv2a_stage_blend_bias("3") == NV2A_STAGE_BLEND_BIAS);
+    CHECK(nv2a_stage_blend_bias("nan") == NV2A_STAGE_BLEND_BIAS);
+
     /* Two scales never share a sampler. */
-    CHECK(nv2a_stage_lod(1, 0, 5, 2, 6).key != nv2a_stage_lod(1, 0, 5, 3, 6).key);
+    CHECK(nv2a_stage_lod(1, 0, 5, 2, 6, 0, 0.0f).key != nv2a_stage_lod(1, 0, 5, 3, 6, 0, 0.0f).key);
 
     CHECK(nv2a_stage_pack_scale(64, 64) == 1 && nv2a_stage_pack_scale(64, 128) == 2
           && nv2a_stage_pack_scale(64, 192) == 3 && nv2a_stage_pack_scale(64, 256) == 4);
     CHECK(nv2a_stage_pack_scale(64, 100) == 1 && nv2a_stage_pack_scale(64, 32) == 1
           && nv2a_stage_pack_scale(0, 32) == 1 && nv2a_stage_pack_scale(64, 64 * 16) == 1);
+    return 0;
+}
+
+/* nv2a_host_scale_fit, and the device fit of render.scale:
+ * the frame at the scale within the GPU's texture side, hor+ included,
+ * lowered once by opts_set, set_max_dim and apply alike. Leaves the
+ * options stock and the limit unset. */
+static int test_scale_fit(void)
+{
+    struct nv2a_host_opts o;
+
+    /* Pure: asked scale, target size, max dim -> used scale. */
+    CHECK(nv2a_host_scale_fit(0, 640, 480, 16384) == 1);
+    CHECK(nv2a_host_scale_fit(1, 640, 480, 16384) == 1);
+    CHECK(nv2a_host_scale_fit(6, 640, 480, 16384) == 6);
+    CHECK(nv2a_host_scale_fit(25, 640, 480, 16384) == 25);     /* 16000 fits */
+    CHECK(nv2a_host_scale_fit(26, 640, 480, 16384) == 25);
+    CHECK(nv2a_host_scale_fit(100, 854, 480, 16384) == 19);    /* 16:9: 16226 */
+    CHECK(nv2a_host_scale_fit(100, 854, 480, 4096) == 4);      /* a 4096 GLES */
+    CHECK(nv2a_host_scale_fit(100, 480, 854, 4096) == 4);      /* height-bound */
+    CHECK(nv2a_host_scale_fit(8, 20000, 480, 16384) == 1);     /* too big at 1x */
+    CHECK(nv2a_host_scale_fit(8, 0, 0, 16384) == 8);
+    CHECK(nv2a_host_scale_fit(0xFFFFFFFFu, 1, 1, 0xFFFFFFFFu) == 0xFFFFFFFFu);
+
+    /* The device's top for the frame: 4:3 then 16:9 under the default. */
+    CHECK(nv2a_host_max_dim() == NV2A_HOST_MAX_DIM_DEFAULT);
+    CHECK(nv2a_host_scale_max() == 25);
+    memset(&o, 0, sizeof o);
+    o.aspect_w = 16;
+    o.aspect_h = 9;
+    o.render_scale = 6;
+    nv2a_host_opts_set(&o);
+    CHECK(nv2a_host_scale_max() == 19);
+    CHECK(nv2a_host_render_scale() == 6);       /* the player's 6 is 6 */
+    o.render_scale = 40;
+    nv2a_host_opts_set(&o);
+    CHECK(nv2a_host_render_scale() == 19);      /* 854 * 19 = 16226 */
+
+    /* A smaller device lowers the scale in force when it says so... */
+    nv2a_host_set_max_dim(4096);
+    CHECK(nv2a_host_max_dim() == 4096 && nv2a_host_scale_max() == 4);
+    CHECK(nv2a_host_render_scale() == 4);
+    /* ...fitting the player's 40 again, not the 19 used before. */
+    nv2a_host_set_max_dim(16384);
+    CHECK(nv2a_host_render_scale() == 19);
+    nv2a_host_set_max_dim(4096);
+    CHECK(nv2a_host_render_scale() == 4);
+    /* ...and a later request past it. */
+    o.render_scale = 12;
+    nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+    nv2a_host_opts_apply();
+    CHECK(nv2a_host_render_scale() == 4);
+    o.render_scale = 3;
+    nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+    CHECK(nv2a_host_opts_apply() & NV2A_OPT_SCALE);
+    CHECK(nv2a_host_render_scale() == 3);
+
+    /* The asked value stays apart from the fit: a caller that sets the
+     * options again (GLES's opts_drop) hands it back, not the fit. */
+    o.render_scale = 40;
+    nv2a_host_opts_set(&o);
+    CHECK(nv2a_host_render_scale() == 4 && nv2a_host_render_scale_asked() == 40);
+    o = *nv2a_host_opts();
+    o.render_scale = nv2a_host_render_scale_asked();
+    nv2a_host_opts_set(&o);
+    nv2a_host_set_max_dim(16384);
+    CHECK(nv2a_host_render_scale() == 19);
+
+    /* A draw takes its target's scale, lowered or not, else the frame's. */
+    CHECK(nv2a_host_draw_scale(0) == 19 && nv2a_host_draw_scale(7) == 7);
+
+    /* The top fits the largest display mode set (present_pick, every
+     * flip): a 720p title's 1280x720 (no pad at 16:9) takes 12 at 16384,
+     * not 640x480's 19. The first mode marks the run live, so from there
+     * a refit is a request: nothing moves until the flip's apply reports
+     * NV2A_OPT_SCALE, as for the menu's, and the backends drop every
+     * target of the old scale (scale_drop, nv2a_occ_set_scale). */
+    o.render_scale = 16;
+    nv2a_host_opts_set(&o);
+    CHECK(nv2a_host_render_scale() == 16);
+    {
+        uint32_t g = nv2a_host_opts_gen();
+        nv2a_host_scale_frame(1280, 720);
+        CHECK(nv2a_host_scale_max() == 12);
+        CHECK(nv2a_host_render_scale() == 16 && nv2a_host_opts_gen() == g);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE);
+        CHECK(nv2a_host_render_scale() == 12 && nv2a_host_render_scale_asked() == 16);
+        CHECK(nv2a_host_opts_gen() != g);
+
+        /* Only ever larger: the same mode, or a title going back to
+         * 640x480, keeps 12, so alternating modes cannot swing it. */
+        g = nv2a_host_opts_gen();
+        nv2a_host_scale_frame(1280, 720);
+        nv2a_host_scale_frame(640, 480);
+        nv2a_host_scale_frame(0, 0);
+        CHECK(nv2a_host_scale_max() == 12 && !nv2a_host_opts_apply());
+        CHECK(nv2a_host_render_scale() == 12 && nv2a_host_opts_gen() == g);
+
+        /* A device limit after the first flip is a request too. */
+        nv2a_host_set_max_dim(4096);
+        CHECK(nv2a_host_render_scale() == 12);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE && nv2a_host_render_scale() == 3);
+        nv2a_host_set_max_dim(16384);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE && nv2a_host_render_scale() == 12);
+
+        /* The player's request in flight is not overwritten by a refit:
+         * the player's 6 stands, not the 16 fitted to 1080p's 8. */
+        o.render_scale = 6;
+        nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+        nv2a_host_scale_frame(1920, 1080);
+        CHECK(nv2a_host_scale_max() == 8);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE && nv2a_host_render_scale() == 6);
+        CHECK(nv2a_host_render_scale_asked() == 6);
+
+        /* Scale 1 stays as it is through a device or mode change: no
+         * request, no bump. */
+        o.render_scale = 1;
+        nv2a_host_opts_request(&o, NV2A_OPT_SCALE);
+        CHECK(nv2a_host_opts_apply() == NV2A_OPT_SCALE);
+        g = nv2a_host_opts_gen();
+        nv2a_host_set_max_dim(2048);
+        nv2a_host_scale_frame(1920, 1080);
+        nv2a_host_set_max_dim(16384);
+        CHECK(!nv2a_host_opts_apply());
+        CHECK(nv2a_host_render_scale() == 1 && nv2a_host_opts_gen() == g);
+    }
+
+    nv2a_host_set_max_dim(0);
+    memset(&o, 0, sizeof o);
+    nv2a_host_opts_set(&o);
+    nv2a_host_opts_apply();
+    CHECK(nv2a_host_render_scale() == 1 && nv2a_host_max_dim() == 16384);
     return 0;
 }
 
@@ -237,6 +401,13 @@ int main(void)
     /* Clamp: a 4096 surface at 4x does not fit 8192, 2x does. */
     CHECK(nv2a_host_size(4096, 64, 4, 8192, &hw, &hh) == 2 && hw == 8192 && hh == 128);
     CHECK(nv2a_host_size(4096, 4096, 4, 4096, &hw, &hh) == 1 && hw == 4096);
+    /* No fixed top: 6 is 6, and a huge factor is cut by
+     * division, never stepped down, nor overflowed. */
+    CHECK(nv2a_host_size(640, 480, 6, 16384, &hw, &hh) == 6 && hw == 3840 && hh == 2880);
+    CHECK(nv2a_host_size(640, 480, 4000000000u, 16384, &hw, &hh) == 25 && hw == 16000
+          && hh == 12000);
+    if (test_scale_fit())
+        return 1;
 
     /* Hor+ padding: none at stock; at 16:9 the 4:3-shaped targets get
      * round((h*16/9 - w)/2) a side, square ones the same ratio and the
@@ -434,8 +605,13 @@ int main(void)
             /* The frame's left pad edge, read the guest way, is that column. */
             nv2a_rt_guest_read(512, 149, &sc, &off);
             CHECK(fabsf((-107.0f / 640.0f * sc + off) * 810.0f - 64.0f) <= 1.0f);
+            /* The read spans [65, 745): one guest texel inside the 682
+             * columns the stretch drew (64..745), so u 0 starts at column 65
+             * and u 1 ends on the 744/745 boundary, never in the overscan
+             * beyond. */
             CHECK(nv2a_rt_stretch_read(512, 512, 149, &sc, &off)
-                  && fabsf(sc - 682.0f / 810.0f) < 1e-6f && fabsf(off - 64.0f / 810.0f) < 1e-6f);
+                  && fabsf(sc - 680.0f / 810.0f) < 1e-6f && fabsf(off - 65.0f / 810.0f) < 1e-6f);
+            CHECK(fabsf((off + sc) * 810.0f - 745.0f) < 1e-4f);
             CHECK(!nv2a_rt_stretch_read(640, 480, 107, &sc, &off));   /* the frame: whole */
             /* The frame itself still stretches over all of its pads. */
             c = c0;
@@ -522,6 +698,158 @@ int main(void)
         CHECK(!nv2a_rt_pitch_alias(0x11, 320, 240, 0x203, 640));    /* linear read, swizzled target */
         CHECK(!nv2a_rt_pitch_alias(0x0C, 1280, 256, 0x108, 2560));  /* DXT1 */
         CHECK(!nv2a_rt_pitch_alias(0x0E, 1280, 256, 0x108, 2560));  /* DXT3 */
+        /* A texture inside a target (nv2a_rt_tex_window): Breakdown's post
+         * pass reads its 640x480 pitch-2560 frame at 0x00718000 as a
+         * 640x448 LIN_A8R8G8B8 at 0x00722000, 16 rows down. */
+        {
+            uint32_t x = 99, y = 99;
+            CHECK(nv2a_rt_tex_window(0x00722000, 0x12, 2560, 640, 448,
+                                     0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(x == 0 && y == 16);
+            /* Either memory window of the same bytes. */
+            CHECK(nv2a_rt_tex_window(0x80722000, 0x12, 2560, 640, 448,
+                                     0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(x == 0 && y == 16);
+            /* Along a row too: 32 texels in, 8 rows down, 256x128 of it. */
+            CHECK(nv2a_rt_tex_window(0x00718000 + 8 * 2560 + 32 * 4, 0x12, 2560, 256, 128,
+                                     0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(x == 32 && y == 8);
+            /* The base is the whole-target bind, not a window. */
+            CHECK(!nv2a_rt_tex_window(0x00718000, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            /* Hor+: the copy of a window across the target's width keeps
+             * the target's pads (Breakdown's post pass, 107 a side at
+             * 16:9); a narrower window, or one along a row, is unpadded,
+             * and so is any window of an unpadded target. */
+            CHECK(nv2a_rt_window_pad(0, 640, 640, 107) == 107);
+            CHECK(nv2a_rt_window_pad(0, 640, 640, 0) == 0);
+            CHECK(nv2a_rt_window_pad(32, 256, 640, 107) == 0);
+            CHECK(nv2a_rt_window_pad(0, 256, 640, 107) == 0);
+            /* Hor+ squeeze: Breakdown's bright pass draws the
+             * padded 640x448 window into its unpadded 256x128, a pad's
+             * share 107 / 854 a side; a pass from the squeezed 256x128
+             * keeps that share. A square, an unpadded source, or a
+             * target wider than its source is no squeeze. */
+            {
+                float f = nv2a_rt_squeeze_src(640, 448, 107, 0.0f, 256), sc, off;
+                CHECK(fabsf(f - 107.0f / 854.0f) < 1e-6f);
+                CHECK(nv2a_rt_squeeze_src(256, 128, 0, f, 256) == f);
+                CHECK(nv2a_rt_squeeze_src(256, 256, 75, 0.0f, 256) == 0.0f);
+                CHECK(nv2a_rt_squeeze_src(640, 448, 0, 0.0f, 256) == 0.0f);
+                CHECK(nv2a_rt_squeeze_src(256, 128, 0, f, 512) == 0.0f);
+                /* A centred read takes the stock picture from the middle:
+                 * u 0 and 1 land on the frame's 4:3 edges, 107 and 747. */
+                nv2a_rt_squeeze_read(f, &sc, &off);
+                CHECK(fabsf(off * 854.0f - 107.0f) < 1e-3f);
+                CHECK(fabsf((sc + off) * 854.0f - 747.0f) < 1e-3f);
+                /* The pad comes before a stale mark: a squeezed target that
+                 * grew to a padded 640x480 holds a frame of its own. */
+                CHECK(fabsf(nv2a_rt_squeeze_src(640, 480, 107, 0.2f, 256) - 107.0f / 854.0f)
+                      < 1e-6f);
+            }
+            /* The decision (nv2a_rt_squeeze_pass), both backends': the
+             * bright pass is a quad over the whole 256x128 reading the
+             * whole 640x448 window copy in texels. */
+            {
+                const float quad[4][2] = {{0, 0}, {256, 0}, {256, 128}, {0, 128}};
+                const float strip[4][2] = {{0, 0}, {256, 0}, {256, 32}, {0, 32}};
+                const float win[4][2] = {{0.5f, 0.5f}, {640.5f, 0.5f}, {640.5f, 448.5f},
+                                         {0.5f, 448.5f}};
+                const float zoom[4][2] = {{160, 112}, {480, 112}, {480, 336}, {160, 336}};
+                const float norm[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+                const float nan_xy[2][2] = {{0, 0}, {NAN, 128}};
+                struct nv2a_squeeze_stage st[4];
+                float f = 107.0f / 854.0f;
+                int cov = nv2a_rt_squeeze_covers(quad, 4, 256, 128);
+                CHECK(cov);
+                CHECK(!nv2a_rt_squeeze_covers(strip, 4, 256, 128));
+                CHECK(!nv2a_rt_squeeze_covers(nan_xy, 2, 256, 128));
+                CHECK(!nv2a_rt_squeeze_covers(quad, 0, 256, 128));
+                CHECK(nv2a_rt_squeeze_spans(win, 4, 1.0f, 1.0f, 640, 448));
+                CHECK(nv2a_rt_squeeze_spans(norm, 4, 256.0f, 128.0f, 256, 128));
+                CHECK(!nv2a_rt_squeeze_spans(zoom, 4, 1.0f, 1.0f, 640, 448));
+                memset(st, 0, sizeof st);
+                st[0].kind = NV2A_SQUEEZE_RT;
+                st[0].w = 640;
+                st[0].h = 448;
+                st[0].pad = 107;
+                st[0].spans = 1;
+                CHECK(fabsf(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) - f) < 1e-6f);
+                /* Not covering, a padded target, no vertices, a long batch. */
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, 0) == 0.0f);
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 75, 4, cov) == 0.0f);
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 0, cov) == 0.0f);
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, NV2A_ASPECT_UV_MAX + 1, cov) == 0.0f);
+                /* A zoom into the frame, a guest picture (or cube, or
+                 * shadow map) on another stage. */
+                st[0].spans = 0;
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == 0.0f);
+                st[0].spans = 1;
+                st[2].kind = NV2A_SQUEEZE_PICTURE;
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == 0.0f);
+                /* The blur: taps of the squeezed 256x128 on two stages. */
+                memset(st, 0, sizeof st);
+                st[0].kind = st[1].kind = NV2A_SQUEEZE_RT;
+                st[0].w = st[1].w = 256;
+                st[0].h = st[1].h = 128;
+                st[0].squeeze = st[1].squeeze = f;
+                st[0].spans = st[1].spans = 1;
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == f);
+                /* An unsqueezed flat target on one tap rules it out; no
+                 * render target at all is no pass. */
+                st[1].squeeze = 0.0f;
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == 0.0f);
+                memset(st, 0, sizeof st);
+                CHECK(nv2a_rt_squeeze_pass(st, 256, 0, 4, cov) == 0.0f);
+                /* The mark: a pass sets it, a sprite or partial pass keeps
+                 * it, a covering batch that is no pass replaces it. */
+                CHECK(nv2a_rt_squeeze_mark(0.0f, f, 1) == f);
+                CHECK(nv2a_rt_squeeze_mark(f, 0.0f, 0) == f);
+                CHECK(nv2a_rt_squeeze_mark(f, 0.0f, 1) == 0.0f);
+                /* A window copy: across the width it carries the mark, a
+                 * crop does not. */
+                CHECK(nv2a_rt_window_squeeze(0, 256, 256, f) == f);
+                CHECK(nv2a_rt_window_squeeze(0, 128, 256, f) == 0.0f);
+                CHECK(nv2a_rt_window_squeeze(16, 240, 256, f) == 0.0f);
+                /* A batch into a squeezed target reads a squeezed copy of it
+                 * as is; into a flat one, its middle; a stretch, whole. */
+                CHECK(nv2a_rt_squeeze_remap(f, 0.0f, 0));
+                CHECK(!nv2a_rt_squeeze_remap(f, f, 0));
+                CHECK(!nv2a_rt_squeeze_remap(f, 0.0f, 1));
+                CHECK(!nv2a_rt_squeeze_remap(0.0f, 0.0f, 0));
+                /* Only a blend that keeps nothing of the target clears it. */
+                CHECK(nv2a_blend_replaces(0, 0x0302, 0x0303, 0x8006));
+                CHECK(nv2a_blend_replaces(1, 0x0001, 0x0000, 0x8006));
+                CHECK(nv2a_blend_replaces(1, 0x0302, 0x0000, 0x8006));
+                CHECK(!nv2a_blend_replaces(1, 0x0302, 0x0303, 0x8006)); /* alpha fade */
+                CHECK(!nv2a_blend_replaces(1, 0x0001, 0x0001, 0x8006)); /* additive */
+                CHECK(!nv2a_blend_replaces(1, 0x0306, 0x0000, 0x8006)); /* reads dst */
+                CHECK(!nv2a_blend_replaces(1, 0x0001, 0x0000, 0x8008)); /* max */
+            }
+            /* Before the target, past its rows, past its columns, a
+             * texel split across bytes, another pitch, a swizzled read or
+             * target, a 16-bit read of a 32-bit target: none. */
+            CHECK(!nv2a_rt_tex_window(0x00710000, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x12, 2560, 640, 480,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00718000 + 32 * 4, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722002, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x12, 1280, 320, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x06, 0, 512, 256,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x12, 2560, 640, 448,
+                                      0x00718000, 0x208, 2560, 640, 480, &x, &y));
+            CHECK(!nv2a_rt_tex_window(0x00722000, 0x11, 2560, 640, 448,
+                                      0x00718000, 0x108, 2560, 640, 480, &x, &y));
+            /* A 16-bit target read as 16-bit, two rows down. */
+            CHECK(nv2a_rt_tex_window(0x00100000 + 2 * 640, 0x11, 640, 320, 238,
+                                     0x00100000, 0x103, 640, 320, 240, &x, &y));
+            CHECK(x == 0 && y == 2);
+        }
         CHECK(!nv2a_rt_pitch_alias(0x0F, 1280, 256, 0x108, 2560));  /* DXT5 */
         CHECK(!nv2a_rt_pitch_alias(0x12, 0, 480, 0x108, 2560));     /* no pitch */
         CHECK(!nv2a_rt_pitch_alias(0x12, 2560, 480, 0x108, 0));
@@ -552,6 +880,20 @@ int main(void)
         CHECK(!nv2a_aspect_layer_w(5.64599f) && !nv2a_aspect_layer_w(259.141f)
               && !nv2a_aspect_layer_w(3.0005f));
         CHECK(!nv2a_aspect_layer_w(0.5f) && !nv2a_aspect_layer_w(-1.0f) && !nv2a_aspect_layer_w(2048.0f));
+        /* A dest-alpha shadow volume (depth test on, no depth write,
+         * additive into alpha alone: BLiNX 1's stage shadows) is no
+         * layer. A 2D alpha mask stays one: no depth test, a depth
+         * write, ZFUNC ALWAYS, blend off, a destination factor other than
+         * ONE, a colour write or a fully masked batch. */
+        CHECK(nv2a_aspect_volume(1, 0, 0x0201u, 1, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(0, 0, 0x0201u, 1, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 1, 0x0201u, 1, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 0, 0x0207u, 1, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 0, 0x0201u, 0, 1u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 0, 0x0201u, 1, 0x0303u, 0x00FFFFFFu));
+        CHECK(!nv2a_aspect_volume(1, 0, 0x0201u, 1, 1u, 0)
+              && !nv2a_aspect_volume(1, 0, 0x0201u, 1, 1u, 0xFF000000u)
+              && !nv2a_aspect_volume(1, 0, 0x0201u, 1, 1u, 0xFFFFFFFFu));
     }
 
     /* ---- hor+ corner HUD: one batch spanning the frame, not full width ---- */
@@ -674,6 +1016,71 @@ int main(void)
                 vf[i][3] = 1.5f;    /* neither a whole layer nor a reciprocal */
             CHECK(BATCH_2D(4, 0) == 0);
             CHECK(BATCH_2D(4, 1) == 0);
+            /* w 0 and +inf draw at w 1 (nv2a_aspect_draw_w): CRI Sofdec's
+             * movie quad (Shadow the Hedgehog's Op.sfd, w 0 over
+             * 0.53..640.53) is a screen layer, so display.movie places it.
+             * -inf and NaN draw as they are and stay off every layer. */
+            CHECK(nv2a_aspect_draw_w(0.0f) == 1.0f && nv2a_aspect_draw_w(-0.0f) == 1.0f
+                  && nv2a_aspect_draw_w(INFINITY) == 1.0f && nv2a_aspect_draw_w(2.0f) == 2.0f
+                  && nv2a_aspect_draw_w(-INFINITY) == -INFINITY);
+            CHECK(isnan(nv2a_aspect_draw_w(NAN)));
+            {
+                float mv[4][4] = { { 0.53125f, 0.53125f, 0, 0 }, { 640.53125f, 0.53125f, 0, 0 },
+                                   { 0.53125f, 480.53125f, 0, 0 },
+                                   { 640.53125f, 480.53125f, 0, 0 } };
+                float l = 0.0f, h = 0.0f;
+                struct nv2a_aspect_gate fresh = { -1, 0, 0 };
+                unsigned j;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 1);
+                CHECK(nv2a_aspect_scan(&fresh, (const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1,
+                                       slot, 4, NULL, &l, &h) == 1);
+                CHECK(fresh.two_d == 1 && !fresh.vary_z && l == 0.53125f && h == 640.53125f);
+                /* full width, so with the movie's guest picture it is placed
+                 * by display.movie, not centred */
+                CHECK(nv2a_aspect_full_width(l, h, 640));
+                CHECK(nv2a_aspect_place(fresh.two_d, 1, 1, 0, NV2A_MOVIE_FIT)
+                      == NV2A_PLACE_STRETCH);
+                CHECK(nv2a_aspect_place(fresh.two_d, 1, 1, 0, NV2A_MOVIE_FILL)
+                      == NV2A_PLACE_COVER);
+                CHECK(nv2a_aspect_place(fresh.two_d, 1, 1, 0, NV2A_MOVIE_BLACK)
+                      == NV2A_PLACE_CENTRE);
+                /* w 0 is no near layer: nv2a_aspect_flat still says no */
+                CHECK(nv2a_aspect_flat((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot, 4,
+                                       NULL) == 0);
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = INFINITY;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 1) == 1);
+                {
+                    struct nv2a_aspect_gate inf = { -1, 0, 0 };
+                    CHECK(nv2a_aspect_scan(&inf, (const uint32_t (*)[4])prog, 0, cst, &mv[0][0],
+                                           1, slot, 4, NULL, &l, &h) == 1 && inf.two_d == 1);
+                }
+                /* 0 and +inf mixed: both draw at w 1, one layer */
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = (j & 1) ? 0.0f : INFINITY;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 1);
+                {
+                    struct nv2a_aspect_gate mix = { -1, 0, 0 };
+                    CHECK(nv2a_aspect_scan(&mix, (const uint32_t (*)[4])prog, 0, cst, &mv[0][0],
+                                           1, slot, 4, NULL, &l, &h) == 1 && mix.two_d == 1);
+                }
+                /* one vertex at 0, the rest at a real depth: not one layer */
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = j ? 3.0f : 0.0f;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 0);
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = -INFINITY;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 0);
+                for (j = 0; j < 4; j++)
+                    mv[j][3] = NAN;
+                CHECK(nv2a_aspect_batch_2d((const uint32_t (*)[4])prog, 0, cst, &mv[0][0], 1, slot,
+                                           4, 0) == 0);
+            }
             for (i = 0; i < 4; i++)
                 vf[i][3] = 1.0f;
             /* No answer: it must not settle a hash as 3D. */
@@ -795,12 +1202,207 @@ int main(void)
         CHECK(nv2a_aspect_quad_span(lo, hi, 640)
               && nv2a_aspect_full_tris((const float (*)[2])xy, idx, 2, 640));
         /* so, sampling only padded targets, it is stretched */
-        CHECK(nv2a_aspect_quad_ok(1, 0, 0));
+        CHECK(nv2a_aspect_quad_ok(1, 0, 0, 0));
         CHECK(nv2a_aspect_place(1, 1, 0, 0, NV2A_MOVIE_BLACK) == NV2A_PLACE_STRETCH);
         /* Stages that rule it out: nothing padded sampled, an unpadded
          * target, a guest picture. */
-        CHECK(!nv2a_aspect_quad_ok(0, 0, 0) && !nv2a_aspect_quad_ok(1, 1, 0)
-              && !nv2a_aspect_quad_ok(1, 0, 1));
+        CHECK(!nv2a_aspect_quad_ok(0, 0, 0, 0) && !nv2a_aspect_quad_ok(1, 1, 0, 0)
+              && !nv2a_aspect_quad_ok(1, 0, 1, 0));
+        /* Untextured, it is a clear by drawing: Shadow the Hedgehog's
+         * per-frame quad over its 512x384 scene target, depth on. It is
+         * a screen quad when it covers the whole frame, and stretched,
+         * so the pads' depth is cleared with the columns'. */
+        CHECK(nv2a_aspect_quad_ok(0, 0, 0, 1) && !nv2a_aspect_quad_ok(0, 1, 0, 1)
+              && !nv2a_aspect_quad_ok(0, 0, 1, 1));
+        {
+            float full[4][2] = { { 0.53f, 0.53f }, { 512.53f, 0.53f },
+                                 { 0.53f, 384.53f }, { 512.53f, 384.53f } };
+            float top[4][2] = { { 0.53f, 0.53f }, { 512.53f, 0.53f },
+                                { 0.53f, 96.53f }, { 512.53f, 96.53f } };
+            float haze[4][2] = { { -40.0f, 0.0f }, { 560.0f, 0.0f },
+                                 { -40.0f, 384.0f }, { 560.0f, 384.0f } };
+            float nan_q[4][2] = { { 0.0f, 0.0f }, { 512.0f, 0.0f },
+                                  { 0.0f, NAN }, { 512.0f, 384.0f } };
+            CHECK(nv2a_aspect_quad_fills((const float (*)[2])full, 4, 512, 384, NULL));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])top, 4, 512, 384, NULL));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])haze, 4, 512, 384, NULL));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])nan_q, 4, 512, 384, NULL));
+            CHECK(!nv2a_aspect_quad_fills((const float (*)[2])full, 0, 512, 384, NULL));
+            {
+                /* Overhanging in y alone, or inset past the slack. */
+                float tall[4][2] = { { 0.53f, -20.0f }, { 512.53f, -20.0f },
+                                     { 0.53f, 404.0f }, { 512.53f, 404.0f } };
+                float inset[4][2] = { { 4.0f, 0.53f }, { 508.0f, 0.53f },
+                                      { 4.0f, 384.53f }, { 508.0f, 384.53f } };
+                CHECK(!nv2a_aspect_quad_fills((const float (*)[2])tall, 4, 512, 384, NULL));
+                CHECK(!nv2a_aspect_quad_fills((const float (*)[2])inset, 4, 512, 384, NULL));
+            }
+            /* It samples no guest picture, so display.movie never moves it. */
+            CHECK(nv2a_aspect_place(1, 1, nv2a_aspect_place_tex(0, 0), 0, NV2A_MOVIE_FIT)
+                  == NV2A_PLACE_STRETCH);
+            CHECK(nv2a_aspect_place(1, 1, nv2a_aspect_place_tex(0, 0), 0, NV2A_MOVIE_FILL)
+                  == NV2A_PLACE_STRETCH);
+            /* Stretched, its box spans the padded target (pad 51 at 16:10). */
+            {
+                uint32_t box[4] = { 0, 0, 512, 384 }, hb[4];
+                nv2a_aspect_box(box, 512, 384, 51, 1, NV2A_PLACE_STRETCH, 1, 0, hb);
+                CHECK(hb[0] == 0 && hb[2] == 614);
+            }
+            /* Its edges, 0.53 and 512.53 (the XDK bias), snap to 0.5 and
+             * 512.5: a tie the NV2A keeps, but its w is not 1, so the tie
+             * shift leaves it. Stretched over 16:10 at render.scale 2 the
+             * left edge lands at host 1.2 and the top at 1.0, past the
+             * first pixel centres (0.5): a white line on the left and top
+             * held stale colour and depth there. Mapped edge to edge
+             * (nv2a_aspect_fill_map) it covers host 0..1228 x 0..768. */
+            {
+                static struct nv2a_pb_vsh fv;
+                struct nv2a_host_opts fo;
+                struct nv2a_vp_consts fc;
+                float fb[4], hx0, hx1, hy0, hy1;
+                const float hw = 1228.0f, hh = 768.0f;
+                memset(&fo, 0, sizeof fo);
+                fo.aspect_w = 16;
+                fo.aspect_h = 10;
+                nv2a_host_opts_set(&fo);
+                CHECK(nv2a_aspect_quad_fills((const float (*)[2])full, 4, 512, 384, fb));
+                CHECK(fb[0] == 0.53f && fb[1] == 0.53f && fb[2] == 512.53f && fb[3] == 384.53f);
+                nv2a_vp_consts_fill(&fv, 0x128, 512, 384, 51, &fc);
+                nv2a_aspect_map(&fc, 512, 384, 51, NV2A_PLACE_STRETCH);
+                nv2a_vp_tie_fill(&fc, (uint32_t)hw, (uint32_t)hh);
+                /* As drawn before: host x of the snapped left edge (w != 1,
+                 * no tie shift) misses host column 0's centre. */
+                hx0 = (0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * hw;
+                hy0 = (1.0f - (0.5f * fc.c[1] + fc.c[5])) * 0.5f * hh;
+                CHECK(hx0 > 0.5f && hy0 > 0.5f);
+                nv2a_aspect_fill_map(&fc, fb, 512, 384);
+                hx0 = (0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * hw;
+                hx1 = (512.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * hw;
+                hy0 = (1.0f - (0.5f * fc.c[1] + fc.c[5])) * 0.5f * hh;
+                hy1 = (1.0f - (384.5f * fc.c[1] + fc.c[5])) * 0.5f * hh;
+                CHECK(fabsf(hx0) < 1e-3f && fabsf(hx1 - hw) < 1e-3f);
+                CHECK(fabsf(hy0) < 1e-3f && fabsf(hy1 - hh) < 1e-3f);
+                CHECK(fc.c[6] == 0.0f && fc.c[7] == 0.0f);
+                /* At 1x the stretch alone (614 / 512) moves 0.5 to 0.6. */
+                nv2a_vp_consts_fill(&fv, 0x128, 512, 384, 51, &fc);
+                nv2a_aspect_map(&fc, 512, 384, 51, NV2A_PLACE_STRETCH);
+                nv2a_vp_tie_fill(&fc, 614, 384);
+                CHECK((0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 614.0f > 0.5f);
+                nv2a_aspect_fill_map(&fc, fb, 512, 384);
+                CHECK(fabsf((0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 614.0f) < 1e-3f);
+                CHECK(fabsf((512.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 614.0f - 614.0f) < 1e-3f);
+                /* A degenerate box leaves the constants alone. */
+                {
+                    float thin[4] = { 0.5f, 0.5f, 0.9f, 384.5f };
+                    struct nv2a_vp_consts keep = fc;
+                    nv2a_aspect_fill_map(&fc, thin, 512, 384);
+                    CHECK(!memcmp(&keep, &fc, sizeof fc));
+                }
+                /* Hor+ off at render.scale 2 (unpadded 512x384 drawn at
+                 * 1024x768): the snapped 0.5 lands at host 1.0 on both
+                 * axes, the same line. Only a scaled unpadded target
+                 * takes the path (nv2a_aspect_fill_scaled), and only a
+                 * frame-filling quad with no vertex at a raw w of 1
+                 * (nv2a_aspect_fill_quad). */
+                CHECK(nv2a_aspect_fill_scaled(0, 512, 384, 1024, 768));
+                CHECK(!nv2a_aspect_fill_scaled(0, 512, 384, 512, 384));
+                CHECK(!nv2a_aspect_fill_scaled(51, 512, 384, 1228, 768));
+                {
+                    float sq[4][4] = { { 0.53f, 0.53f, 0.9f, 0.83617f },
+                                       { 512.53f, 0.53f, 0.9f, 0.83617f },
+                                       { 0.53f, 384.53f, 0.9f, 0.83617f },
+                                       { 512.53f, 384.53f, 0.9f, 0.83617f } };
+                    float b2[4];
+                    CHECK(nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0], 1,
+                                                slot, 4, idx, 2, 512, 384, b2));
+                    CHECK(b2[0] == 0.53f && b2[1] == 0.53f && b2[2] == 512.53f
+                          && b2[3] == 384.53f);
+                    /* w 1: the tie shift's own, left as it was. */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 1.0f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    /* A quad short of the frame (a half-height pass) or
+                     * wider than it is no clear. */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 0.83617f;
+                    sq[2][1] = sq[3][1] = 192.53f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    sq[2][1] = sq[3][1] = 384.53f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 640, 480, b2));
+                    /* A raw w of 0 or +inf draws as w 1 (nv2a_aspect_draw_w)
+                     * but the shader's tie shift tests the raw 1 only, so
+                     * those quads take the map. */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 0.0f;
+                    CHECK(nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                1, slot, 4, idx, 2, 512, 384, b2));
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = INFINITY;
+                    CHECK(nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                1, slot, 4, idx, 2, 512, 384, b2));
+                    /* A raw 1 beside a raw 0 is one w after the
+                     * normalisation, but the shader shifts that vertex. */
+                    sq[1][3] = 1.0f;
+                    sq[0][3] = sq[2][3] = sq[3][3] = 0.0f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    /* Mixed w (a quad not parallel to the screen) and w at
+                     * or behind the eye are no screen quad. */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 0.83617f;
+                    sq[3][3] = 0.9f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = -0.5f;
+                    CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst, &sq[0][0],
+                                                 1, slot, 4, idx, 2, 512, 384, b2));
+                    /* The vertices span the frame but no one triangle does
+                     * (two slivers down the edges). */
+                    for (i = 0; i < 4; i++)
+                        sq[i][3] = 0.83617f;
+                    {
+                        static const uint32_t sliver[6] = { 0, 2, 0, 1, 3, 1 };
+                        CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst,
+                                                     &sq[0][0], 1, slot, 4, sliver, 2, 512, 384,
+                                                     b2));
+                    }
+                    /* More vertices than a quad's two triangles is a mesh. */
+                    {
+                        float sq7[7][4];
+                        static const uint32_t idx7[9] = { 0, 1, 2, 1, 3, 2, 4, 5, 6 };
+                        for (i = 0; i < 7; i++)
+                            memcpy(sq7[i], sq[i & 3u], sizeof sq7[i]);
+                        CHECK(!nv2a_aspect_fill_quad((const uint32_t (*)[4])prog, 0, cst,
+                                                     &sq7[0][0], 1, slot, 7, idx7, 3, 512, 384,
+                                                     b2));
+                    }
+                }
+                /* The map applies stretched over a padded target or on an
+                 * unpadded one, never to a padded quad kept CENTRE. */
+                CHECK(nv2a_aspect_fill_applies(51, NV2A_PLACE_STRETCH));
+                CHECK(nv2a_aspect_fill_applies(0, NV2A_PLACE_CENTRE));
+                CHECK(!nv2a_aspect_fill_applies(51, NV2A_PLACE_CENTRE));
+                nv2a_vp_consts_fill(&fv, 0x128, 512, 384, 0, &fc);
+                nv2a_aspect_map(&fc, 512, 384, 0, NV2A_PLACE_CENTRE);
+                nv2a_vp_tie_fill(&fc, 1024, 768);
+                hx0 = (0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 1024.0f;
+                hy0 = (1.0f - (0.5f * fc.c[1] + fc.c[5])) * 0.5f * 768.0f;
+                CHECK(hx0 > 0.5f && hy0 > 0.5f);
+                nv2a_aspect_fill_map(&fc, fb, 512, 384);
+                hx0 = (0.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 1024.0f;
+                hx1 = (512.5f * fc.c[0] + fc.c[4] + 1.0f) * 0.5f * 1024.0f;
+                hy0 = (1.0f - (0.5f * fc.c[1] + fc.c[5])) * 0.5f * 768.0f;
+                hy1 = (1.0f - (384.5f * fc.c[1] + fc.c[5])) * 0.5f * 768.0f;
+                CHECK(fabsf(hx0) < 1e-3f && fabsf(hx1 - 1024.0f) < 1e-3f);
+                CHECK(fabsf(hy0) < 1e-3f && fabsf(hy1 - 768.0f) < 1e-3f);
+                memset(&fo, 0, sizeof fo);
+                nv2a_host_opts_set(&fo);
+            }
+        }
         /* A camera-facing world quad overhanging both edges (a haze plane)
          * spans the width but is no frame-sized pass. */
         CHECK(nv2a_aspect_full_width(-40.0f, 700.0f, 640) && !nv2a_aspect_quad_span(-40.0f, 700.0f, 640));
@@ -1052,15 +1654,25 @@ int main(void)
             vf[i][3] = -1.0f;
         CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
                                       4, xy, &lo, &hi) == 0);
-        /* A w of NaN or infinity: not a screen quad. */
+        /* A w of NaN or -inf: not a screen quad. */
         for (i = 0; i < 4; i++)
             vf[i][3] = NAN;
         CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
                                       4, xy, &lo, &hi) == 0);
         for (i = 0; i < 4; i++)
-            vf[i][3] = INFINITY;
+            vf[i][3] = -INFINITY;
         CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
                                       4, xy, &lo, &hi) == 0);
+        /* +inf and 0 draw at w 1 (nv2a_aspect_draw_w): a screen quad, as
+         * the same quad at w 1 is, even with the two mixed. */
+        for (i = 0; i < 4; i++)
+            vf[i][3] = INFINITY;
+        CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
+                                      4, xy, &lo, &hi) == 1);
+        for (i = 0; i < 4; i++)
+            vf[i][3] = (i & 1) ? 0.0f : INFINITY;
+        CHECK(nv2a_aspect_screen_quad((const uint32_t (*)[4])prog, 0, cst, &vf[0][0], 1, slot,
+                                      4, xy, &lo, &hi) == 1);
     }
 
     /* ---- present rectangle ---- */
@@ -1234,6 +1846,39 @@ int main(void)
         CHECK(pc.tex_scale[0][2] == -2.0f && pc.tex_scale[2][2] == -2.0f);
     }
     {
+        /* The snap leaves a texture pack's stages as they are
+         * with it off. Only an entry the pack scaled (nv2a_stage_pack_scale
+         * above 1: 2x text, 3x art, 4x font) steps aside; stock, a pack
+         * entry at the guest size and one off a whole multiple snap. */
+        static const uint32_t ew[4] = { 64, 128, 192, 256 };   /* guest 64 wide */
+        struct nv2a_stage st[4];
+        struct nv2a_ps_consts pc;
+        unsigned keep = 0;
+        int k;
+        CHECK(!nv2a_snap_pack_aside(0) && !nv2a_snap_pack_aside(1));
+        CHECK(nv2a_snap_pack_aside(2) && nv2a_snap_pack_aside(3) && nv2a_snap_pack_aside(4));
+        CHECK(!nv2a_snap_pack_aside(nv2a_stage_pack_scale(64, 64)));
+        CHECK(!nv2a_snap_pack_aside(nv2a_stage_pack_scale(64, 100)));
+        CHECK(!nv2a_snap_pack_aside(nv2a_stage_pack_scale(64, 64 * 16)));
+        /* As the backends build the mask: a render target's or a pack's.
+         * Stage 1 is a pack entry and a rect, whose fill .z (the unity
+         * blit's N) is what it keeps; stage 2 a swizzled 4x font (fill 0). */
+        for (k = 0; k < 4; k++) {
+            st[k] = stage(1, k == 1 ? 0x12 : 0x06, 2u << 16 | 2u << 24);
+            if (nv2a_snap_pack_aside(nv2a_stage_pack_scale(64, ew[k])))
+                keep |= 1u << k;
+        }
+        CHECK(keep == 0xEu);
+        memset(&pc, 0, sizeof pc);
+        pc.tex_scale[1][2] = 3.0f;
+        nv2a_ps_consts_snap(&pc, st, keep, 3, 1);
+        CHECK(pc.tex_scale[0][2] == -3.0f);                 /* stock: snapped */
+        CHECK(pc.tex_scale[1][2] == 3.0f && pc.tex_scale[2][2] == 0.0f
+              && pc.tex_scale[3][2] == 0.0f);
+        nv2a_ps_consts_snap(&pc, st, keep, 3, 0);           /* 3D */
+        CHECK(pc.tex_scale[0][2] == 0.0f && pc.tex_scale[1][2] == 3.0f);
+    }
+    {
         /* Through the fill: .z follows the host scale; a render-target
          * stage gets 1/size and .z = 0; .w stays 0. */
         static struct nv2a_pb_vsh v;
@@ -1244,18 +1889,47 @@ int main(void)
         st[1] = stage(1, 0x06, 2u << 16 | 2u << 24);
         st[2] = stage(4, 0x12, 2u << 16 | 2u << 24);
         st[3] = stage(1, 0x12, 1u << 16 | 1u << 24);
-        nv2a_ps_consts_fill(&v, st, &pc);
+        nv2a_ps_consts_fill(&v, st, &pc, nv2a_host_draw_scale(0));
         CHECK(pc.tex_scale[0][2] == 0.0f && pc.tex_scale[1][2] == 0.0f);   /* scale 1 */
         nv2a_host_opts_set(&o);
-        nv2a_ps_consts_fill(&v, st, &pc);
+        /* A target lowered to 1 on its own snaps as 1x, not as render.scale. */
+        nv2a_ps_consts_fill(&v, st, &pc, 1);
+        CHECK(pc.tex_scale[0][2] == 0.0f);
+        nv2a_ps_consts_fill(&v, st, &pc, nv2a_host_draw_scale(0));
         CHECK(pc.tex_scale[0][0] == 1.0f / 1024.0f && pc.tex_scale[0][1] == 1.0f / 512.0f);
         CHECK(pc.tex_scale[0][2] == 2.0f && pc.tex_scale[0][3] == 0.0f);
         CHECK(pc.tex_scale[1][2] == 0.0f && pc.tex_scale[2][2] == 0.0f && pc.tex_scale[3][2] == 0.0f);
         nv2a_ps_consts_rt(&pc, 0, &st[0], 640, 480);
         CHECK(pc.tex_scale[0][0] == 1.0f / 640.0f && pc.tex_scale[0][1] == 1.0f / 480.0f);
         CHECK(pc.tex_scale[0][2] == 0.0f);
-        nv2a_ps_consts_rt(&pc, 1, &st[1], 640, 480);   /* swizzled: normalised, kept */
-        CHECK(pc.tex_scale[1][0] == 1.0f && pc.tex_scale[1][2] == 0.0f);
+        /* Swizzled: normalised over the texture's size, of which the
+         * target holds the top-left corner. Shadow the Hedgehog: a 512x512
+         * surface under a 512x384 clip, read back with v 0..0.75. */
+#define NEAR(a, b) (fabsf((a) - (b)) < 1e-6f)
+        st[1].width = st[1].height = 512;
+        nv2a_ps_consts_rt(&pc, 1, &st[1], 512, 384);
+        CHECK(NEAR(pc.tex_scale[1][0], 1.0f) && NEAR(pc.tex_scale[1][1], 512.0f / 384.0f));
+        CHECK(NEAR(0.75f * pc.tex_scale[1][1], 1.0f));      /* v 0.75: the clip's last row */
+        CHECK(pc.tex_scale[1][2] == 0.0f);
+        /* A texture smaller than the target (or a target grown by a larger
+         * clip): its corner of the target, not the whole target. */
+        st[1].width = 128;
+        st[1].height = 64;
+        nv2a_ps_consts_rt(&pc, 1, &st[1], 256, 256);
+        CHECK(NEAR(pc.tex_scale[1][0], 0.5f) && NEAR(pc.tex_scale[1][1], 0.25f));
+        /* Both axes off unity, the texture wider than the target. */
+        st[1].width = 1024;
+        st[1].height = 256;
+        nv2a_ps_consts_rt(&pc, 1, &st[1], 640, 512);
+        CHECK(NEAR(pc.tex_scale[1][0], 1.6f) && NEAR(pc.tex_scale[1][1], 0.5f));
+        /* No size (a stage the title never sized): what the fill set stays. */
+        st[1].width = 0;
+        pc.tex_scale[1][0] = pc.tex_scale[1][1] = 1.0f;
+        pc.tex_scale[1][2] = 2.0f;
+        nv2a_ps_consts_rt(&pc, 1, &st[1], 256, 256);
+        CHECK(pc.tex_scale[1][0] == 1.0f && pc.tex_scale[1][1] == 1.0f);
+        CHECK(pc.tex_scale[1][2] == 0.0f);
+#undef NEAR
         o.render_scale = 0;
         nv2a_host_opts_set(&o);
         CHECK(nv2a_host_render_scale() == 1);
@@ -1427,7 +2101,7 @@ int main(void)
         CHECK(nv2a_host_render_scale() == 3);
         CHECK(nv2a_host_opts()->present_filter == NV2A_PRESENT_INTEGER && nv2a_host_opts()->fullscreen == 1);
         {
-            static const struct nv2a_occ_ops ops = { q_get, q_put, q_begin, q_end, q_result, q_now, NULL };
+            static const struct nv2a_occ_ops ops = { q_get, q_put, q_begin, q_end, q_result, q_now, NULL, NULL };
             struct nv2a_occ oc;
             static uint32_t mem[8];
             nv2a_occ_init(&oc, &ops, (uint8_t *)mem);

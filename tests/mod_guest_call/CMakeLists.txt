@@ -19,6 +19,8 @@ add_executable(mod_guest_call_test
     ${XR_SRC}/enhance/recomp_cfg.c
     ${XR_SRC}/enhance/enhance_cfg.c
     ${XR_SRC}/enhance/enhance.c
+    ${XR_SRC}/apu/apu_gain.c
+    ${XR_SRC}/kernel/nv2a_scene_ao.c
     ${XR_SRC}/kernel/nv2a_present_chain.c
     ${XR_SRC}/kernel/nv2a_dbg_draw.c
     ${XR_SRC}/enhance/shader_profile.c
@@ -26,6 +28,10 @@ add_executable(mod_guest_call_test
     ${XR_SRC}/enhance/enhance_input.c
     ${XR_SRC}/enhance/enhance_actions.c
     ${XR_SRC}/enhance/mod.c
+    # mod.c gives mods tilt steering's re-centre (api->tilt_recentre).
+    ${XR_SRC}/input/tilt.c
+    # The pad session's menu side, without a pad (mod.c asks padrec_playing).
+    ${XR_SRC}/../tests/pad_session/padrec_stub.c
     ${XR_SRC}/enhance/hud_anchor.c
     ${XR_SRC}/enhance/hud_capture.c
     ${XR_SRC}/kernel/recomp_hook.c
@@ -42,10 +48,15 @@ add_executable(mod_guest_call_test
     ${XR_SRC}/input/kbm_script.c
     ${XR_SRC}/kernel/nv2a_backend_common.c
     ${XR_SRC}/kernel/nv2a_tex_pack.c
+    ${XR_SRC}/kernel/nv2a_host_image.c
+    ${XR_SRC}/kernel/file_read_filter.c
+    ${XR_SRC}/kernel/nv2a_glyph_pages.c
+    ${XR_SRC}/kernel/nv2a_xbr.c
     ${XR_SRC}/platform/recomp_env.c
+    ${XR_SRC}/platform/recomp_fatal.c
     ${XR_SRC}/platform/recomp_exe_dir.c
     ${XR_SRC}/platform/recomp_exit_hook.c)
-target_include_directories(mod_guest_call_test PRIVATE ${XR_SRC}/enhance ${XR_SRC}/platform
+target_include_directories(mod_guest_call_test PRIVATE ${XR_SRC}/enhance ${XR_SRC}/usb ${XR_SRC}/platform
     ${XR_SRC}/input ${XR_SRC}/kernel ${XR_SRC}/d3d ${XR_SRC} ${XR_SRC}/../third_party/librashader)
 target_compile_definitions(mod_guest_call_test PRIVATE RECOMP_ENV_HAVE_ENHANCE_KEYS
     XBOXRECOMP_ENHANCE)

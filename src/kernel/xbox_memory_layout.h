@@ -140,6 +140,23 @@ void xbox_SetTotalRam(size_t bytes);
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size);
 
 /**
+ * Reserve the whole 4 GB guest window now, before layout init.
+ *
+ * A host whose frameworks map memory before the title reaches layout init
+ * (UIKit, Metal and SDL on iOS) calls this first thing, so the window is held
+ * while the address space still has a 4 GB gap. xbox_MemoryLayoutInit adopts
+ * it instead of reserving its own. POSIX only; FALSE on Windows, whose window
+ * is a placeholder reserved by layout init. Idempotent: a second call keeps
+ * the first window. Returns FALSE when the 4 GB cannot be reserved.
+ */
+BOOL xbox_MemoryReserveWindowEarly(void);
+
+/* Whether the guest layout can run on host pages of page_size bytes: on
+ * Android (android != 0) only 4 KB pages; every other host is not refused
+ * here. Pure, for the test; layout init asks it on Android. */
+int xbox_MemoryPageSizeOk(long page_size, int android);
+
+/**
  * Release the reserved Xbox memory layout.
  */
 /**
@@ -256,6 +273,15 @@ const volatile uint8_t *xbox_ContiguousPageMap(void);
  * 64 MB (xbox_PhysRamNameMap) or an image page (xbox_PhysImageNameMap,
  * kept apart); stacks are not recorded. */
 void xbox_PhysNoteRamName(uint32_t va);
+/* The physical number MmGetPhysicalAddress gives a RAM address (one outside
+ * the window): a heap page below 64 MB gets its alias in the first RAM mirror
+ * (va + xbox_PhysRamAlias()), so no window page shares the number; anything
+ * else, or every address when there is no alias, is the identity, and a heap
+ * page is then recorded with xbox_PhysNoteRamName. */
+uint32_t xbox_PhysRamName(uint32_t va);
+/* What xbox_PhysRamName adds to a heap page: the RAM size when the first
+ * mirror is mapped and RECOMP_PHYS_RAM_ALIAS is not 0, else 0. */
+uint32_t xbox_PhysRamAlias(void);
 /* One byte per 4 KB physical page below 64 MB, nonzero while the title holds
  * a RAM name for a heap page there (see xbox_PhysNoteRamName); cleared when
  * no live heap block covers the page any more. Read without a lock; a device
@@ -271,6 +297,9 @@ const volatile uint8_t *xbox_PhysImageNameMap(void);
  * before the layout is up. The APU's DSP device runs its GP and EP on their
  * pages of it (+0x30000, +0x50000), which the title writes untrapped. */
 void *xbox_McpxHost(void);
+/* Whether physical byte `pa` lies in a live heap block the title named:
+ * the page map refined to the block (see xbox_PhysRamNamedAt). */
+int xbox_PhysRamNamedAt(uint32_t pa);
 uint32_t xbox_ContiguousInUseBytes(void);
 
 int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
@@ -345,6 +374,9 @@ void xbox_WatchdogStart(void);
 /* Print the globals named by RECOMP_PEEK, tagged with `label`. No-op when
  * RECOMP_PEEK is unset. Called at a hang and at an early exit. */
 void xbox_PeekSample(const char *label);
+/* The guest dword at va into *out, if va is in a mapped window (RAM, the
+ * contiguous and tiled views, NV2A, MCPX, flash): 1, else 0. */
+int xbox_PeekRead32(uint32_t va, uint32_t *out);
 void xbox_WatchInit(void);
 
 /* ================================================================

@@ -21,6 +21,11 @@ Maps the Xbox controller API to Windows XInput. The original Xbox used `XInputGe
 | `mouse_sdl.c` | The SDL window's mouse events, and the capture as relative mode (POSIX) |
 | `text_input.h`, `text_input.c` | Typed text for the menu's fields: the lock-free ring and the Begin/End request, every host; its `_WIN32` half reads `WM_CHAR` |
 | `text_input_sdl.c` | `SDL_EVENT_TEXT_INPUT` into the ring, and the request as SDL's text input and its area (POSIX) |
+| `touch.h`, `touch.c` | The on-screen touch controls' model: layout, fingers, the Duke state, the show/hide machine and the pad published as slot 0, every host |
+| `touch_sdl.h`, `touch_sdl.c` | SDL3 finger, safe-area and focus events into that model, and the `touch_test` mouse finger (POSIX) |
+| `tilt.h`, `tilt.c` | Tilt steering's model: the gravity filter, the steering angle, the centre, the axis maths and the arbiter against the pad, every host |
+| `tilt_sdl.h`, `tilt_sdl.c` | SDL3's device accelerometer and gyroscope into that model (Android and iOS; a stub elsewhere) |
+| `joy.h`, `joy.c` | Wheels and joysticks: the binding model, the axis maths, the per-axis merge onto a slot's pad, the config in force and the menu's capture detector, every host (the devices are listed and read in `xinput_device.c`) |
 
 ## Quick Start
 
@@ -204,7 +209,9 @@ second loop past the guest map, `MISC1`, the four paddles and the touchpad
 it Guide reads 0). `xbox_InputHostExtra(slot)` answers what the last read
 of a slot saw. `xbox_input_backend_read_host(slot, &host)` reads a slot
 off the poll thread (the flip tick below) and clears the bits when no pad
-is open, so a Guide held as the pad went away does not stay held. Under
+is open, so a Guide held as the pad went away does not stay held. Before
+the title's first poll brings input up it answers busy, not "no pad", so a
+binding held through the start is not read as let go and pressed anew. Under
 Steam Input, and on some hosts by default, the system keeps Guide; the
 per-host table is in `docs/runtime/config.md` ("Host actions").
 
@@ -364,6 +371,134 @@ the fallback for titles without one. `tests/input_bindings` checks the
 names, the composer, the mouse model, the capture rules, the injector and
 the merge on every host.
 
+## Touch controls
+
+With `touch.controls` on (by default on iOS and Android; the keys are in
+`docs/runtime/config.md`, "Touch controls"), `touch.c` is a pad drawn on
+the screen. The window thread feeds it fingers (`touch_sdl.c`, from SDL3's
+finger events with SDL's touch-to-mouse synthesis off) and steps its
+show/hide machine each pass; the overlay draws it (the TOUCH layer).
+
+- **Slot 0.** While the controls are shown, `touch.c` publishes a Duke
+  state, as an `InputRaw` built by `xbox_PadRawFromGamepad` plus a packet
+  that moves on change, and `input_core.c` reads it as port 0 whenever the
+  backend says port 0 is not connected: `GetState`, `GetPadState`,
+  `HostRaw`, `IsConnected` and `xbox_input_backend_read_host` all see a
+  connected pad, through the same pad map and deadzones. A real pad on
+  port 0 always wins. The seam is a hook
+  (`xbox_InputSetTouchSource`), as for the pad filter, so `input_core.c`
+  does not link `touch.c` and with the controls off the core costs one
+  pointer load per probe.
+- **Hides.** A pad connecting, a key going down or the menu opening hides
+  the controls; every hide releases every finger and publishes the
+  neutral pad before port 0 goes, so no press stays held, and
+  `xbox_InputTouchChanged` makes the next probe see the change at once.
+- **Fingers.** Up to 10. Each finger captures the control whose hit zone
+  (1.25 times the drawn circle, a stick's 1.5) has the nearest centre and
+  keeps it until it lifts. A stick reads the finger's offset from its
+  centre: full travel at 0.85 of its radius, a 0.08 radial deadzone, Y up.
+  The D-pad has eight 45-degree sectors around a dead centre. A face
+  button, Black or White slides to the next one the finger crosses.
+- **The menu.** The `menu` control calls the callback set with
+  `xbox_TouchSetMenuFn` when its finger lifts. While the menu is open the
+  first finger drives the menu's pointer (`pointer.h`): a tap clicks at the
+  lift, a vertical drag gives wheel steps.
+
+Tests: `tests/input_touch`.
+
+## Tilt steering
+
+On a phone or a tablet, a game that sets `tilt.axis` in its
+`config.default.toml` offers steering by tilt (`tilt.enabled`, off by
+default; the keys are in `docs/runtime/config.md`, "Tilt steering"). The
+phone is held in landscape like a wheel; turning it clockwise steers right.
+
+- **The angle.** `tilt.c` keeps the gravity vector in device axes with a
+  complementary filter: each gyroscope sample turns it (`g += dt (g x w)`),
+  each accelerometer sample pulls it toward the reading with a time
+  constant set by `tilt.smoothing`. The steering angle is the in-plane
+  angle `atan2(g.x, g.y)` from the centre: a rotation about the screen
+  normal, so the grip's pitch and a yaw about the vertical do not steer.
+  Near flat (the in-plane part under 0.30 g, back past 0.40, after 0.1 s)
+  there is no angle; NaN or infinite samples are dropped.
+- **The centre.** Taken at the next sample when tilt turns on, when the
+  app comes back from the background, from the menu's Re-centre, the touch
+  controls' `tilt_centre` button or a mod's `api->tilt_recentre()` (mod
+  API v15). It is the pose held, exactly, and follows the phone to the
+  opposite landscape once held there 0.5 s of the accelerometer's time
+  (never to portrait).
+- **The axis.** `tilt.dead_zone` degrees read 0, the rest scales to full
+  at `tilt.range` degrees; `tilt.invert` flips it.
+- **Into the pad.** `input_core.c` passes port 0's mapped state through
+  the hook (`xbox_InputSetTiltFilter`) after every successful probe, a
+  real pad or the touch controls alike, so every reader of port 0 sees
+  it; the raw pad the menu and the host actions read stays the pad's. The
+  hook's change count is added to the packet. With tilt off the hook is
+  NULL.
+- **Last input wins.** A real pad always has the axis: the core passes
+  the source (`XBOX_TILT_SRC_*`), and tilt weighs only against the touch
+  controls. There a finger on the axis's stick, or its value past 0.2 of
+  full, takes the axis at once; tilt takes it back only once the stick
+  has rested 200 ms and the phone has turned more than the dead zone (at
+  least 2 degrees) from the steer at the stick's last active probe. A
+  mod's `tilt_gate(0)` keeps tilt out (a game whose menus read the
+  stick).
+- **The sensors.** `tilt_sdl.c` starts SDL's sensor subsystem only on
+  Android and iOS for a game that set `tilt.axis`, opens the sensors only
+  while tilt is on, and holds tilt off after 250 ms without a sample.
+  `RECOMP_TRACE=tilt` logs the sensors, the owner's changes and the steer
+  once a second; `RECOMP_DEBUG=tilt_nogyro` leaves the gyroscope closed.
+
+Tests: `tests/input_tilt` (synthetic samples through the angle, the
+filter, the centre and both landscapes, the axis maths, the arbiter, and
+port 0 through the input core), `tests/input_touch` (`tilt_centre`).
+
+## Wheels and joysticks
+
+Wheels, pedals, shifters and flight sticks that are not gamepads drive a
+port's Duke pad once a binding names them (openspec change
+input-wheel; the keys are in `docs/runtime/config.md`, "Input: wheels and
+joysticks"). A gamepad's path does not change.
+
+- **Which devices.** On SDL hosts, every joystick SDL lists for which
+  `SDL_IsGamepad` is false, plus a gamepad the config moves across with
+  `as = "joystick"` (the pad path then skips it). `xinput_device.c` lists
+  them in `rescan`, on the thread and under the lock the pads use, keyed
+  `<vendor>_<product>` in hex (`046d_c24f`), or `guid_` and the SDL GUID
+  when both are 0. A listed device is opened only while `joy.c` wants it:
+  a binding for its key, or the menu's device page shown
+  (`xbox_JoyListen`). So an unbound wheel costs a list entry and nothing
+  else. Windows has no joystick side yet: its builds link no SDL, and the
+  DirectInput backend is phase 2 of the change (`joy.c` already holds its
+  pure helpers: POV to hat, the `IG_` filter, VID and PID from a name).
+- **The binding.** A source (`axisN`, `buttonN`, `hatN_up` ...) has one
+  target: a Duke control, a stick axis or a stick half (`left_y+`). An
+  axis has a mode (`full`, `pedal`, `upper`, `lower`), invert, a dead
+  zone `d`, a range `r` and a minimum output `m`; past `d` the output is
+  `m + (1 - m) * min(1, (t - d) / (r - d))`. A stick target gets
+  `round(out * 32767)`, an analog control `round(|out| * 255)`, a digital
+  one a press at `input.pad_threshold`.
+- **Into the pad.** `input_core.c`'s probe calls the hook
+  (`xbox_InputSetJoyHook`, set by `xbox_JoySetConfig` while any device
+  has a binding, NULL otherwise) after the pad's map and before tilt. Each
+  open, bound device whose `player` is the slot is read through the
+  backend's `joy_read` and merged: buttons ORed, analog values the larger,
+  each stick axis on its own the larger magnitude, so a wheel's X beats a
+  pad stick resting at (0, 1200) without touching its Y. A bound device
+  alone makes its slot connected; its change count moves the packet. The
+  raw pad the menu and the host actions read stays the pad's.
+- **Capture.** `xbox_JoyCaptureStep` takes one read of every device a
+  frame: a button or hat direction pressed binds at once (one held at the
+  start waits for its release); an axis 1/4 of its travel from its rest
+  binds once held 400 ms or let back under half that, the largest move
+  winning. The rest and the direction give the mode and invert.
+
+Tests: `tests/input_joy` (the maths, the targets, the merge, capture on
+scripted frames, the DirectInput helpers and the slots through the input
+core against a fake backend), `tests/enhance_joy` (the config tables),
+`tests/input_joy_sdl` (an SDL virtual wheel through the real backend),
+and `tests/input_hotplug_sdl` (an unbound wheel changes no mask).
+
 ## Connection state and rumble
 
 `xbox_InputGetState` reads a connected port at every call. A port last seen
@@ -467,7 +602,12 @@ or after it count their flips from the replay's open of that file and press
 nothing before it; while the open is late, the replay taps the retry
 `<buttons>` for half of every `<period>` flips (2 to 300), eight times, then
 only waits. Anchors match in order, and the kernel's `NtCreateFile` reports
-each successful open through `usb_gamepad_file_open`. An open that matches
+each successful open through `usb_gamepad_file_open`, to a plain script and
+to a chain in `RECOMP_PAD_SCRIPT` (`@a.pad;@b.pad`) alike; a chain's head
+takes opens from the run's start, before the first pad poll. A later
+segment of a chain (env or menu) starts on the poll after the one before it
+ends, so an open in that one-poll gap reaches neither and the new segment's
+first anchor waits for the next one. An open that matches
 a later anchor gives up the ones between and is taken: one on the armed
 anchor's record flip at any time, one up to 1800 record flips on once the
 armed anchor is late. A re-open of the last matched file is not a later

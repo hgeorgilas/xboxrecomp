@@ -24,6 +24,7 @@
 /* ======================================================================== */
 
 #include <xinput.h>
+#include <stdio.h>
 #pragma comment(lib, "xinput.lib")
 
 /* The keyboard on port 0 is shared with the SDL backend (keyboard.c); the
@@ -68,6 +69,44 @@ static xi_get_state_ex_fn xi_reader(void)
     return __atomic_load_n(&g_xi_ex, __ATOMIC_ACQUIRE);
 }
 
+/* XInput has no device events, so a slot's first answer after a run of
+ * failures is its arrival: the same [INPUT] lines as the SDL backend's, or
+ * a Proton log has no word on whether Steam's pad was ever seen. 0 never
+ * answered, 1 connected, 2 gone, 3 port 0 said it has none; port 0 says so
+ * once, ports 1-3 that were never there say nothing. */
+static int g_xi_seen[XUSER_MAX_COUNT]; /* atomic */
+
+static void xi_note(DWORD port, DWORD rc)
+{
+    int connected = rc == ERROR_SUCCESS, was;
+
+    if (port >= XUSER_MAX_COUNT)
+        return;
+    if (!connected && port == 0) {
+        was = 0;
+        if (__atomic_compare_exchange_n(&g_xi_seen[0], &was, 3, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            fprintf(stderr, "[INPUT] host pad: none on port 0 yet (XInput error %lu)\n",
+                    (unsigned long)rc);
+            fflush(stderr);
+            return;
+        }
+    }
+    if (connected) {
+        if (__atomic_exchange_n(&g_xi_seen[port], 1, __ATOMIC_ACQ_REL) != 1) {
+            fprintf(stderr, "[INPUT] host pad added port=%lu \"XInput\"\n", (unsigned long)port);
+            fflush(stderr);
+        }
+        return;
+    }
+    was = 1;
+    if (__atomic_compare_exchange_n(&g_xi_seen[port], &was, 2, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+        fprintf(stderr, "[INPUT] host pad removed port=%lu\n", (unsigned long)port);
+        fflush(stderr);
+    }
+}
+
 /* Any thread: XInput is thread safe. */
 static DWORD xi_get_raw(DWORD port, InputRaw *raw, DWORD *packet_out, int extras)
 {
@@ -89,6 +128,7 @@ static DWORD xi_get_raw(DWORD port, InputRaw *raw, DWORD *packet_out, int extras
         g = xi.Gamepad;
         packet = xi.dwPacketNumber;
     }
+    xi_note(port, rc);
     if (rc != ERROR_SUCCESS)
         return rc;
     memcpy(&pad, &g, sizeof pad);
@@ -137,9 +177,10 @@ static uint64_t xi_now_ms(void) { return GetTickCount64(); }
 /* Under Wine XInputGetState has been seen to return ERROR_SUCCESS and an
  * idle pad for an empty user index. If a Wine/Proton build does that, the
  * connection probe has to move to XInputGetCapabilities. */
+/* No joysticks yet: DirectInput is phase 2 of input-wheel (D9). */
 const xbox_input_backend xbox_input_host_backend = {
     NULL, xi_get_raw, xi_set_state, xbox_InputKbmPoll, xi_now_ms,
-    xi_read_raw, xi_family, xi_steam_input
+    xi_read_raw, xi_family, xi_steam_input, NULL, NULL, NULL
 };
 
 /* ======================================================================== */
@@ -193,6 +234,8 @@ static uint64_t         g_last_scan;
 static int              g_wanted;       /* atomic: sdl_init ran (host pads on) */
 static int              g_ready;        /* subsystem up and watched; lock held */
 static pthread_cond_t   g_ready_cv = PTHREAD_COND_INITIALIZER;
+static int              g_open;         /* atomic: ports holding a pad */
+static uint64_t         g_first_read;   /* atomic: sdl_now_ms at the first read, 0 before */
 
 /* How long the first poll waits for the window thread to open the pads, so
  * a pad plugged in before launch is connected at the title's first read
@@ -254,6 +297,7 @@ static void close_slot(int port)
 {
     SDL_CloseGamepad(g_slot[port].pad);
     g_slot[port].pad = NULL;
+    __atomic_sub_fetch(&g_open, 1, __ATOMIC_RELEASE);
     xbox_RumbleGateReset(&g_slot[port].rumble);
     __atomic_store_n(&g_slot[port].family, XBOX_PAD_FAMILY_XBOX, __ATOMIC_RELEASE);
     __atomic_store_n(&g_slot[port].steam, 0, __ATOMIC_RELEASE);
@@ -288,6 +332,7 @@ static void open_device(SDL_JoystickID id)
     g_slot[port].id   = id;
     g_slot[port].guid = g;
     g_slot[port].had  = 1;
+    __atomic_add_fetch(&g_open, 1, __ATOMIC_RELEASE);
     xbox_RumbleGateReset(&g_slot[port].rumble);
     __atomic_store_n(&g_slot[port].family, pad_family(c), __ATOMIC_RELEASE);
     __atomic_store_n(&g_slot[port].steam, pad_steam(c), __ATOMIC_RELEASE);
@@ -313,6 +358,207 @@ static void flush_rumble(int port, int asked)
         (void)SDL_RumbleGamepad(c, l, r, (l || r) ? 1000 : 0);
 }
 
+/* ── joysticks that are not gamepads (joy.h; openspec input-wheel) ──
+ *
+ * Listed beside the pads, by the same thread under the same lock (D2):
+ * every joystick SDL lists that is not a gamepad, plus a gamepad the
+ * config moved across (as = "joystick"). A listed device is opened only
+ * while joy.c wants it (a binding, or the menu's device page), so an
+ * unbound wheel costs a list entry and nothing else. */
+struct sdl_joy {
+    SDL_JoystickID id;          /* 0: the entry is free */
+    SDL_Joystick  *js;          /* open, or NULL: listed only */
+    struct xbox_joy_info info;
+};
+static struct sdl_joy   g_joy[XBOX_JOY_MAX];
+static unsigned         g_joy_gen;      /* xbox_JoyGeneration at the last scan */
+/* The list the menu copies (joy_list), apart from g_slot_lock, which the
+ * menu's thread must not wait on. */
+static struct xbox_joy_info g_joy_pub[XBOX_JOY_MAX];
+static int              g_joy_npub;
+static pthread_mutex_t  g_joy_pub_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int joy_trace(void)
+{
+    return recomp_env(RENV_JOY_TRACE) != NULL;
+}
+
+static void joy_key_of(SDL_JoystickID id, char key[XBOX_JOY_KEY_LEN])
+{
+    SDL_GUID g = SDL_GetJoystickGUIDForID(id);
+    xbox_JoyKey(SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id), g.data, key);
+}
+
+static int joy_type_of(SDL_JoystickType t)
+{
+    switch (t) {
+    case SDL_JOYSTICK_TYPE_WHEEL:        return XBOX_JOY_TYPE_WHEEL;
+    case SDL_JOYSTICK_TYPE_FLIGHT_STICK: return XBOX_JOY_TYPE_FLIGHT_STICK;
+    case SDL_JOYSTICK_TYPE_THROTTLE:     return XBOX_JOY_TYPE_THROTTLE;
+    case SDL_JOYSTICK_TYPE_ARCADE_STICK: return XBOX_JOY_TYPE_ARCADE_STICK;
+    case SDL_JOYSTICK_TYPE_GAMEPAD:      return XBOX_JOY_TYPE_GAMEPAD;
+    default:                             return XBOX_JOY_TYPE_OTHER;
+    }
+}
+
+/* Whether the gamepad id belongs on the joystick side (D1). */
+static int pad_moved(SDL_JoystickID id)
+{
+    char key[XBOX_JOY_KEY_LEN];
+
+    if (!xbox_JoyConfig())
+        return 0;
+    joy_key_of(id, key);
+    return xbox_JoyAsJoystick(key);
+}
+
+/* g_slot_lock held. */
+static void joy_publish(void)
+{
+    int n = 0;
+
+    pthread_mutex_lock(&g_joy_pub_lock);
+    for (int i = 0; i < XBOX_JOY_MAX; i++)
+        if (g_joy[i].id)
+            g_joy_pub[n++] = g_joy[i].info;
+    g_joy_npub = n;
+    pthread_mutex_unlock(&g_joy_pub_lock);
+}
+
+/* g_slot_lock held, on the pumping thread. */
+static void joy_open(struct sdl_joy *e)
+{
+    const struct xbox_joy_dev_cfg *d;
+    SDL_Joystick *js = SDL_OpenJoystick(e->id);
+    int na, nb, nh;
+
+    if (!js) {
+        fprintf(stderr, "[INPUT] joystick %s \"%s\" would not open: %s\n", e->info.key,
+                e->info.name, SDL_GetError());
+        fflush(stderr);
+        return;
+    }
+    e->js = js;
+    na = SDL_GetNumJoystickAxes(js);
+    nb = SDL_GetNumJoystickButtons(js);
+    nh = SDL_GetNumJoystickHats(js);
+    if (na > XBOX_JOY_AXES || nb > XBOX_JOY_BUTTONS || nh > XBOX_JOY_HATS)
+        fprintf(stderr, "[INPUT] joystick %s: %d axes, %d buttons, %d hats; past %d, %d and"
+                " %d ignored\n", e->info.key, na, nb, nh, XBOX_JOY_AXES, XBOX_JOY_BUTTONS,
+                XBOX_JOY_HATS);
+    e->info.naxes = na < 0 ? 0 : na > XBOX_JOY_AXES ? XBOX_JOY_AXES : na;
+    e->info.nbuttons = nb < 0 ? 0 : nb > XBOX_JOY_BUTTONS ? XBOX_JOY_BUTTONS : nb;
+    e->info.nhats = nh < 0 ? 0 : nh > XBOX_JOY_HATS ? XBOX_JOY_HATS : nh;
+    /* The rest the device reported at open, where SDL knows it: a pedal
+     * held down while it was plugged in must not read as its rest. */
+    for (int a = 0; a < e->info.naxes; a++) {
+        Sint16 st;
+        e->info.rest[a] = SDL_GetJoystickAxisInitialState(js, a, &st)
+                              ? st : SDL_GetJoystickAxis(js, a);
+    }
+    e->info.open = 1;
+    fprintf(stderr, "[INPUT] joystick opened %s \"%s\" (%s, %d axes, %d buttons, %d hats)\n",
+            e->info.key, e->info.name, xbox_JoyTypeName(e->info.type), e->info.naxes,
+            e->info.nbuttons, e->info.nhats);
+    /* The binding that would hold full lock (D6): a pedal in full mode. */
+    d = xbox_JoyConfigFindConst(xbox_JoyConfig(), e->info.key);
+    for (int a = 0; d && a < e->info.naxes; a++)
+        if (d->src[a].target && d->src[a].mode == XBOX_JOY_MODE_FULL
+            && (e->info.rest[a] > 24575 || e->info.rest[a] < -24575))
+            fprintf(stderr, "[INPUT] joystick %s: axis%d rests at %d in full mode: a pedal?"
+                    " (axis%d_mode = \"pedal\")\n", e->info.key, a, e->info.rest[a], a);
+    fflush(stderr);
+}
+
+/* g_slot_lock held; any thread, as closing goes by pointer. */
+static void joy_close(struct sdl_joy *e)
+{
+    SDL_CloseJoystick(e->js);
+    e->js = NULL;
+    e->info.open = 0;
+    fprintf(stderr, "[INPUT] joystick closed %s\n", e->info.key);
+    fflush(stderr);
+}
+
+/* g_slot_lock held, on the pumping thread: the second pass of rescan. */
+static void joy_rescan(void)
+{
+    SDL_JoystickID *ids = NULL;
+    int n = 0, changed = 0;
+
+    g_joy_gen = xbox_JoyGeneration();
+    if (xbox_JoyEnabled())
+        ids = SDL_GetJoysticks(&n);
+    for (int k = 0; k < XBOX_JOY_MAX; k++) {
+        struct sdl_joy *e = &g_joy[k];
+        int keep = 0, want;
+        if (!e->id)
+            continue;
+        for (int i = 0; i < n && !keep; i++)
+            keep = ids[i] == e->id;
+        if (keep && SDL_IsGamepad(e->id) && !xbox_JoyAsJoystick(e->info.key))
+            keep = 0;
+        if (keep && e->js && !SDL_JoystickConnected(e->js))
+            keep = 0;
+        if (!keep) {
+            if (e->js) {
+                joy_close(e);
+                changed = 1;
+            }
+            if (joy_trace())
+                fprintf(stderr, "[JOY] gone %s\n", e->info.key);
+            memset(e, 0, sizeof *e);
+            continue;
+        }
+        want = xbox_JoyWanted(e->info.key);
+        if (e->js && !want) {
+            joy_close(e);
+            changed = 1;
+        } else if (!e->js && want) {
+            joy_open(e);
+            changed |= e->js != NULL;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        struct sdl_joy *e = NULL;
+        char key[XBOX_JOY_KEY_LEN];
+        const char *name;
+        int known = 0;
+
+        for (int k = 0; k < XBOX_JOY_MAX && !known; k++)
+            known = g_joy[k].id == ids[i];
+        if (known)
+            continue;
+        joy_key_of(ids[i], key);
+        if (SDL_IsGamepad(ids[i]) && !xbox_JoyAsJoystick(key))
+            continue;
+        for (int k = 0; k < XBOX_JOY_MAX && !e; k++)
+            if (!g_joy[k].id)
+                e = &g_joy[k];
+        if (!e)
+            break;              /* the list is full; the next scan tries again */
+        memset(e, 0, sizeof *e);
+        e->id = ids[i];
+        e->info.dev = (int)(e - g_joy);
+        memcpy(e->info.key, key, sizeof key);
+        name = SDL_GetJoystickNameForID(ids[i]);
+        snprintf(e->info.name, sizeof e->info.name, "%s", name ? name : "joystick");
+        e->info.type = joy_type_of(SDL_GetJoystickTypeForID(ids[i]));
+        if (joy_trace())
+            fprintf(stderr, "[JOY] listed %s \"%s\" (%s)%s\n", key, e->info.name,
+                    xbox_JoyTypeName(e->info.type),
+                    SDL_IsGamepad(ids[i]) ? ", a gamepad moved here by as = \"joystick\"" : "");
+        if (xbox_JoyWanted(key)) {
+            joy_open(e);
+            changed |= e->js != NULL;
+        }
+    }
+    SDL_free(ids);
+    joy_publish();
+    if (changed)
+        xbox_InputJoyChanged();
+}
+
 /* g_slot_lock held, on the pumping thread. Close what SDL lost, open what
  * it gained. */
 static void rescan(void)
@@ -323,19 +569,28 @@ static void rescan(void)
     /* With nothing pumping, device detection runs here. */
     if (!g_main_pump)
         SDL_UpdateGamepads();
-    for (int p = 0; p < XBOX_MAX_CONTROLLERS; p++)
-        if (g_slot[p].pad && !SDL_GamepadConnected(g_slot[p].pad))
+    for (int p = 0; p < XBOX_MAX_CONTROLLERS; p++) {
+        int moved;
+        if (!g_slot[p].pad)
+            continue;
+        moved = SDL_GamepadConnected(g_slot[p].pad) && pad_moved(g_slot[p].id);
+        if (moved && joy_trace())
+            fprintf(stderr, "[JOY] player %d's gamepad moved to the joystick side"
+                    " (as = \"joystick\")\n", p + 1);
+        if (moved || !SDL_GamepadConnected(g_slot[p].pad))
             close_slot(p);
-    if (!(ids = SDL_GetGamepads(&n)))
-        return;
-    for (int i = 0; i < n; i++) {
-        int open = 0;
-        for (int p = 0; p < XBOX_MAX_CONTROLLERS; p++)
-            open |= g_slot[p].pad && g_slot[p].id == ids[i];
-        if (!open)
-            open_device(ids[i]);
     }
-    SDL_free(ids);
+    if ((ids = SDL_GetGamepads(&n))) {
+        for (int i = 0; i < n; i++) {
+            int open = 0;
+            for (int p = 0; p < XBOX_MAX_CONTROLLERS; p++)
+                open |= g_slot[p].pad && g_slot[p].id == ids[i];
+            if (!open && !pad_moved(ids[i]))
+                open_device(ids[i]);
+        }
+        SDL_free(ids);
+    }
+    joy_rescan();
 }
 
 /* g_slot_lock held, on the pumping thread. On a device event, else at most
@@ -346,7 +601,8 @@ static void maybe_rescan(void)
 
     /* Cleared before the scan, so an event posted during it is not lost. */
     if (__atomic_exchange_n(&g_rescan, 0, __ATOMIC_ACQ_REL)
-        || now - g_last_scan >= XBOX_INPUT_PROBE_MS) {
+        || now - g_last_scan >= XBOX_INPUT_PROBE_MS
+        || xbox_JoyGeneration() != g_joy_gen) {
         g_last_scan = now;
         rescan();
     }
@@ -439,12 +695,31 @@ static void sdl_read_pad(SDL_Gamepad *c, XBOX_HOST_SDL_GAMEPAD *pad)
         pad->axis[a] = SDL_GetGamepadAxis(c, (SDL_GamepadAxis)a);
 }
 
+/* The window's "Connect a game controller" notice (fb_present_sdl.c)
+ * waits a while after the title's first read of a host pad: before it
+ * the title is not asking yet, and a pad that was on at launch is opened
+ * by then (the boot wait above). */
+uint64_t xbox_InputSdlFirstReadMs(void)
+{
+    return __atomic_load_n(&g_first_read, __ATOMIC_ACQUIRE);
+}
+
+int xbox_InputSdlPadsOpen(void)
+{
+    return __atomic_load_n(&g_open, __ATOMIC_ACQUIRE);
+}
+
 static DWORD sdl_get_raw(DWORD port, InputRaw *raw, DWORD *packet, int extras)
 {
     SDL_Gamepad *c;
     XBOX_HOST_SDL_GAMEPAD pad;
     uint32_t extra;
+    uint64_t none = 0;
 
+    /* | 1: a clock read of 0 must still count as read. */
+    if (!__atomic_load_n(&g_first_read, __ATOMIC_RELAXED))
+        __atomic_compare_exchange_n(&g_first_read, &none, sdl_now_ms() | 1, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_slot_lock);
     if (!g_main_pump && g_ready)
         maybe_rescan();
@@ -509,6 +784,72 @@ static DWORD sdl_read_raw(DWORD port, InputRaw *raw)
     return ERROR_SUCCESS;
 }
 
+/* g_slot_lock held. SDL's cached state of an open joystick, which the
+ * pump updates. */
+static DWORD joy_fill(int dev, struct xbox_joy_raw *raw)
+{
+    struct sdl_joy *e;
+
+    if (dev < 0 || dev >= XBOX_JOY_MAX || !g_ready || !(e = &g_joy[dev])->js)
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (!SDL_JoystickConnected(e->js)) {
+        /* The rescan closes it and tells the core. */
+        __atomic_store_n(&g_rescan, 1, __ATOMIC_RELEASE);
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    memset(raw, 0, sizeof *raw);
+    for (int a = 0; a < e->info.naxes; a++)
+        raw->axis[a] = SDL_GetJoystickAxis(e->js, a);
+    for (int b = 0; b < e->info.nbuttons; b++)
+        if (SDL_GetJoystickButton(e->js, b))
+            raw->buttons |= 1ull << b;
+    for (int h = 0; h < e->info.nhats; h++)
+        raw->hat[h] = SDL_GetJoystickHat(e->js, h);
+    raw->naxes = (uint8_t)e->info.naxes;
+    raw->nbuttons = (uint8_t)e->info.nbuttons;
+    raw->nhats = (uint8_t)e->info.nhats;
+    memcpy(raw->key, e->info.key, sizeof raw->key);
+    return ERROR_SUCCESS;
+}
+
+/* The poll thread's read (the probe's hook). */
+static DWORD sdl_joy_read(int dev, struct xbox_joy_raw *raw)
+{
+    DWORD rc;
+
+    pthread_mutex_lock(&g_slot_lock);
+    /* Headless, the reads are the pump, as for the pads. */
+    if (!g_main_pump && g_ready && dev >= 0 && dev < XBOX_JOY_MAX && g_joy[dev].js)
+        SDL_UpdateGamepads();
+    rc = joy_fill(dev, raw);
+    pthread_mutex_unlock(&g_slot_lock);
+    return rc;
+}
+
+/* The menu's read: only a try, as sdl_read_raw's. */
+static DWORD sdl_joy_peek(int dev, struct xbox_joy_raw *raw)
+{
+    DWORD rc;
+
+    if (pthread_mutex_trylock(&g_slot_lock) != 0)
+        return XBOX_INPUT_BUSY;
+    rc = joy_fill(dev, raw);
+    pthread_mutex_unlock(&g_slot_lock);
+    return rc;
+}
+
+static int sdl_joy_list(struct xbox_joy_info *out, int max)
+{
+    int n;
+
+    pthread_mutex_lock(&g_joy_pub_lock);
+    n = g_joy_npub < max ? g_joy_npub : max;
+    if (n > 0)
+        memcpy(out, g_joy_pub, (size_t)n * sizeof *out);
+    pthread_mutex_unlock(&g_joy_pub_lock);
+    return n < 0 ? 0 : n;
+}
+
 /* The Deck's built-in pad and Steam's virtual one (Valve, 28de). */
 #define XBOX_VID_VALVE       0x28de
 #define XBOX_PID_DECK        0x1205
@@ -540,7 +881,9 @@ static int xbox_sdl_family_of(int type, uint16_t vid, uint16_t pid)
     case SDL_GAMEPAD_TYPE_GAMECUBE:
         return XBOX_PAD_FAMILY_GAMECUBE;
 #endif
-#if SDL_VERSION_ATLEAST(3, 4, 0)
+/* SDL_GAMEPAD_TYPE_STEAM is newer than 3.4.0: the Steam Runtime's 3.4.16
+ * stops at GAMECUBE, 3.4.18 has it. */
+#if SDL_VERSION_ATLEAST(3, 4, 18)
     case SDL_GAMEPAD_TYPE_STEAM:
         return XBOX_PAD_FAMILY_STEAM;
 #endif
@@ -601,7 +944,7 @@ static int sdl_steam_input(DWORD port)
 
 const xbox_input_backend xbox_input_host_backend = {
     sdl_init, sdl_get_raw, sdl_set_state, xbox_InputKbmPoll, sdl_now_ms,
-    sdl_read_raw, sdl_family, sdl_steam_input
+    sdl_read_raw, sdl_family, sdl_steam_input, sdl_joy_list, sdl_joy_read, sdl_joy_peek
 };
 
 #endif /* _WIN32 */

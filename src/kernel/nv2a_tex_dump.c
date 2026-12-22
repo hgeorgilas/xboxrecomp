@@ -5,6 +5,7 @@
 #include "nv2a_backend_common.h"
 #include "nv2a_tex_pack.h"   /* NV2A_TEX_PACK_MAX_DIM */
 #include "recomp_env.h"
+#include "img_dump.h"
 #include "recomp_exit_hook.h"
 
 #include <errno.h>
@@ -236,11 +237,28 @@ static int make_dirs(const char *dir)
 static void summary(int exiting);
 
 /* The magnification trace: -1 not read yet, 0 off, 1 on. One slot a hash,
- * with or without the dump; a slot's dirty mark is a sidecar to rewrite. */
+ * with or without the dump; a slot's dirty mark is a sidecar to rewrite.
+ * Besides the maximum, each slot counts its readings by quarter octave
+ * (MAG_BINS from 2^MAG_BIN_LO) and keeps each one's largest, for a quantile
+ * that is a real reading: one draw whose coordinate
+ * barely moves (a sliver, a texture stretched over a seam) sets the maximum
+ * of a texture every other draw shows at a fraction of it. */
+#define MAG_BINS    112
+#define MAG_BIN_LO  (-8)
+/* The repeat span the same way, per axis: quarter octaves from 1/64 of a
+ * repeat (the shader's step; a draw that never moves reads 0, the first bin)
+ * up to 2^12 repeats. */
+#define SPAN_BINS   72
+#define SPAN_BIN_LO (-6)
 static int s_mag = -1;
 typedef struct {
-    uint64_t hash, draws;
+    uint64_t hash, draws, span_draws;
     double   mag_max;
+    uint32_t bins[MAG_BINS];
+    float    bin_max[MAG_BINS];
+    float    span_max[2];
+    uint32_t span_bins[2][SPAN_BINS];
+    float    span_bin_max[2][SPAN_BINS];
     unsigned render_scale;
     uint8_t  used, dirty;
 } MagSlot;
@@ -543,13 +561,83 @@ static int write_xtd(const struct nv2a_stage *t, uint64_t hash, const uint32_t *
 static void print_facts(FILE *f, uint64_t hash);
 static MagSlot *mag_slot(uint64_t hash, int add);
 
-static int write_json(const struct nv2a_stage *t, uint64_t hash, int texels)
+/* What only guest memory tells (nv2a_stage_dump_upload): level 0's own
+ * hash, and a P8 upload's index plane and live palette. */
+struct p8_facts {
+    uint64_t top_hash;
+    uint64_t plane_hash;
+    const uint8_t *plane;
+    uint32_t plane_bytes;
+    const uint32_t *pal;
+    uint32_t pal_len;
+};
+
+/* <plane_hash>.xti once per plane: the guest's index bytes as
+ * nv2a_stage_plane_hash read them (swizzled, every level), so a reader
+ * checks the key and unswizzles them itself. Decoded texels cannot give
+ * the indices back where a palette repeats a colour. Returns the bytes
+ * written, 0 when the file was already there or on an error. */
+static uint64_t write_xti(const struct nv2a_stage *t, const struct p8_facts *p8)
+{
+    uint8_t hdr[NV2A_TEX_DUMP_HDR];
+    char name[48], tmp[sizeof s_dir + 64], path[sizeof s_dir + 64];
+    FILE *f;
+
+    if (!p8->plane || !p8->plane_bytes)
+        return 0;
+    snprintf(name, sizeof name, "%016llX.xti", (unsigned long long)p8->plane_hash);
+    snprintf(path, sizeof path, "%s/%s", s_dir, name);
+    if ((f = fopen(path, "rb")) != NULL) {
+        fclose(f);
+        return 0;
+    }
+    memset(hdr, 0, sizeof hdr);
+    memcpy(hdr, NV2A_TEX_DUMP_XTI_MAGIC, 4);
+    wr32(hdr + 4, NV2A_TEX_DUMP_VERSION);
+    wr64(hdr + 8, p8->plane_hash);
+    wr32(hdr + 16, t->width);
+    wr32(hdr + 20, t->height);
+    wr32(hdr + 24, t->levels);
+    wr32(hdr + 28, t->color);
+    wr32(hdr + 32, t->pitch);
+    wr32(hdr + 36, layout_flags(t));
+    wr32(hdr + 40, (uint32_t)s_flip);
+    wr32(hdr + 44, NV2A_TEX_DUMP_HDR);
+    wr64(hdr + 48, (uint64_t)p8->plane_bytes);
+    if (!(f = open_tmp(tmp, sizeof tmp, name)))
+        return 0;
+    fwrite(hdr, 1, sizeof hdr, f);
+    fwrite(p8->plane, 1, p8->plane_bytes, f);
+    return commit_tmp(tmp, name, f) ? NV2A_TEX_DUMP_HDR + (uint64_t)p8->plane_bytes : 0;
+}
+
+static int write_json(const struct nv2a_stage *t, uint64_t hash, int texels,
+                      const struct p8_facts *p8)
 {
     char name[48], tmp[sizeof s_dir + 64], fbuf[8];
+    /* The P8 lines: the plane's key and the palette as one hex string, 8
+     * digits (AARRGGBB) per entry; 256 entries at most. Then level 0's
+     * hash, for a mipped upload the pack's fallback would key. */
+    static char p8buf[96 + 8 * 256 + 48];
     const char *fn = fmt_name(t->color);
     uint32_t fl = layout_flags(t);
     FILE *f;
 
+    p8buf[0] = '\0';
+    if (p8 && (fl & XTD_FLAG_PALETTE)) {
+        uint32_t i, n = p8->pal ? (p8->pal_len < 256u ? p8->pal_len : 256u) : 0u;
+        int k = snprintf(p8buf, sizeof p8buf, "  \"plane_hash\": \"%016llX\",\n"
+                                              "  \"palette_argb\": \"",
+                         (unsigned long long)p8->plane_hash);
+        for (i = 0; i < n; i++)
+            k += snprintf(p8buf + k, sizeof p8buf - (size_t)k, "%08X", p8->pal[i]);
+        snprintf(p8buf + k, sizeof p8buf - (size_t)k, "\",\n");
+    }
+    if (p8 && p8->top_hash) {
+        size_t k = strlen(p8buf);
+        snprintf(p8buf + k, sizeof p8buf - k, "  \"top_hash\": \"%016llX\",\n",
+                 (unsigned long long)p8->top_hash);
+    }
     if (!fn) {
         snprintf(fbuf, sizeof fbuf, "fmt%02X", t->color & 0xFFu);
         fn = fbuf;
@@ -569,6 +657,7 @@ static int write_json(const struct nv2a_stage *t, uint64_t hash, int texels)
             "  \"layout\": \"%s\",\n"
             "  \"palette\": %s,\n"
             "  \"palette_len\": %u,\n"
+            "%s"
             "  \"wrap_u\": \"%s\",\n"
             "  \"wrap_v\": \"%s\",\n"
             "  \"min_filter\": \"%s\",\n"
@@ -584,6 +673,7 @@ static int write_json(const struct nv2a_stage *t, uint64_t hash, int texels)
             fl & XTD_FLAG_DXT ? "dxt" : fl & XTD_FLAG_SWIZZLED ? "swizzled" : "linear",
             fl & XTD_FLAG_PALETTE ? "true" : "false",
             fl & XTD_FLAG_PALETTE ? t->pal_len : 0u,
+            p8buf,
             wrap_name(t->addr_u), wrap_name(t->addr_v), min_name(t->filter),
             mag_name(t->filter), t->lod_min, t->lod_max, t->cube ? "true" : "false",
             t->offset, (unsigned long long)s_flip, texels ? "true" : "false");
@@ -620,8 +710,53 @@ static int rt_bound(uint32_t offset, uint32_t width, uint32_t height)
     return 0;
 }
 
+static void dump_upload(const struct nv2a_stage *t, uint64_t hash, const uint32_t *levels,
+                        const struct p8_facts *p8);
+
 void nv2a_tex_dump_upload(const struct nv2a_stage *t, uint64_t hash,
                           const uint32_t *levels)
+{
+    dump_upload(t, hash, levels, NULL);
+}
+
+void nv2a_tex_dump_upload_p8(const struct nv2a_stage *t, uint64_t hash,
+                             const uint32_t *levels, uint64_t plane_hash,
+                             const uint8_t *plane, uint32_t plane_bytes,
+                             const uint32_t *pal, uint32_t pal_len)
+{
+    struct p8_facts p8;
+    p8.top_hash = 0;
+    p8.plane_hash = plane_hash;
+    p8.plane = plane;
+    p8.plane_bytes = plane_bytes;
+    p8.pal = pal;
+    p8.pal_len = pal_len;
+    dump_upload(t, hash, levels, &p8);
+}
+
+void nv2a_stage_dump_upload(const uint8_t *mem, const struct nv2a_stage *t, uint64_t hash,
+                            const uint32_t *levels)
+{
+    struct p8_facts x;
+    /* The extra hashes only for a sidecar about to be written. */
+    if (!nv2a_tex_dump_wants(t, hash)) {
+        dump_upload(t, hash, levels, NULL);
+        return;
+    }
+    memset(&x, 0, sizeof x);
+    x.top_hash = nv2a_stage_top_hash(mem, t);
+    if (t->color == NV2A_TEX_P8) {
+        x.plane_hash = nv2a_stage_plane_hash(mem, t);
+        x.plane = mem + t->offset;
+        x.plane_bytes = nv2a_tex_extent(t->color, t->width, t->height, t->pitch, t->levels);
+        x.pal = (const uint32_t *)(mem + t->palette);
+        x.pal_len = t->pal_len;
+    }
+    dump_upload(t, hash, levels, &x);
+}
+
+static void dump_upload(const struct nv2a_stage *t, uint64_t hash, const uint32_t *levels,
+                        const struct p8_facts *p8)
 {
     AddrSlot *a;
     HashSlot *h;
@@ -678,7 +813,7 @@ void nv2a_tex_dump_upload(const struct nv2a_stage *t, uint64_t hash,
         return;
     }
     if (c == UP_LINEAR) {
-        if (write_json(t, hash, 0)) {
+        if (write_json(t, hash, 0, p8)) {
             h->done = 1;
             s_st.linear++;
         } else {
@@ -701,13 +836,21 @@ void nv2a_tex_dump_upload(const struct nv2a_stage *t, uint64_t hash,
                      (unsigned long long)(s_max_bytes >> 20));
             stop_locked(why);
             s_st.stopped++;
+        } else if (!img_dump_budget_take(bytes)) {
+            /* The run's budget for every dump (img_dump.h), which on the
+             * Mac is smaller than this dump's own cap. */
+            stop_locked("the run's dump budget (dump_budget_mb) is spent");
+            s_st.stopped++;
         } else if (!write_xtd(t, hash, levels, n)) {
+            /* Nothing stays on disk: the bytes go back to the budget. */
+            img_dump_budget_refund(bytes);
             h->tries++;
             s_st.errors++;
-        } else if (!write_json(t, hash, 1)) {
+        } else if (!write_json(t, hash, 1, p8)) {
             /* An .xtd without its sidecar is not a dump entry; the next
              * upload of the hash writes both again. */
             remove_file(hash, "xtd");
+            img_dump_budget_refund(bytes);
             h->tries++;
             s_st.errors++;
         } else {
@@ -715,6 +858,9 @@ void nv2a_tex_dump_upload(const struct nv2a_stage *t, uint64_t hash,
             s_st.written++;
             s_st.texels += n;
             s_st.bytes += bytes;
+            /* A missing .xti only loses the indices: the texture is dumped. */
+            if (p8 && p8->plane_hash)
+                s_st.bytes += write_xti(t, p8);
         }
     }
     unlock();
@@ -942,17 +1088,133 @@ static MagSlot *mag_slot(uint64_t hash, int add)
     return &s_mag_tab[i];
 }
 
+static unsigned quarter_octave(double x, int lo, unsigned n)
+{
+    double b = floor((log2(x) - lo) * 4.0);
+    return !(b >= 0.0) ? 0u : b >= n ? n - 1u : (unsigned)b;
+}
+
+static unsigned mag_bin(double mag)
+{
+    return quarter_octave(mag, MAG_BIN_LO, MAG_BINS);
+}
+
+/* The figure a fraction q of the readings stay at or under: the largest
+ * reading of the quarter octave that holds it. At most 19% over the exact
+ * quantile, and exact when the readings of that quarter octave agree: a 1:1
+ * texture reads 1, not the octave's edge, which would be one upscale step
+ * more. */
+static double bins_quantile(const uint32_t *bins, const float *bin_max, unsigned n, double q)
+{
+    uint64_t total = 0, run = 0, want;
+    unsigned b;
+    for (b = 0; b < n; b++)
+        total += bins[b];
+    if (!total)
+        return 0.0;
+    want = (uint64_t)ceil(q * (double)total);
+    if (want < 1)
+        want = 1;
+    for (b = 0; b < n - 1u; b++) {
+        run += bins[b];
+        if (run >= want)
+            break;
+    }
+    return bin_max[b];
+}
+
+static double mag_quantile(const MagSlot *m, double q)
+{
+    return bins_quantile(m->bins, m->bin_max, MAG_BINS, q);
+}
+
+static double span_quantile(const MagSlot *m, int axis, double q)
+{
+    return bins_quantile(m->span_bins[axis], m->span_bin_max[axis], SPAN_BINS, q);
+}
+
 /* Under the lock. */
 static void mag_add(uint64_t hash, double mag, unsigned render_scale)
 {
     MagSlot *m = mag_slot(hash, 1);
+    unsigned b;
     if (!m)
         return;
     if (mag > m->mag_max)
         m->mag_max = mag;
+    b = mag_bin(mag);
+    m->bins[b]++;
+    if ((float)mag > m->bin_max[b])
+        m->bin_max[b] = (float)mag;
     m->draws++;
     m->render_scale = render_scale;
     m->dirty = 1;
+}
+
+/* Under the lock. */
+static void span_add(uint64_t hash, double su, double sv)
+{
+    MagSlot *m = mag_slot(hash, 1);
+    const double s[2] = { su, sv };
+    int a;
+    if (!m)
+        return;
+    for (a = 0; a < 2; a++) {
+        unsigned b = quarter_octave(s[a], SPAN_BIN_LO, SPAN_BINS);
+        if ((float)s[a] > m->span_max[a])
+            m->span_max[a] = (float)s[a];
+        m->span_bins[a][b]++;
+        if ((float)s[a] > m->span_bin_max[a][b])
+            m->span_bin_max[a][b] = (float)s[a];
+    }
+    m->span_draws++;
+    m->dirty = 1;
+}
+
+void nv2a_tex_span_note(uint64_t hash, double span_u, double span_v)
+{
+    if (!hash || !(span_u >= 0.0) || !(span_v >= 0.0))
+        return;
+    lock();
+    span_add(hash, span_u, span_v);
+    unlock();
+}
+
+void nv2a_tex_span_begin(struct nv2a_tex_span *s)
+{
+    s->lo[0] = s->lo[1] = HUGE_VALF;
+    s->hi[0] = s->hi[1] = -HUGE_VALF;
+}
+
+void nv2a_tex_span_take(struct nv2a_tex_span *s, const float texel[2], unsigned w, unsigned h)
+{
+    int a;
+    if (!w || !h)
+        return;
+    for (a = 0; a < 2; a++) {
+        float t = texel[a] / (float)(a ? h : w);
+        /* As the shader's: a far or NaN coordinate is not taken. */
+        if (fabsf(t) < 262144.0f) {
+            s->lo[a] = t < s->lo[a] ? t : s->lo[a];
+            s->hi[a] = t > s->hi[a] ? t : s->hi[a];
+        }
+    }
+}
+
+void nv2a_tex_span_end(const struct nv2a_tex_span *s, uint64_t hash)
+{
+    if (s->hi[0] >= s->lo[0] && s->hi[1] >= s->lo[1])
+        nv2a_tex_span_note(hash, (double)s->hi[0] - s->lo[0], (double)s->hi[1] - s->lo[1]);
+}
+
+/* One axis of a stage's span slots (nv2a_tex_dump.h): -1 when the shader
+ * took no sample there or the pair cannot be one it wrote. */
+static double span_of(uint32_t hi, uint32_t lo)
+{
+    int64_t qhi = (int64_t)hi - 1, qlo = 2 * (int64_t)NV2A_TEX_SPAN_BIAS - (int64_t)lo;
+    if (!hi || !lo || hi > 2u * NV2A_TEX_SPAN_BIAS || lo > 2u * NV2A_TEX_SPAN_BIAS || qhi < qlo)
+        return -1.0;
+    return (double)(qhi - qlo) / NV2A_TEX_SPAN_ONE;
 }
 
 void nv2a_tex_mag_note(uint64_t hash, double mag, unsigned render_scale)
@@ -966,7 +1228,7 @@ void nv2a_tex_mag_note(uint64_t hash, double mag, unsigned render_scale)
 
 unsigned nv2a_tex_mag_draw_id(struct nv2a_tex_mag_draw *draws, unsigned *n,
                               const uint64_t hash[NV2A_TEX_MAG_STAGES],
-                              const uint32_t scale[NV2A_TEX_MAG_STAGES])
+                              const uint32_t scale[NV2A_TEX_MAG_STAGES], unsigned rs)
 {
     struct nv2a_tex_mag_draw *d;
     if (*n >= NV2A_TEX_MAG_DRAWS - 1u) {
@@ -976,6 +1238,7 @@ unsigned nv2a_tex_mag_draw_id(struct nv2a_tex_mag_draw *draws, unsigned *n,
     d = &draws[*n];
     memcpy(d->hash, hash, sizeof d->hash);
     memcpy(d->scale, scale, sizeof d->scale);
+    d->rs = rs;
     return (*n)++;
 }
 
@@ -986,12 +1249,23 @@ void nv2a_tex_mag_fold(const struct nv2a_tex_mag_draw *draws, unsigned n,
     lock();
     for (i = 0; i < n; i++)
         for (k = 0; k < NV2A_TEX_MAG_STAGES; k++) {
-            uint32_t v = slots[i * NV2A_TEX_MAG_STAGES + k];
+            const uint32_t *d = slots + (size_t)i * NV2A_TEX_MAG_SLOTS;
+            const uint32_t *sp = d + NV2A_TEX_MAG_STAGES + k * 4u;
+            uint32_t v = d[k];
             uint32_t scale = draws[i].scale[k] ? draws[i].scale[k] : 1u;
+            unsigned rs = draws[i].rs ? draws[i].rs : render_scale;
+            double su, sv;
+            if (!draws[i].hash[k])
+                continue;
             /* The shader's 2^-lod is host pixels per texel of what is bound;
              * a source texel is `scale` of an entry's. */
-            if (draws[i].hash[k] && v && v < 64u * 1024u)
-                mag_add(draws[i].hash[k], pow(2.0, v / 1024.0 - 32.0) * scale, render_scale);
+            if (v && v < 64u * 1024u)
+                mag_add(draws[i].hash[k], pow(2.0, v / 1024.0 - 32.0) * scale, rs);
+            /* Repeats are of the texture, whatever an entry's scale. */
+            su = span_of(sp[0], sp[1]);
+            sv = span_of(sp[2], sp[3]);
+            if (su >= 0.0 && sv >= 0.0)
+                span_add(draws[i].hash[k], su, sv);
         }
     unlock();
 }
@@ -1018,6 +1292,8 @@ int nv2a_tex_mag_get(uint64_t hash, double *mag_max, uint64_t *draws, unsigned *
     const MagSlot *m;
     lock();
     m = mag_slot(hash, 0);
+    if (m && !m->draws)
+        m = NULL;   /* a span reading alone */
     if (m) {
         if (mag_max)
             *mag_max = m->mag_max;
@@ -1030,6 +1306,27 @@ int nv2a_tex_mag_get(uint64_t hash, double *mag_max, uint64_t *draws, unsigned *
     return m != NULL;
 }
 
+int nv2a_tex_span_get(uint64_t hash, double max[2], double p90[2], uint64_t *draws)
+{
+    const MagSlot *m;
+    int a, ok;
+    lock();
+    m = mag_slot(hash, 0);
+    ok = m && m->span_draws;
+    if (ok) {
+        for (a = 0; a < 2; a++) {
+            if (max)
+                max[a] = m->span_max[a];
+            if (p90)
+                p90[a] = span_quantile(m, a, 0.9);
+        }
+        if (draws)
+            *draws = m->span_draws;
+    }
+    unlock();
+    return ok;
+}
+
 /* The fields after "texels": what is known of the hash so far. No `drawn_2d`
  * until a draw shows it, so a scene that only uploaded a texture has no say. */
 static void print_facts(FILE *f, uint64_t hash)
@@ -1040,15 +1337,34 @@ static void print_facts(FILE *f, uint64_t hash)
             h && h->rt ? "true" : "false");
     if (h && h->drawn != DRAWN_NONE)
         fprintf(f, ",\n  \"drawn_2d\": %s", h->drawn == DRAWN_2D ? "true" : "false");
-    if (m)
+    /* A slot with span readings alone has no figure: 0 would read as never
+     * magnified. */
+    if (m && m->draws) {
+        unsigned rs = m->render_scale ? m->render_scale : 1u;
+        double p90 = mag_quantile(m, 0.9);
         fprintf(f,
                 ",\n"
                 "  \"mag_max\": %.3f,\n"
                 "  \"mag_scale1\": %.3f,\n"
+                "  \"mag_p90\": %.3f,\n"
+                "  \"mag_scale1_p90\": %.3f,\n"
                 "  \"mag_draws\": %llu,\n"
                 "  \"render_scale\": %u",
-                m->mag_max, m->mag_max / (m->render_scale ? m->render_scale : 1u),
+                m->mag_max, m->mag_max / rs, p90, p90 / rs,
                 (unsigned long long)m->draws, m->render_scale);
+    }
+    /* Repeats of the texture per draw: over 1 on an axis is a draw that
+     * relies on that axis' wrap; a texture drawn once stays at or under it. */
+    if (m && m->span_draws)
+        fprintf(f,
+                ",\n"
+                "  \"uv_span_u\": %.3f,\n"
+                "  \"uv_span_v\": %.3f,\n"
+                "  \"uv_span_u_max\": %.3f,\n"
+                "  \"uv_span_v_max\": %.3f,\n"
+                "  \"uv_span_draws\": %llu",
+                span_quantile(m, 0, 0.9), span_quantile(m, 1, 0.9), m->span_max[0],
+                m->span_max[1], (unsigned long long)m->span_draws);
 }
 
 /* The facts into a hash's sidecar, in place of the last ones. A hash the dump
@@ -1069,8 +1385,9 @@ static void rewrite_sidecar(uint64_t hash)
         return;
     n = fread(buf, 1, sizeof buf, f);
     fclose(f);
-    /* The dump's own sidecars are under 500 bytes. A longer file is not one of
-     * them, and rewriting a cut copy would leave the inventory corrupt JSON. */
+    /* The dump's own sidecars are under 500 bytes, about 3 KB with a
+     * 256-entry palette and every fact. A longer file is not one of them,
+     * and rewriting a cut copy would leave the inventory corrupt JSON. */
     if (n == sizeof buf) {
         fprintf(stderr, "[TEXDUMP] %s: over %zu bytes, facts not written\n",
                 name, sizeof buf - 1);
@@ -1117,24 +1434,39 @@ static void rewrite_sidecar(uint64_t hash)
 static void mag_summary(int exiting)
 {
     size_t i;
+    unsigned long long n = 0;
     const MagSlot *top = NULL;
     for (i = 0; i < s_mag_cap; i++) {
         MagSlot *m = &s_mag_tab[i];
         if (!m->used)
             continue;
-        if (!top || m->mag_max > top->mag_max)
-            top = m;
+        /* A slot with spans only (a draw whose magnification was not read)
+         * has no figure: it neither counts as a texture nor prints a 0. */
+        if (m->draws) {
+            n++;
+            if (!top || m->mag_max > top->mag_max)
+                top = m;
+        }
         if (s_on > 0 && m->dirty)
             rewrite_sidecar(m->hash);
-        if (s_on <= 0 && exiting)
-            fprintf(stderr, "[TEXDUMP] mag %016llX mag_max=%.3f mag_scale1=%.3f draws=%llu"
-                    " render_scale=%u\n", (unsigned long long)m->hash, m->mag_max,
-                    m->mag_max / (m->render_scale ? m->render_scale : 1u),
-                    (unsigned long long)m->draws, m->render_scale);
+        if (s_on <= 0 && exiting) {
+            unsigned rs = m->render_scale ? m->render_scale : 1u;
+            fprintf(stderr, "[TEXDUMP] mag %016llX", (unsigned long long)m->hash);
+            if (m->draws)
+                fprintf(stderr, " mag_max=%.3f mag_scale1=%.3f mag_scale1_p90=%.3f draws=%llu"
+                        " render_scale=%u", m->mag_max, m->mag_max / rs,
+                        mag_quantile(m, 0.9) / rs, (unsigned long long)m->draws,
+                        m->render_scale);
+            if (m->span_draws)
+                fprintf(stderr, " uv_span_u=%.3f uv_span_v=%.3f span_draws=%llu",
+                        span_quantile(m, 0, 0.9), span_quantile(m, 1, 0.9),
+                        (unsigned long long)m->span_draws);
+            fputc('\n', stderr);
+        }
     }
     fprintf(stderr, "[TEXDUMP] tex_mag: %llu textures, highest %.3f (%016llX), %llu draws past"
             " the frame's slots; an upper bound: occluded fragments count\n",
-            (unsigned long long)s_mag_n, top ? top->mag_max : 0.0,
+            n, top ? top->mag_max : 0.0,
             (unsigned long long)(top ? top->hash : 0u),
             (unsigned long long)__atomic_load_n(&s_mag_dropped, __ATOMIC_RELAXED));
 }

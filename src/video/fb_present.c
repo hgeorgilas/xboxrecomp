@@ -24,6 +24,8 @@
  */
 #include <stdint.h>
 #include "recomp_env.h"
+#include "pb_backend.h"
+#include "img_dump.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -61,10 +63,11 @@ static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
  * finished frame once per flip means the window never reads memory the
  * rasteriser is writing, so what it shows cannot be half of anything.
  *
- * Two buffers and an index, swapped after the copy completes, so the window
- * thread is never reading the one being filled. */
+ * The lock also protects the window's copy: two flips can otherwise reuse
+ * the buffer the window is still reading. */
 static uint32_t     *s_present[2];
-static volatile LONG s_present_idx = -1;   /* -1 until the first flip */
+static LONG          s_present_idx = -1;   /* -1 until the first flip */
+static SRWLOCK       s_present_lock = SRWLOCK_INIT;
 
 /* The last PVIDEO frame shown. A frame stays on screen until the next one or
  * STOP, but once its bank is consumed the title may reuse the memory, so the
@@ -164,12 +167,16 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
         return;
     if (recomp_env(RENV_FB_VA))
         return;                       /* pinned: leave the old path alone */
+    AcquireSRWLockExclusive(&s_present_lock);
     next = (s_present_idx == 0) ? 1 : 0;
     if (!s_present[next]) {
         s_present[next] = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height,
                                              4);
-        if (!s_present[next])
+        if (!s_present[next]) {
+            ReleaseSRWLockExclusive(&s_present_lock);
+            fprintf(stderr, "  [FBWIN] cannot allocate a presentation frame\n");
             return;
+        }
     }
     bpp = pitch / s_fb_width;
     src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
@@ -198,8 +205,22 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
             memset(dst, 0, (size_t)s_fb_width * 4);
         }
     }
-    /* Published only once it is whole. */
-    InterlockedExchange(&s_present_idx, next);
+    s_present_idx = next;
+    ReleaseSRWLockExclusive(&s_present_lock);
+}
+
+static int fb_copy_presented_frame(uint32_t *dst)
+{
+    int copied = 0;
+
+    AcquireSRWLockShared(&s_present_lock);
+    if (s_present_idx >= 0) {
+        memcpy(dst, s_present[s_present_idx],
+               (size_t)s_fb_width * s_fb_height * 4);
+        copied = 1;
+    }
+    ReleaseSRWLockShared(&s_present_lock);
+    return copied;
 }
 
 /* Which keys are down, for the pad stand-in in src/input: this window
@@ -305,6 +326,7 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (!recomp_env_on(RENV_CLOSE_KEEPS_RUNNING)) {
             fprintf(stderr, "  [FBWIN] window closed: exiting\n");
             recomp_exit_hook_run("window");
+            img_dump_flush(5000);   /* the queued PNGs, hook slot or not */
             fflush(stdout);
             fflush(stderr);
             TerminateProcess(GetCurrentProcess(), 0);
@@ -397,45 +419,21 @@ static void fb_convert(const uint8_t *src, uint32_t bpp)
     }
 }
 
-/* Write what the window is currently showing to a 24-bit BMP.
+/* Write what the window is currently showing to an image (img_dump.h: the
+ * format follows the path's extension; the fb_dump prefix used as is has
+ * none, so a 24-bit BMP).
  *
  * A black window is ambiguous: it means either that the read path is wrong or
  * that the title really did render black. Dumping the same converted pixels
  * the window draws settles which, and does it without a screenshot. */
 int xbox_FramebufferDumpBmp(const char *path)
 {
-    FILE *f;
-    uint32_t row = ((s_fb_width * 3u) + 3u) & ~3u;
-    uint32_t img = row * s_fb_height, total = 54u + img, y, x;
-    uint8_t hdr[54], *line;
-
     if (!s_rgb || !s_fb_va)
         return -1;
-    f = fopen(path, "wb");
-    if (!f)
+    /* s_rgb is 0x00RRGGBB a pixel: the bytes B, G, R, X, top-down. */
+    if (!img_dump_write(path, (const uint8_t *)s_rgb, (size_t)s_fb_width * 4u, s_fb_width,
+                        s_fb_height, 4, 0))
         return -1;
-    memset(hdr, 0, sizeof(hdr));
-    hdr[0] = 'B'; hdr[1] = 'M';
-    memcpy(hdr + 2, &total, 4);
-    hdr[10] = 54; hdr[14] = 40;
-    memcpy(hdr + 18, &s_fb_width, 4);
-    memcpy(hdr + 22, &s_fb_height, 4);
-    hdr[26] = 1; hdr[28] = 24;
-    memcpy(hdr + 34, &img, 4);
-    fwrite(hdr, 1, sizeof(hdr), f);
-
-    line = (uint8_t *)calloc(1, row);
-    for (y = 0; y < s_fb_height; y++) {
-        const uint32_t *src = s_rgb + (size_t)(s_fb_height - 1 - y) * s_fb_width;
-        for (x = 0; x < s_fb_width; x++) {
-            line[x * 3 + 0] = (uint8_t)(src[x] & 0xFF);
-            line[x * 3 + 1] = (uint8_t)((src[x] >> 8) & 0xFF);
-            line[x * 3 + 2] = (uint8_t)((src[x] >> 16) & 0xFF);
-        }
-        fwrite(line, 1, row, f);
-    }
-    free(line);
-    fclose(f);
     fprintf(stderr, "  [FBWIN] wrote %s (%ux%u from 0x%08X)\n",
             path, s_fb_width, s_fb_height, s_fb_va);
     return 0;
@@ -616,14 +614,10 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             DispatchMessageA(&msg);
         }
         xbox_InputMouseWin32Sync(hwnd);
-        if (s_present_idx >= 0 && s_rgb) {
+        if (s_rgb && fb_copy_presented_frame(s_rgb)) {
             /* A finished frame, published by the flip. Copied into s_rgb so
              * the dump path and GDI see one consistent image even if the
              * next flip lands mid-blit. */
-            LONG idx = s_present_idx;
-            if (s_present[idx])
-                memcpy(s_rgb, s_present[idx],
-                       (size_t)s_fb_width * s_fb_height * 4);
             if (!fb_pinned)
                 fb_overlay();
             paced = fb_show(hwnd, hdc, &bi);
@@ -688,7 +682,7 @@ void xbox_FramebufferWindowStart(void)
 
     if (!recomp_env(RENV_FB_WINDOW))
         return;
-    if (!fb_window_wanted(recomp_env(RENV_PB_BACKEND), 1)) {
+    if (!fb_window_wanted(pb_backend(), 1)) {
         static volatile LONG said;
         if (InterlockedExchange(&said, 1) == 0)
             fprintf(stderr, "  [FBWIN] RECOMP_FB_WINDOW ignored: the d3d11 "

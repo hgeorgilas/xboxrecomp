@@ -10,9 +10,11 @@ set(KERNEL_SOURCES
     kernel_rtl.c
     kernel_memory.c
     kernel_file.c
+    file_read_filter.c
     kernel_ramfs.c
     kernel_missing.c
     kernel_thread.c
+    kernel_suspend_trace.c
     kernel_user_apc.c
     kernel_sync.c
     kernel_hal.c
@@ -25,6 +27,7 @@ set(KERNEL_SOURCES
     kernel_reset_probe.c
     kernel_guest_unwind.c
     kernel_xbox.c
+    kernel_keys.c
     kernel_language.c
     kernel_ob.c
     kernel_io.c
@@ -36,18 +39,26 @@ set(KERNEL_SOURCES
     guest_vmem.c
     icall_feedback.c
     recomp_trace.c
+    recomp_store_trace.c
     recomp_hook.c
     recomp_hook_run.c
     recomp_guest_call.c
+    recomp_diff.c
     nv2a_pb_scan.c
     nv2a_pb_exec.c
+    nv2a_pb_cost.c
+    nv2a_census.c
     nv2a_flip_hold.c
     nv2a_kick_wake.c
     nv2a_backend_common.c
     nv2a_opts_at.c
     nv2a_aspect.c
+    nv2a_scene_ao.c
     nv2a_2d.c
     nv2a_tex_pack.c
+    nv2a_host_image.c
+    nv2a_glyph_pages.c
+    nv2a_xbr.c
     nv2a_tex_dump.c
     nv2a_vsh_cpu.c
     nv2a_vsh_ff.c
@@ -59,14 +70,17 @@ set(KERNEL_SOURCES
 # The enhancements overlay (stats strip, toasts, the menu; enhance-menu-
 # preview R2, R7, R8): microui and stb_truetype vendored unmodified in
 # third_party/, built with their own warnings off, and the Atkinson
-# Hyperlegible Regular TTF embedded as C arrays at build time, with the
-# Lucide icon subset and the input-glyph font beside it (overlay-revamp
-# D7, D8). Only XBOXRECOMP_ENHANCE builds carry any of it.
+# Hyperlegible Regular and Bold TTFs (Bold: the display face of the
+# menu's title and section headers, overlay-menu-rework D8) embedded as C
+# arrays at build time, with the Lucide icon subset and the input-glyph
+# font beside them (overlay-revamp D7, D8). Only XBOXRECOMP_ENHANCE builds
+# carry any of it.
 if(XBOXRECOMP_ENHANCE)
     get_filename_component(_xr_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
     set(_xr_tp "${_xr_root}/third_party")
     set(_ovl_fonts
         "${_xr_tp}/fonts/atkinson-hyperlegible/AtkinsonHyperlegible-Regular.ttf"
+        "${_xr_tp}/fonts/atkinson-hyperlegible/AtkinsonHyperlegible-Bold.ttf"
         "${_xr_tp}/lucide/lucide-subset.ttf"
         "${_xr_tp}/kenney-input/xbr-input.ttf")
     # The size gate of 3B.1: the embedded faces stay under 0.7 MB.
@@ -81,24 +95,39 @@ if(XBOXRECOMP_ENHANCE)
     set(_ovl_fonts_c "${CMAKE_CURRENT_BINARY_DIR}/nv2a_overlay_fonts.c")
     # "|" between list items: a ";" would split the command's argument.
     string(REPLACE ";" "|" _ovl_fonts_arg "${_ovl_fonts}")
+    set(_ovl_font_names "nv2a_ovl_font_regular|nv2a_ovl_font_bold|nv2a_ovl_font_icons|nv2a_ovl_font_input")
+    # The names and files as a dependency: Ninja reruns the command when its
+    # line changes, the Xcode generator does not, and a face added from git
+    # is older than the existing output (an iOS tree then failed to link
+    # nv2a_ovl_font_bold). file(CONFIGURE) rewrites it only on a change.
+    set(_ovl_fonts_list "${CMAKE_CURRENT_BINARY_DIR}/nv2a_overlay_fonts.list")
+    file(CONFIGURE OUTPUT "${_ovl_fonts_list}"
+        CONTENT "${_ovl_font_names}\n${_ovl_fonts_arg}\n" @ONLY)
     add_custom_command(
         OUTPUT "${_ovl_fonts_c}"
         COMMAND ${CMAKE_COMMAND} "-DOUT=${_ovl_fonts_c}"
-                "-DNAMES=nv2a_ovl_font_regular|nv2a_ovl_font_icons|nv2a_ovl_font_input"
+                "-DNAMES=${_ovl_font_names}"
                 "-DFILES=${_ovl_fonts_arg}"
                 -P "${_xr_root}/cmake/embed_files.cmake"
-        DEPENDS ${_ovl_fonts} "${_xr_root}/cmake/embed_files.cmake"
+        DEPENDS ${_ovl_fonts} "${_xr_root}/cmake/embed_files.cmake" "${_ovl_fonts_list}"
         COMMENT "Embedding the overlay fonts"
         VERBATIM)
     set(_ovl_vendored "${_xr_tp}/microui/microui.c"
                       "${CMAKE_CURRENT_SOURCE_DIR}/nv2a_overlay_stb.c")
     set_source_files_properties(${_ovl_vendored} PROPERTIES
         COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>")
+    # The game theme's solver rounds doubles to bytes that the overlay_theme
+    # ctest and the CLI's Python mirror pin: no fused multiply-adds, which
+    # arm64 clang makes by default and x86 compilers do not.
+    set_source_files_properties(nv2a_overlay_theme.c PROPERTIES
+        COMPILE_OPTIONS "$<$<NOT:$<C_COMPILER_ID:MSVC>>:-ffp-contract=off>")
     list(APPEND KERNEL_SOURCES
         nv2a_overlay.c
         nv2a_overlay_ui.c
+        nv2a_overlay_theme.c
         nv2a_overlay_font.c
         nv2a_overlay_glyph.c
+        nv2a_overlay_touch.c
         nv2a_stats.c
         nv2a_present_chain.c
         nv2a_dbg_draw.c
@@ -140,11 +169,20 @@ target_include_directories(xbox_kernel PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${XBOXRECOMP_SRC_DIR}
 )
+# The store trace's runtime includes the header the lifter puts in gen/, so
+# the two cannot drift; only that file sees templates/runtime.
+set_source_files_properties(recomp_store_trace.c PROPERTIES
+    INCLUDE_DIRECTORIES "${XBOXRECOMP_SRC_DIR}/../templates/runtime;${XBOXRECOMP_SRC_DIR}/platform")
 
 if(WIN32)
     # platform is an INTERFACE target on Windows: it contributes the src/
     # include path that "platform/xbox_winnt.h" resolves against.
     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
+elseif(XBOXRECOMP_MOBILE)
+    # No toolkit source includes openssl/: iOS and Android, which have no
+    # OpenSSL to link, go without. Dropping the stale link on the other
+    # POSIX hosts is a follow-up (their package lists change with it).
+    target_link_libraries(xbox_kernel PUBLIC platform)
 else()
     # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
     find_package(OpenSSL REQUIRED)

@@ -178,11 +178,24 @@ VOID   ExitThread(DWORD exitCode);
 BOOL   GetExitCodeThread(HANDLE h, LPDWORD exitCode);
 DWORD  ResumeThread(HANDLE h);
 DWORD  SuspendThread(HANDLE h);
+/* A safe point for the shim's suspend: SuspendThread on another thread only
+ * counts (pthreads cannot stop a thread mid-run), so a thread that calls this
+ * while its count is above zero parks here, as SuspendThread on itself does,
+ * until ResumeThread brings the count to zero. Returns 1 when it parked. For
+ * a loop that knows it holds no lock at that point, such as a helper's idle
+ * spin the title suspends from another thread. Not Win32: there the suspend
+ * itself stops the thread. */
+int    w32_suspend_point(void);
 BOOL   TerminateThread(HANDLE h, DWORD exitCode);
 DWORD  GetCurrentThreadId(void);
 HANDLE GetCurrentThread(void);
 HANDLE GetCurrentProcess(void);
 DWORD  GetCurrentProcessId(void);
+BOOL   CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES sa);
+BOOL   RemoveDirectoryA(LPCSTR path);
+DWORD  GetTempPathA(DWORD buflen, LPSTR buf);
+DWORD  GetFileAttributesA(LPCSTR path);
+BOOL   DeleteFileA(LPCSTR path);
 BOOL   SetThreadPriority(HANDLE h, int priority);
 int    GetThreadPriority(HANDLE h);
 /* Linux: pthread_setaffinity_np on the thread; a new thread gets the
@@ -191,6 +204,9 @@ int    GetThreadPriority(HANDLE h);
  * for an invalid mask. GetProcessAffinityMask is the mask the process
  * started with (macOS: every online core). */
 DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask);
+/* Linux and Android: the cores with the highest sysfs cpu_capacity (big
+ * nonzero) or the others; 0 where every core is alike, or elsewhere. */
+DWORD_PTR xbox_host_cpus_by_capacity(int big);
 BOOL   GetProcessAffinityMask(HANDLE process, DWORD_PTR *process_mask,
                               DWORD_PTR *system_mask);
 VOID   SwitchToThread(void);
@@ -264,6 +280,9 @@ unsigned int _clearfp(void);   /* clear pending FPU exception flags */
 #define FILE_SHARE_READ          0x00000001u
 #define FILE_SHARE_WRITE         0x00000002u
 #define FILE_SHARE_DELETE        0x00000004u
+
+#define FILE_LIST_DIRECTORY           0x0001u
+#define FILE_FLAG_BACKUP_SEMANTICS    0x02000000u
 #define CREATE_NEW               1
 #define CREATE_ALWAYS            2
 #define OPEN_EXISTING            3
@@ -273,6 +292,7 @@ unsigned int _clearfp(void);   /* clear pending FPU exception flags */
 #define FILE_ATTRIBUTE_HIDDEN    0x00000002u
 #define FILE_ATTRIBUTE_SYSTEM    0x00000004u
 #define FILE_ATTRIBUTE_DIRECTORY 0x00000010u
+#define INVALID_FILE_ATTRIBUTES       ((DWORD)-1)
 #define FILE_ATTRIBUTE_ARCHIVE   0x00000020u
 #define FILE_ATTRIBUTE_NORMAL    0x00000080u
 #define INVALID_FILE_SIZE        0xFFFFFFFFu
@@ -414,6 +434,7 @@ int   WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR wide, int wideCount,
 #define ERROR_CALL_NOT_IMPLEMENTED    120u
 #define ERROR_INSUFFICIENT_BUFFER     122u
 #define ERROR_ALREADY_EXISTS          183u
+#define ERROR_DIR_NOT_EMPTY           145u
 #define ERROR_MORE_DATA               234u
 #define ERROR_NOT_OWNER               288u
 #define ERROR_MR_MID_NOT_FOUND        317u
@@ -537,6 +558,31 @@ LPVOID MapViewOfFileEx(HANDLE mapping, DWORD access,
                        DWORD offHigh, DWORD offLow, SIZE_T count, LPVOID baseAddr);
 BOOL   UnmapViewOfFile(LPCVOID baseAddr);
 #define CreateFileMapping CreateFileMappingA
+#if defined(__APPLE__)
+/* The iOS sandbox refuses shm_open (EPERM), so there a mapping falls back to a
+ * Mach named memory entry. Forcing that path on macOS lets it be tested on the
+ * Mac; it is off by default and never changes stock macOS behaviour. */
+void w32_filemap_force_mach(int on);
+int  w32_filemap_is_mach(HANDLE mapping);
+#endif
+#if defined(__ANDROID__)
+/* memfd_create may be refused by a vendor's policy, so there a mapping falls
+ * back to ASharedMemory. Forcing it lets the ctest cover that path on any
+ * Android device; off by default. */
+void w32_filemap_force_ashmem(int on);
+#endif
+/* What backs a file mapping, for the layout's log line: "shm_open" or
+ * "Mach memory entry" on Apple, "memfd" or "ASharedMemory" elsewhere;
+ * "none" for a handle that is no mapping. */
+const char *w32_filemap_backing(HANDLE mapping);
+#if !defined(__APPLE__)
+/* MapViewOfFileEx (offset 0, read-write) and VirtualAlloc (reserve and
+ * commit) at an address inside a reservation the caller holds, replacing it
+ * in one step (MAP_FIXED) instead of releasing it first, which another
+ * thread could race. Never on a range the caller does not own. */
+LPVOID w32_map_view_over(HANDLE mapping, SIZE_T count, LPVOID addr);
+LPVOID w32_alloc_over(LPVOID addr, SIZE_T size, DWORD protect);
+#endif
 
 /* ---- Aligned allocation ---------------------------------------------- */
 void *_aligned_malloc(SIZE_T size, SIZE_T alignment);

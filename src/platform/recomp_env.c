@@ -2,6 +2,7 @@
  * recomp_env.c - read the environment once; see recomp_env.h.
  */
 #include "recomp_env.h"
+#include "recomp_fatal.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -92,7 +93,7 @@ static const char *const s_comma_keys[] = {
     "peek", "peek_chain", "px", "px_consts", "dsp_ack", "apu_dsp_ack",
     "poke", "fb_dump_at", "window_shot", "pad_script", "vsh_const_prog",
     "fb_dump_prog", "opts_at", "mod_set_at", "state_hash_skip", "state_dump",
-    "det_dump", "reset_probe",
+    "det_dump", "reset_probe", "stores", "prelaunch_at",
 #ifdef RECOMP_ENV_GAME_COMMA_KEYS
     RECOMP_ENV_GAME_COMMA_KEYS
 #endif
@@ -399,6 +400,9 @@ void recomp_env_init(void)
     if (recomp_env_ready_)
         return;
     if (cas(&s_state, 0, 1) == 0) {
+        /* First, before any thread: every game calls this at the top of
+         * main, so the [FATAL] reporters cover all of the run. */
+        recomp_fatal_install();
         load();
         atexit(recomp_env_flush_notes);
         cas(&s_state, 1, 2);              /* full barrier: values first */

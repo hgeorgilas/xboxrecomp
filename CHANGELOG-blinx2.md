@@ -9,6 +9,338 @@ blinx2-v0.3.2; earlier tags are described by their commits.
 
 ## [Unreleased]
 
+## [blinx2-v0.17.5] - 2026-12-09
+
+### Added
+- Wheels, pedal sets and flight sticks that SDL does not map as a gamepad
+  can drive a player's pad: the menu's "Wheels and joysticks" page binds
+  each axis (turn the wheel or press the pedal), with range, dead zone,
+  invert, pedal and minimum output per axis, saved per device as
+  `[input.joy.<vid_pid>]`. An unbound device is listed but never opened,
+  so stock runs and gamepads are unchanged; `input.joysticks`
+  (`RECOMP_INPUT_JOYSTICKS`) turns it off. This first phase covers the SDL
+  hosts (macOS, Linux and the Deck, Android); Windows comes later.
+- Tilt steering on phones: on Android and iOS the accelerometer and
+  gyroscope can drive one stick axis of player 1, with dead zone, range,
+  smoothing, invert and a re-centre button. It is offered only in games
+  that opt in and is off by default; a real pad always wins, and the touch
+  stick holds the axis while touched. The `[tilt]` keys, a Controls-page
+  group and mod API v15 (`tilt_recentre`, `tilt_gate`) come with it.
+  Desktop builds never start the sensors.
+- Mod API v16: a mod can be hidden. It runs, but has no Mods row, status
+  panel or dump entry and no player switch, for a game's own helper mods.
+  A hidden mod with a descriptor, or from a third-party package, is
+  refused. No existing mod sets it.
+- An ASTC stock-texture cache for GPUs without BC textures (pack format v7,
+  `textures.stock`, `RECOMP_TEXTURES_STOCK`): the game's own textures
+  transcoded at their size, answered after the HD pack misses. On a
+  Mali-G57 phone a stage load spends 16 ms on textures instead of 120 ms.
+  GLES only; D3D11 and Metal ignore ASTC entries. Opt-in.
+- GLES shader warm-up: programs are made on a compile thread from a
+  per-game warm list, so a phone's second visit to a stage has no
+  first-time compile hitches, also after a render-scale change.
+  `RECOMP_GLES_WARM` (on by default on the GLES backend) turns it off.
+
+### Changed
+- GLES on Android: one shared fence for the frame's visibility tests,
+  ranged index draws and a zero-copy present through an AHardwareBuffer,
+  about 5 ms less GPU time a frame on a Mali phone. Desktop and
+  deterministic runs keep their old fence placement.
+- Guest CPU hand-offs wake only the thread that can take the CPU, not
+  every waiter, and on Android the guest threads run on the big cores. Auto
+  Modellista's intro on a phone goes from 16-25 to 53-56 flips/s; the
+  order, quantum and windows are unchanged elsewhere.
+- The touch controls are drawn from cached pieces, so moving the stick
+  no longer costs frames, and the Android APK is a release build by
+  default (a debuggable one on request).
+- `render.scale` has no fixed top: the 1..4 cap is gone, so the scale is
+  the player's choice. Only the GPU's limits lower it (its largest texture
+  side, fitted to the game's largest display mode), with one log line; the
+  menu and a save keep the value asked for. Each step multiplies GPU
+  memory and fill, so a high scale can run out of either first.
+
+### Fixed
+- The recompiler's zero-flag test after two paths join (both set ZF from
+  their result) reads the result, not the register, which a `mov` between
+  the join and the jump could change. BLiNX 1's Dust Keeper now opens
+  from either start spot instead of always the same one; BLiNX 2 has a
+  dozen sites that now behave as on hardware. Games must regenerate.
+- `xchg` with a memory operand is atomic, as x86 locks it, so two host
+  threads can no longer both take a guest try-lock (BLiNX 2's ADX one).
+  Device-register addresses keep the plain load and store.
+- Shifts by `cl` leave the flags alone at a masked count of zero, as on
+  x86.
+- Memory read-modify-write instructions read their operand once, and
+  `div`/`idiv` read the divisor once, which fixes `div eax`.
+- An APK built on Windows finds its bundled defaults: the asset list was
+  written with CRLF, so a Windows-built APK had no launch page, menu or
+  game touch layout.
+
+## [blinx2-v0.17.4] - 2026-12-04
+
+### Added
+- An OpenGL ES 3 backend, the phone's GPU path: BLiNX 1 runs on an
+  Android phone (Mali-G57) at the game's 30 flips/s. It carries GLSL ES
+  twins of the Metal shader emitters, exact occlusion counts, a
+  program-binary cache across launches, render scale, Hor+, `render.snap_2d`
+  and `render.aniso`, and rebuilds after a lost context. On Android it is
+  built and is the default backend; a device without ES 3 draws on the CPU
+  with one log line. Texture packs do not apply on it yet.
+- The launch page: the in-game menu opens on a new Start section before
+  the game starts, with the common settings, and Start game saves and
+  boots. `prelaunch.show` (`RECOMP_PRELAUNCH`) defaults on for Android, iOS
+  and iPadOS and off on every desktop, so stock desktop runs are
+  unchanged. The page turns itself off after the first launch, and
+  turned back on it shows at every launch.
+- Mod API v14: a mod's origin (the game's own or a player's package), with
+  a player's package off until `mods.<id> = true`, and `xboxrecomp_mods()`
+  in CMake, which compiles the CLI's list of mod packages into a game with
+  no per-game CMake and wires each package's settings into `recomp_env`.
+  With no packages the toolkit behaves as at API 13.
+- Texture packs match a mipped texture by the hash of its level 0 after an
+  exact miss, so a pack built from the game's files finds the textures a
+  game re-encodes or rebuilds the small levels of, with no dump. An exact
+  entry still wins. `RECOMP_DEBUG=tex_pack_exact` turns the fallback off;
+  level-0 hits are counted on the Pack page, and dump sidecars gain
+  `top_hash`. The pack format is unchanged.
+
+### Changed
+- The Android APK builds on a Windows or Linux host as on the Mac: the
+  APK steps run d8 and apksigner through the JDK instead of the
+  build-tools' shell wrappers.
+- Merged draw batches stay merged across plain state writes that return
+  to the same state, on every backend.
+
+### Fixed
+- The recompiler's `rep stosb` checks its range: a fill reaching the
+  hardware windows (the APU's MMIO) is a run of MMIO stores instead of a
+  fatal, and a fill that wraps the 32-bit address no longer runs off the
+  host mapping. `rep stosd` and `rep stosw` take the same bounded fill and
+  stop reloading their registers for every element.
+
+## [blinx2-v0.17.3] - 2026-12-04
+
+### Added
+- Mod API v13: `host_image` and `file_read` hooks, so a mod can supply its
+  own image for a guest texture and filter a file's bytes as the game
+  reads them. Both follow the mod's on/off state, so stock is untouched
+  with the mod off, and the read filter runs before the guest sees the
+  read complete. The new members are appended, so v11 and v12 mods keep
+  their layout. Auto Modellista's JP handling mod uses them for its title
+  branding.
+- Run-time text at the render scale: a generic host-image hook answers a
+  guest texture upload with a high-res image ahead of the texture pack,
+  on Metal and D3D11 alike, and its first provider redraws the glyph
+  pages a game writes as it runs (Auto Modellista's text) from a glyph
+  file built by `xbr enhance glyphs`, keeping each text style's palette
+  and falling back to an integer xBR scaler for cells the file lacks.
+  Opt-in through `textures.glyphs` (`RECOMP_TEXTURES_GLYPHS`); unset is
+  stock.
+- Android: the runtime builds and runs as an arm64 APK on the CPU
+  renderer (Android 11+), with touch controls, guest RAM on memfd or
+  ASharedMemory, one mobile platform layer shared with iOS, and an APK
+  built without Gradle. Builds are for owners to make themselves.
+- A GPU backend this build lacks (D3D11 on a Mac without DXVK-native, for
+  instance) falls back to the CPU rasteriser with one log line instead of
+  failing.
+
+### Changed
+- The recompiler's `recomp_funcs.h` declares a wrapped function's wrapper
+  under the function's own name, so adding or removing a mod hook slot
+  recompiles only that function's chunk rather than the whole game. The
+  chunk and stub log lines say whether each file was written or
+  unchanged.
+
+### Fixed
+- Every overlay layer (the menu, toasts, stats) sits inside the window's
+  safe area, so an iPhone's Dynamic Island no longer covers the menu in
+  landscape. Hosts that report no inset are unchanged.
+- On Linux the 4 GB window's fixed mappings are made over the held span
+  in one step, closing a race that could lose RAM mirrors.
+
+## [blinx2-v0.17.2] - 2026-12-03
+
+### Added
+- The in-game menu's rework: an icon rail and a help pane, sizes from one
+  unit grid and a table of type roles, a pad-first focus model (the rail
+  previews a section, LT/RT page, Home/End, the right stick scrolls the
+  help, Start closes), a modal reset dialog on the Files page, a refreshed
+  stock theme with an Atkinson Hyperlegible Bold display face (OFL, beside
+  the Regular face), and an opt-in game colour theme with a contrast
+  solver behind the new Render "Menu colours" row. Stock stays the
+  default.
+- On-screen touch controls: a full Xbox pad drawn by the overlay on
+  Metal and D3D11 alike, read as player 1 only while no real pad answers.
+  The `[touch]` keys are `auto` by default, which is on for iOS and
+  Android only, so other hosts are unchanged.
+- iPadOS and iPhone builds: the toolkit builds for iOS with a
+  title-agnostic entry, an app bundle (`cmake/ios_app.cmake`) with the
+  game's XBE icon, pause in the background, a controller notice and a
+  first-run screen. Darwin now holds the whole 4 GB guest window, with
+  Mach memory-entry mappings where `shm_open` is refused. Builds are for
+  owners to make and sign themselves.
+- `textures.edits` (`RECOMP_TEXTURES_EDITS`): a small pack of changed
+  entries layered over the base texture pack at load, so customising the
+  HD pack no longer means repacking all of it.
+- Mod API v12: a hook gets the registers its function was entered with
+  (`in_eax`, `in_ebx`, `in_esi`, `in_edi`, `in_ebp`), read-only across the
+  chain; the struct grows at its end, so v11 mods keep their layout.
+- `XBOX_SET_FOLLOWS_ASPECT`: a mod's enable can follow `display.aspect`,
+  on when wider than 4:3 and off at 4:3.
+- HUD anchor `[[projection]]` and `[[split]]` rows: a screen-space 3D
+  model moves with its camera's projection, and a static mesh widens as
+  a nine-slice, so Auto Modellista's gauge cluster and menu frame sit at
+  the screen edges under Hor+.
+
+### Changed
+- The live pad file (scripted runs only) is read once per frame instead
+  of every 50 ms, so scripted inputs land on the frame they name.
+
+### Fixed
+- A vertex program drawn with lighting, specular and separate specular
+  all on gets the fixed-function lit colours in oD0/oD1, as on hardware,
+  on both GPU backends.
+- Wrapped help text in the menu steps by the normal line height.
+- `xbox_MemoryLayoutShutdown` closes the contiguous RAM mapping on POSIX
+  too; each init and shutdown cycle leaked a 64 MB mapping and its
+  descriptor.
+- The overlay font embed reruns when the font list changes, so an
+  existing Xcode tree picks up a new face.
+
+## [blinx2-v0.17.1] - 2026-12-02
+
+### Changed
+- The new-game template builds with the enhancements layer on and calls
+  `xbox_mod_frame` each frame, as the existing games do, so mods that
+  need a frame tick run in newly scaffolded games too.
+
+### Fixed
+- Shadow volumes that count into destination alpha draw as 3D under Hor+,
+  so BLiNX 1's Round 4 (Forgotten City) shadows no longer break into
+  panes at wide aspects.
+- Function discovery finds the starts the games' seed lists carried
+  (EH unwind funclets, field-store dispatch, `call; int3` ends, tail
+  jumps, ends past trailing tables), and no longer starts functions on
+  switch tables or alignment padding.
+- The recompiler removes a stale `recomp_stubs_unresolved.c` when nothing
+  is left unresolved. Projects glob `gen/*.c`, so the old stub kept
+  compiling and the link failed on a duplicate symbol once discovery
+  found the function it stood in for.
+
+## [blinx2-v0.17.0] - 2026-12-01
+
+### Added
+- Upstream xboxrecomp v0.18.0, merged. Where both sides fixed the same
+  problem the fork's fix stays; upstream's x86-64 MMIO forms, its `+inf`
+  w rule and its new defaults (heap split, 64 KB VA alignment) come in.
+- Breakdown and Shadow the Hedgehog run on the toolkit: D3D
+  InsertCallback delivery, a paced template vblank, CRYCB_TO_RGB colour
+  conversion for YUV movies, depth textures with a shadow compare, and
+  packed INLINE_ARRAY vertices (Breakdown's captions and HUD).
+- Mod API v11: `input_watch` lets a mod react to a port-0 button without
+  taking it from the game, and `placement_delta` with `file_watch` edits
+  a stage's placements live.
+- `RECOMP_NT_VA_ALIGN` sets the alignment of addresses the kernel picks
+  in NtAllocateVirtualMemory (default 65536, as upstream).
+- Developer tools: `RECOMP_TRACE=skip` names every draw a GPU backend
+  skips, `RECOMP_DEBUG=opts_at=<flip>:ao=0|1` toggles AO for scripted
+  captures, and `prof_buckets.py --top N` lists the hottest guest
+  functions with their x87/MMX/SSE mix.
+
+### Changed
+- Under Hor+, full-screen post passes cover the whole wide frame: window
+  copies keep the pads, and passes into small unpadded targets squeeze
+  the wide frame in (Breakdown's blur and glow).
+- Draw merging keeps fixed-function batches under Hor+ and `snap_2d`.
+- Frame dumps on D3D11 drop the target's alpha, as Metal's do.
+- An opt-in DPC wake of the timer thread without the guest gate; OHCI
+  names a dead endpoint and times control transfers.
+
+### Fixed
+- JSRF's Dogenzaka load no longer stalls on "Now Loading" when the game
+  sets a smaller `RECOMP_NT_VA_ALIGN`: its many page-sized allocations
+  fit the heap again.
+- Quantum Redshift's lens flares stop flickering: a late visibility test
+  settles to its slot's last count.
+- The thunk lookbehind stops at the previous import run's terminator, so
+  BLiNX 1 no longer has two code words overwritten.
+- `MUL`/`MAD` in vertex programs give 0 for x * 0 even when x is inf.
+- Perspective and untextured full-frame clear quads reach the frame's
+  edges under Hor+ (Shadow's white side bars and edge line).
+- Render-target reads span the texture's size, so a stretched glow no
+  longer leaves a dark line at the right edge.
+- Translucent frame-copy layers no longer count as depth events for
+  scene AO, which drew dark rings in Breakdown.
+
+## [blinx2-v0.16.0] - 2026-11-27
+
+### Added
+- A native Linux build: the D3D11 backend builds against dxvk-native
+  with an SDL3 window, and librashader's D3D11 runtime loads there too,
+  so present shaders work on Linux without Proton.
+- `present.vsync`: a vsync setting on the menu for every game.
+- `audio.volume`: a master volume and an Audio page on the menu.
+- Back+L3 and F3 are among the default menu and stats bindings.
+- On a Steam Deck the menu warns when a game was started outside Steam.
+- The texture pack picker chooses packs by name, and the Pack page shows
+  the pack's art and info.
+- Pad recording from the overlay: a Recordings page, F1/F2/F5, a
+  playback strip, and import, export, rename, delete and Info for each
+  recording. Pad chains, setups and `!` actions, a bug-report bundle and
+  save re-signing build on it.
+- Opt-in scene ambient occlusion before the HUD (`render.ao`, Metal and
+  D3D11; off by default).
+- SMAA and CAS present shader presets, off by default.
+- Texture packs: recolour entries for palettised textures, opt-in
+  hex-tile sampling for entries marked `detile`, and a v6 mip blend mark
+  for minified 2D chains.
+- Developer tools: `RECOMP_TRACE=d3d11_prof` GPU timestamps,
+  `RECOMP_DEBUG=host_cpus`, a sampler bucketing tool
+  (`tools/prof/prof_buckets.py`), `host_prof`'s `prof_dur`, a per-batch
+  cost trace, `RECOMP_TRACE=suspend` and `apu_stream`, PNG frame and
+  texture dumps deflated on writer threads, and a store-tracing
+  generator option (`recomp --trace-stores`).
+- A `[FATAL]` crash line from the env layer on every host.
+
+### Changed
+- The run-ahead walker is on by default (depth 64): BLiNX 1 stage 1-3 on
+  the Steam Deck goes from 27.6-29.5 to 30 fps at stock, and from 20.8 to
+  25.9 enhanced. Deterministic mode keeps the lockstep; `run_ahead=0`
+  restores it.
+- The occlusion settle waits on the GPU instead of spinning, and the
+  checkpoint and semaphore defers while a report is pending are on by
+  default.
+- Faster pushbuffer execution: merge chains stay open across face flips,
+  program and constant uploads decode as one run, indices go through the
+  vertex ring, the D3D11 index buffer is bound once, and the walker's
+  per-word decode is lighter.
+- The overlay menu draws at the display's native pixels, on the SDL
+  D3D11 host as well, and keeps the window's shape under gamescope.
+- Under Windows and Wine, stdio is buffered and flushed once a flip.
+- The build restages present shaders only when they changed.
+- NOTICE lists the LGPL components, stb_image_write, the overlay asset
+  terms and the patched x86-64 Linux librashader.
+
+### Fixed
+- Quantum Redshift's in-race music no longer hiccups: a dry persist
+  stream plays the first sound list the title re-arms.
+- The recompiler assigns flags at joins it cannot follow instead of
+  reading unset flags.
+- TEXFILTER's signed channels (bits 28-31) on D3D11 and Metal.
+- BLiNX 1's lens flares no longer draw through walls on D3D11 (AO passes
+  stay out of an open visibility test).
+- Scene AO no longer flickers, including on content drawn after a pass
+  at unchanged depth (BLiNX 2's 1-1 pool water).
+- A thread another thread suspended now parks at a suspend point, which
+  cuts JSRF's CPU pressure on native Linux from 48% to 1.3%.
+- The 1 ms host timer period is taken at kernel init for every vblank
+  mode, so unpaced titles no longer underrun XAudio2.
+- A pad binding held through boot no longer fires on the first poll.
+- The menu never loads librashader on the pad thread (JSRF's pad on the
+  Steam Deck).
+- A pad session closes before it is removed on a signal.
+- `render.snap_2d` leaves texture-pack stages as they are with it off.
+
 ## [blinx2-v0.15.0] - 2026-11-07
 
 ### Added

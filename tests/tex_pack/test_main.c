@@ -4,7 +4,9 @@
  *   write     a pack of two entries (a 2x2 single level, a 4x2 with two
  *             levels) written by this test, loaded: count, scale, both
  *             found, a miss, an entry of another aspect than the guest
- *             texture's not taken, texels read back, hits counted
+ *             texture's not taken, texels read back, hits counted;
+ *             nv2a_tex_pack_is_file takes the file, not a folder named
+ *             *.pack nor a missing name; a UTF-8 file name loads
  *   refuse    bad magic, bad version, index past the end, an entry past
  *             the end, an unsorted index, a truncated file, more levels
  *             than the size allows, non-zero reserved header bytes or entry
@@ -24,6 +26,32 @@
  *             in the CLI encodes decoding through d3d8_dxt_decode_texel; the
  *             word at +28 not refused; bit 6 and both block flags refused; v1
  *             and v2 still read
+ *   v4        bit 6 (XRTP_FLAG_DETILE_HEX) read and counted on a world
+ *             entry, refused on any other kind; v3 still reads; bit 7
+ *             refused, alone or with bit 6, and version 7
+ *   v5        bit 7 (XRTP_FLAG_RECOLOUR) read and counted; find never takes
+ *             a recolour entry and find_recolour only one, each under the
+ *             switches and the aspect rule; the recolour test vector of
+ *             texture-pack.md, through the pack under two palettes; release
+ *             keeps a recolour payload; a block format on one refused;
+ *             with bit 6 on a world entry it loads and keeps both; the
+ *             two-lane blend equals (c0 * (255 - w) + c1 * w + 127) / 255
+ *             for every c0, c1, w on every channel
+ *   v6        bit 8 (XRTP_FLAG_MIP_BLEND) read, kept on the entry and
+ *             counted, cleared by unload; refused under v5; v5 still reads
+ *   volatile  a plane taking more than BURST new palettes within WINDOW
+ *             flips is volatile (find_recolour NULL, the generation bumped,
+ *             a known palette refused too, the miss tagged), and recolours
+ *             again from the flip that ends QUIET flips without a new one,
+ *             which bumps the generation; one new palette every 3 flips never
+ *             is, nor a burst of re-uploads right after a bump; a recolour
+ *             entry switched off by its kind is a "kind off" miss
+ *   volatile cycles  an 8-step and a 16-step palette cycle (palettes it has
+ *             seen) turn volatile and stay so while they play; a recurring
+ *             fade's return waits 2x longer each time, up to QUIET_MAX;
+ *             editor picks every 10 flips stay recoloured
+ *   recolour buffer  counts in the resident bytes; a buffer past
+ *             NV2A_TEX_PACK_RECOLOUR_KEEP is freed at the release
  *   release   frees the payload, a later read brings back the same bytes;
  *             under set_keep it does nothing
  *   bc3       a BC3 entry's payload is its block count x 16, bounds-checked
@@ -42,6 +70,14 @@
  *             be opened, or was rewritten since the load (another size, or
  *             the same size with another mtime), is not read and keeps the
  *             held entries
+ *   edits     an edit pack over the base (nv2a_tex_pack_set_edits): one
+ *             merged index, the edit entry winning on a shared hash (its
+ *             texels read from the edit file, the base's from the base) and
+ *             adding the hashes the base lacks; an edit of another aspect
+ *             replaces the base entry whole; the counts cover the merge;
+ *             each file's own stale check; a bad or missing edit pack
+ *             refused alone (the base loads, the reason kept); no base, no
+ *             edits; none set is the plain load; the path kept across loads
  *
  * The cases before v2 build version 1 packs, which the reader still takes.
  */
@@ -51,11 +87,16 @@
 #include <string.h>
 #include <sys/stat.h>
 #ifdef _WIN32
+#include <direct.h>
 #include <sys/utime.h>
 #define utime _utime
 #define utimbuf _utimbuf
+#define MKDIR(p) _mkdir(p)
+#define rmdir _rmdir
 #else
+#include <unistd.h>
 #include <utime.h>
+#define MKDIR(p) mkdir(p, 0755)
 #endif
 
 #include "nv2a_backend_common.h"
@@ -154,6 +195,33 @@ static void test_write(void)
     CHECK(nv2a_tex_pack_hits() == 2, "hits %llu", (unsigned long long)nv2a_tex_pack_hits());
     nv2a_tex_pack_unload();
     CHECK(nv2a_tex_pack_count() == 0, "unload");
+
+    /* The menu lists only a regular file: a folder named *.pack, or a
+     * name with nothing there, is not one. */
+    CHECK(nv2a_tex_pack_is_file("good.pack"), "good.pack not a file");
+    MKDIR("dir.pack");
+    CHECK(!nv2a_tex_pack_is_file("dir.pack"), "a folder taken for a pack");
+    CHECK(!nv2a_tex_pack_is_file("absent.pack"), "a missing file taken for a pack");
+    rmdir("dir.pack");
+
+    /* A UTF-8 name (a Windows user folder with an accent): opened wide. */
+    {
+        static const char utf8[] = "caf\xC3\xA9.pack";
+#ifdef _WIN32
+        FILE *f = _wfopen(L"caf\u00E9.pack", L"wb");
+        if (f) { fwrite(buf, 1, n, f); fclose(f); }
+#else
+        write_file(utf8, buf, n);
+#endif
+        CHECK(nv2a_tex_pack_is_file(utf8), "UTF-8 name not found");
+        rc = nv2a_tex_pack_load(utf8, err, sizeof err);
+        CHECK(rc == 2, "UTF-8 name: %d (%s)", rc, err);
+        nv2a_tex_pack_unload();
+        remove(utf8);
+#ifdef _WIN32
+        _wremove(L"caf\u00E9.pack");
+#endif
+    }
 }
 
 static void refuse(const char *path, const uint8_t *buf, size_t n, const char *want)
@@ -177,7 +245,7 @@ static void test_refuse(void)
     buf[0] = 'Y';
     refuse("magic.pack", buf, n, "magic");
 
-    n = build_pack(buf, HASH_A, HASH_B, 7);
+    n = build_pack(buf, HASH_A, HASH_B, 8);
     refuse("version.pack", buf, n, "version");
 
     n = build_pack(buf, HASH_A, HASH_B, 1);
@@ -559,6 +627,422 @@ static void test_v3(void)
     nv2a_tex_pack_unload();
 }
 
+/* v4: v3's build with the detile mark. */
+static void test_v4(void)
+{
+    uint8_t buf[512];
+    char err[128] = "";
+    struct nv2a_tex_pack_entry *e;
+    size_t n;
+
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_BC1 | XRTP_FLAG_DETILE_HEX, 8, 4);
+    wr32(buf + 4, 4);
+    write_file("v4.pack", buf, n);
+    CHECK(nv2a_tex_pack_load("v4.pack", err, sizeof err) == 1, "v4 load: '%s'", err);
+    CHECK(nv2a_tex_pack_version() == 4, "v4 version %u", nv2a_tex_pack_version());
+    CHECK(nv2a_tex_pack_detile_count() == 1 && nv2a_tex_pack_bc1_count() == 1
+          && nv2a_tex_pack_kind_count(XRTP_KIND_WORLD) == 1, "v4 counts");
+    e = nv2a_tex_pack_find(HASH_C, 4, 2);
+    CHECK(e && (e->flags & XRTP_FLAG_DETILE_HEX) && e->kind == XRTP_KIND_WORLD
+          && e->bc == XRTP_BC_1, "v4 entry");
+    nv2a_tex_pack_unload();
+    CHECK(nv2a_tex_pack_detile_count() == 0, "detile count after unload");
+    /* Unmarked v4 and v3 files: no mark. */
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_BC1, 8, 4);
+    write_file("v3_plain.pack", buf, n);
+    CHECK(nv2a_tex_pack_load("v3_plain.pack", err, sizeof err) == 1
+          && nv2a_tex_pack_detile_count() == 0, "v3 under v4: '%s'", err);
+    nv2a_tex_pack_unload();
+    /* The mark on art (a HUD piece, text) is refused, and on v3 it is an
+     * unknown bit. */
+    n = build_v3(buf, XRTP_KIND_ART | XRTP_FLAG_DETILE_HEX, 8, 4);
+    wr32(buf + 4, 4);
+    refuse("v4_art.pack", buf, n, "non-world");
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_DETILE_HEX | 0x80u, 8, 4);
+    wr32(buf + 4, 4);
+    refuse("v4_bit7.pack", buf, n, "unknown flags");
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_RECOLOUR, 8, 4);
+    wr32(buf + 4, 4);
+    refuse("v4_recolour.pack", buf, n, "unknown flags");
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_DETILE_HEX, 8, 4);
+    wr32(buf + 4, 8);
+    refuse("v8.pack", buf, n, "version");
+}
+
+/* texture-pack.md's vector: bytes i0, i1, w, 0 under FF000000, FFFFFFFF,
+ * 80FF0000. */
+static const uint32_t RC_PAL[3] = { 0xFF000000u, 0xFFFFFFFFu, 0x80FF0000u };
+static const uint32_t RC_IDX[6] = { 0x00000100u, 0x00FF0100u, 0x00800100u,
+                                    0x00400202u, 0x00000300u, 0x00000003u };
+static const uint32_t RC_OUT[6] = { 0xFF000000u, 0xFFFFFFFFu, 0xFF808080u,
+                                    0x80FF0000u, 0xFF000000u, 0xFFFF00FFu };
+
+static void test_v5(void)
+{
+    uint8_t buf[512];
+    char err[128] = "";
+    uint32_t out[TEXELS_B], pal2[3];
+    const uint32_t *px;
+    struct nv2a_tex_pack_entry *e;
+    size_t n, pay_b, held;
+    unsigned i;
+
+    nv2a_tex_pack_recolour_texels(RC_IDX, 6, RC_PAL, 3, out);
+    for (i = 0; i < 6; i++)
+        CHECK(out[i] == RC_OUT[i], "vector %u: %08X, want %08X", i, out[i], RC_OUT[i]);
+    nv2a_tex_pack_recolour_texels(RC_IDX, 1, NULL, 3, out);
+    CHECK(out[0] == 0xFFFF00FFu, "no palette: %08X", out[0]);
+
+    /* A: a 2x2 exact world entry; B: a 4x2 two-level recolour entry. */
+    n = build_pack(buf, HASH_A, HASH_B, 5);
+    pay_b = n - TEXELS_B * 4;
+    wr32(buf + NV2A_TEX_PACK_HDR + 20, XRTP_KIND_WORLD);
+    wr32(buf + NV2A_TEX_PACK_HDR + 52, XRTP_KIND_WORLD | XRTP_FLAG_RECOLOUR);
+    for (i = 0; i < TEXELS_B; i++)
+        wr32(buf + pay_b + i * 4, i < 6 ? RC_IDX[i] : 0x00000001u);
+    write_file("v5.pack", buf, n);
+    CHECK(nv2a_tex_pack_load("v5.pack", err, sizeof err) == 2, "v5 load: '%s'", err);
+    CHECK(nv2a_tex_pack_version() == 5 && nv2a_tex_pack_recolour_count() == 1, "v5 counts");
+    CHECK(nv2a_tex_pack_find(HASH_A, 2, 2) != NULL, "exact entry");
+    CHECK(nv2a_tex_pack_find(HASH_B, 4, 2) == NULL, "find took a recolour entry");
+    CHECK(nv2a_tex_pack_find_recolour(HASH_A, 1, 2, 2) == NULL, "find_recolour took an exact entry");
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 1, 4, 4) == NULL, "recolour of another aspect");
+    e = nv2a_tex_pack_find_recolour(HASH_B, 1, 2, 1);
+    CHECK(e && e->width == 4 && e->levels == 2 && e->bytes == TEXELS_B * 4u, "recolour entry");
+    px = nv2a_tex_pack_recolour(e, RC_PAL, 3);
+    CHECK(px != NULL, "recolour read");
+    if (px) {
+        for (i = 0; i < 6; i++)
+            CHECK(px[i] == RC_OUT[i], "pack vector %u: %08X", i, px[i]);
+        CHECK(px[6] == RC_PAL[1] && px[9] == RC_PAL[1], "second level");
+    }
+    held = nv2a_tex_pack_resident_bytes();
+    nv2a_tex_pack_release(e);
+    CHECK(e->data != NULL && nv2a_tex_pack_resident_bytes() == held, "recolour payload released");
+    /* Another palette, the same entry. */
+    pal2[0] = 0xFF102030u;
+    pal2[1] = 0xFF405060u;
+    pal2[2] = 0x00000000u;
+    px = nv2a_tex_pack_recolour(e, pal2, 3);
+    CHECK(px && px[0] == pal2[0] && px[1] == pal2[1] && px[3] == pal2[2]
+          && px[5] == 0xFFFF00FFu, "second palette");
+    CHECK(nv2a_tex_pack_recolour(nv2a_tex_pack_find(HASH_A, 2, 2), pal2, 3) == NULL,
+          "recolour of an exact entry");
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, 0);
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 1, 4, 2) == NULL, "world off");
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, 1);
+    nv2a_tex_pack_unload();
+    CHECK(nv2a_tex_pack_recolour_count() == 0, "recolour count after unload");
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 1, 4, 2) == NULL, "after unload");
+
+    /* A block format would blend indices. */
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_BC1 | XRTP_FLAG_RECOLOUR, 8, 4);
+    wr32(buf + 4, 5);
+    refuse("v5_bc1.pack", buf, n, "block format");
+    /* Hex tiling samples the recoloured texels: both marks stand. */
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_RECOLOUR | XRTP_FLAG_DETILE_HEX, 8, 4);
+    wr32(buf + 4, 5);
+    /* Index texels, not blocks: 4 bytes each. */
+    memset(buf + n, 0, 8u * 4u * 4u - (n - NV2A_TEX_PACK_HDR - NV2A_TEX_PACK_ENTRY));
+    n = NV2A_TEX_PACK_HDR + NV2A_TEX_PACK_ENTRY + 8u * 4u * 4u;
+    write_file("v5_detile.pack", buf, n);
+    CHECK(nv2a_tex_pack_load("v5_detile.pack", err, sizeof err) == 1
+          && nv2a_tex_pack_recolour_count() == 1 && nv2a_tex_pack_detile_count() == 1,
+          "v5 recolour + detile: '%s'", err);
+    e = nv2a_tex_pack_find_recolour(HASH_C, 1, 4, 2);
+    CHECK(e && (e->flags & XRTP_FLAG_DETILE_HEX) && e->bc == XRTP_BC_NONE
+          && e->bytes == 8u * 4u * 4u, "v5 recolour + detile entry");
+    nv2a_tex_pack_unload();
+    /* v4 and older files still read as before, with no recolour entry. */
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_BC1 | XRTP_FLAG_DETILE_HEX, 8, 4);
+    wr32(buf + 4, 4);
+    write_file("v4_under_v5.pack", buf, n);
+    CHECK(nv2a_tex_pack_load("v4_under_v5.pack", err, sizeof err) == 1
+          && nv2a_tex_pack_recolour_count() == 0, "v4 under v5: '%s'", err);
+    nv2a_tex_pack_unload();
+}
+
+static void test_v6(void)
+{
+    uint8_t buf[512];
+    char err[256];
+    struct nv2a_tex_pack_entry *e;
+    size_t n;
+
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_BC1 | XRTP_FLAG_MIP_BLEND, 8, 4);
+    wr32(buf + 4, 6);
+    write_file("v6_blend.pack", buf, n);
+    CHECK(nv2a_tex_pack_load("v6_blend.pack", err, sizeof err) == 1
+          && nv2a_tex_pack_blend_count() == 1, "v6 blend: '%s'", err);
+    e = nv2a_tex_pack_find(HASH_C, 4, 2);
+    CHECK(e && (e->flags & XRTP_FLAG_MIP_BLEND) && e->bc == XRTP_BC_1, "v6 blend entry");
+    nv2a_tex_pack_unload();
+    CHECK(nv2a_tex_pack_blend_count() == 0, "blend count after unload");
+
+    /* A v5 reader knows no bit 8: an older pack carrying it is corrupt. */
+    wr32(buf + 4, 5);
+    refuse("v5_blend.pack", buf, n, "unknown flags");
+    n = build_v3(buf, XRTP_KIND_WORLD | XRTP_FLAG_BC1, 8, 4);
+    wr32(buf + 4, 5);
+    write_file("v5_under_v6.pack", buf, n);
+    CHECK(nv2a_tex_pack_load("v5_under_v6.pack", err, sizeof err) == 1
+          && nv2a_tex_pack_blend_count() == 0, "v5 under v6: '%s'", err);
+    nv2a_tex_pack_unload();
+}
+
+/* Every (c0, c1, w) on all four channels at once: pal[k] puts k, 255 - k,
+ * k ^ 0x5A and k * 7 in the four bytes, so each lane sees another pair. */
+static void test_blend_exhaustive(void)
+{
+    static uint32_t pal[256], idx[65536], out[65536];
+    unsigned w, i0, i1, s, bad = 0;
+    for (i0 = 0; i0 < 256; i0++)
+        pal[i0] = i0 | ((255u - i0) << 8) | ((i0 ^ 0x5Au) << 16) | (((i0 * 7u) & 255u) << 24);
+    for (w = 0; w < 256; w++) {
+        for (i0 = 0; i0 < 256; i0++)
+            for (i1 = 0; i1 < 256; i1++)
+                idx[i0 * 256 + i1] = i0 | (i1 << 8) | (w << 16);
+        nv2a_tex_pack_recolour_texels(idx, 65536, pal, 256, out);
+        for (i0 = 0; i0 < 256; i0++)
+            for (i1 = 0; i1 < 256; i1++)
+                for (s = 0; s < 32; s += 8) {
+                    uint32_t a = (pal[i0] >> s) & 255u, b = (pal[i1] >> s) & 255u;
+                    uint32_t want = (a * (255u - w) + b * w + 127u) / 255u;
+                    if (((out[i0 * 256 + i1] >> s) & 255u) != want && bad++ < 4)
+                        CHECK(0, "blend %02X %02X w %u lane %u: %08X", a, b, w, s,
+                              out[i0 * 256 + i1]);
+                }
+    }
+    CHECK(bad == 0, "blend: %u texels off", bad);
+}
+
+/* v5 pack of HASH_B as a 4x2 recolour entry (two levels), for the volatile
+ * cases. */
+static void load_recolour_b(const char *path)
+{
+    uint8_t buf[512];
+    char err[128] = "";
+    size_t n = build_pack(buf, HASH_A, HASH_B, 5);
+    wr32(buf + NV2A_TEX_PACK_HDR + 20, XRTP_KIND_WORLD);
+    wr32(buf + NV2A_TEX_PACK_HDR + 52, XRTP_KIND_WORLD | XRTP_FLAG_RECOLOUR);
+    write_file(path, buf, n);
+    CHECK(nv2a_tex_pack_load(path, err, sizeof err) == 2, "%s: '%s'", path, err);
+}
+
+static void flips(unsigned n)
+{
+    while (n--)
+        nv2a_tex_pack_flip();
+}
+
+static unsigned miss_why_of(uint64_t hash, uint32_t *kind)
+{
+    struct nv2a_tex_pack_miss m[NV2A_TEX_PACK_MISSES];
+    unsigned n = nv2a_tex_pack_misses(m, NV2A_TEX_PACK_MISSES), i;
+    for (i = 0; i < n; i++)
+        if (m[i].hash == hash) {
+            *kind = m[i].kind;
+            return m[i].why;
+        }
+    return 99;
+}
+
+static void test_volatile(void)
+{
+    uint64_t p;
+    uint32_t gen, kind = 0;
+
+    load_recolour_b("volatile.pack");
+    flips(3);   /* past the load's bump */
+    /* A burst: BURST new palettes go up recoloured, the next does not, and
+     * the generation is bumped so their copies go up again. */
+    for (p = 1; p <= NV2A_TEX_PACK_RECOLOUR_BURST; p++) {
+        flips(1);
+        CHECK(nv2a_tex_pack_find_recolour(HASH_B, p, 4, 2) != NULL, "burst palette %llu",
+              (unsigned long long)p);
+    }
+    gen = nv2a_tex_pack_gen();
+    flips(1);
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 100, 4, 2) == NULL, "volatile still recoloured");
+    CHECK(nv2a_tex_pack_volatile_count() == 1 && nv2a_tex_pack_gen() != gen,
+          "volatile count %u", nv2a_tex_pack_volatile_count());
+    /* Re-uploads of a palette it went up with: from the guest now. */
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 3, 4, 2) == NULL, "known palette while volatile");
+    nv2a_tex_pack_miss(HASH_B ^ 3u * 31u, 2, 1, 0x0B, 1);
+    CHECK(miss_why_of(HASH_B ^ 3u * 31u, &kind) == NV2A_TEX_PACK_MISS_VOLATILE
+          && kind == XRTP_KIND_WORLD, "volatile miss tag");
+    /* Still changing: the quiet time restarts. */
+    flips(NV2A_TEX_PACK_RECOLOUR_QUIET - 1);
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 101, 4, 2) == NULL, "quiet too early");
+    flips(NV2A_TEX_PACK_RECOLOUR_QUIET - 1);
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 102, 4, 2) == NULL, "quiet restarted");
+    gen = nv2a_tex_pack_gen();
+    flips(NV2A_TEX_PACK_RECOLOUR_QUIET - 1);
+    CHECK(nv2a_tex_pack_volatile_count() == 1 && nv2a_tex_pack_gen() == gen, "back too early");
+    /* The flip ends it, with no upload, and bumps the generation so the
+     * guest copies go up recoloured again. */
+    flips(1);
+    CHECK(nv2a_tex_pack_volatile_count() == 0 && nv2a_tex_pack_gen() != gen,
+          "quiet: volatile %u", nv2a_tex_pack_volatile_count());
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 3, 4, 2) != NULL, "quiet: recolours again");
+    /* Not volatile at once again: it counts afresh. */
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 103, 4, 2) != NULL, "quiet: new palette");
+    nv2a_tex_pack_unload();
+    CHECK(nv2a_tex_pack_volatile_count() == 0, "volatile count after unload");
+
+    /* A player picking colours: one new palette every 3 flips, 40 of them. */
+    load_recolour_b("volatile.pack");
+    flips(3);
+    for (p = 1; p <= 40; p++) {
+        flips(3);
+        CHECK(nv2a_tex_pack_find_recolour(HASH_B, p, 4, 2) != NULL, "slow palette %llu",
+              (unsigned long long)p);
+    }
+    /* A bump re-uploads every cached copy at once, a palette change at each
+     * one: not an animation. */
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_ART, 0);
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_ART, 1);
+    flips(1);
+    for (p = 1; p <= 40; p++)
+        CHECK(nv2a_tex_pack_find_recolour(HASH_B, p, 4, 2) != NULL, "re-upload %llu",
+              (unsigned long long)p);
+    CHECK(nv2a_tex_pack_volatile_count() == 0, "slow palettes turned volatile");
+    /* Switched off by its kind: the miss says so, not "absent". */
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, 0);
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 7, 4, 2) == NULL, "world off");
+    nv2a_tex_pack_miss(HASH_B ^ 7u * 31u, 2, 1, 0x0B, 1);
+    CHECK(miss_why_of(HASH_B ^ 7u * 31u, &kind) == NV2A_TEX_PACK_MISS_KIND_OFF
+          && kind == XRTP_KIND_WORLD, "kind off miss tag");
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, 1);
+    nv2a_tex_pack_set_enabled(0);
+    CHECK(nv2a_tex_pack_find_recolour(HASH_B, 8, 4, 2) == NULL, "pack off");
+    nv2a_tex_pack_miss(HASH_B ^ 8u * 31u, 2, 1, 0x0B, 1);
+    CHECK(miss_why_of(HASH_B ^ 8u * 31u, &kind) == NV2A_TEX_PACK_MISS_PACK_OFF, "pack off tag");
+    nv2a_tex_pack_set_enabled(1);
+    /* A full hash no recolour lookup stood for stays "absent". */
+    nv2a_tex_pack_miss(0x4444ull, 2, 1, 0x0B, 1);
+    CHECK(miss_why_of(0x4444ull, &kind) == NV2A_TEX_PACK_MISS_ABSENT, "absent tag");
+    nv2a_tex_pack_unload();
+    remove("volatile.pack");
+}
+
+/* One upload a flip under a cycle of n palettes, for `count` flips; the
+ * number of them recoloured. */
+static unsigned cycle(unsigned n, unsigned count, unsigned *step)
+{
+    unsigned k, got = 0;
+    for (k = 0; k < count; k++) {
+        flips(1);
+        got += nv2a_tex_pack_find_recolour(HASH_B, 1000u + (*step)++ % n, 4, 2) != NULL;
+    }
+    return got;
+}
+
+static void test_volatile_cycles(void)
+{
+    unsigned step = 0, got;
+    uint32_t gen;
+
+    /* An 8-step cycle: every palette is one it has seen, but each step is
+     * an upload (one cache slot per texture), so it turns volatile within
+     * the first window and stays so while it plays. */
+    load_recolour_b("cycles.pack");
+    flips(3);
+    got = cycle(8, NV2A_TEX_PACK_RECOLOUR_BURST + 1u, &step);
+    CHECK(got == NV2A_TEX_PACK_RECOLOUR_BURST && nv2a_tex_pack_volatile_count() == 1,
+          "8-step cycle: %u recoloured, volatile %u", got, nv2a_tex_pack_volatile_count());
+    got = cycle(8, 4u * NV2A_TEX_PACK_RECOLOUR_QUIET, &step);
+    CHECK(got == 0 && nv2a_tex_pack_volatile_count() == 1, "8-step cycle past quiet: %u", got);
+    nv2a_tex_pack_unload();
+
+    /* A 16-step cycle that keeps playing past the quiet window. */
+    load_recolour_b("cycles.pack");
+    flips(3);
+    step = 0;
+    cycle(16, NV2A_TEX_PACK_RECOLOUR_BURST + 1u, &step);
+    got = cycle(16, 4u * NV2A_TEX_PACK_RECOLOUR_QUIET, &step);
+    CHECK(got == 0 && nv2a_tex_pack_volatile_count() == 1, "16-step cycle past quiet: %u", got);
+
+    /* It stops: back after QUIET, then a recurring fade waits twice as long
+     * each time (each return bumps the generation). */
+    gen = nv2a_tex_pack_gen();
+    flips(NV2A_TEX_PACK_RECOLOUR_QUIET);
+    CHECK(nv2a_tex_pack_volatile_count() == 0 && nv2a_tex_pack_gen() != gen, "first return");
+    flips(NV2A_TEX_PACK_RECOLOUR_WINDOW);
+    cycle(16, NV2A_TEX_PACK_RECOLOUR_BURST + 1u, &step);
+    CHECK(nv2a_tex_pack_volatile_count() == 1, "fade again");
+    flips(NV2A_TEX_PACK_RECOLOUR_QUIET);
+    CHECK(nv2a_tex_pack_volatile_count() == 1, "second return after QUIET");
+    flips(NV2A_TEX_PACK_RECOLOUR_QUIET);
+    CHECK(nv2a_tex_pack_volatile_count() == 0, "second return after 2x QUIET");
+    /* The wait stops growing at QUIET_MAX. */
+    for (got = 0; got < 8; got++) {
+        flips(NV2A_TEX_PACK_RECOLOUR_WINDOW);
+        cycle(16, NV2A_TEX_PACK_RECOLOUR_BURST + 1u, &step);
+        flips(NV2A_TEX_PACK_RECOLOUR_QUIET_MAX);
+    }
+    CHECK(nv2a_tex_pack_volatile_count() == 0, "back after QUIET_MAX");
+
+    /* The same plane under one palette per character, changed only when the
+     * player picks (every 10 flips): the change count stays low. */
+    nv2a_tex_pack_unload();
+    load_recolour_b("cycles.pack");
+    flips(3);
+    for (got = 0; got < 60; got++) {
+        flips(10);
+        CHECK(nv2a_tex_pack_find_recolour(HASH_B, 2000u + got % 4u, 4, 2) != NULL,
+              "editor pick %u", got);
+    }
+    CHECK(nv2a_tex_pack_volatile_count() == 0, "editor picks turned volatile");
+    nv2a_tex_pack_unload();
+    remove("cycles.pack");
+}
+
+/* The recolour buffer: in the resident bytes, freed past KEEP. */
+static void test_recolour_buffer(void)
+{
+    const uint32_t w = 2048, h = 1040;   /* 8.1 MiB of texels: past KEEP */
+    size_t pay = NV2A_TEX_PACK_HDR + NV2A_TEX_PACK_ENTRY, n = pay + (size_t)w * h * 4u;
+    uint8_t *buf = (uint8_t *)calloc(1, n);
+    uint32_t pal[1] = { 0xFF123456u };
+    char err[128] = "";
+    struct nv2a_tex_pack_entry *e;
+    const uint32_t *px;
+    size_t held;
+
+    CHECK((size_t)w * h * 4u > NV2A_TEX_PACK_RECOLOUR_KEEP, "case not past KEEP");
+    if (!buf)
+        return;
+    memcpy(buf, NV2A_TEX_PACK_MAGIC, 4);
+    wr32(buf + 4, 5);
+    wr32(buf + 8, 1);
+    wr32(buf + 12, 1);
+    wr64(buf + 16, NV2A_TEX_PACK_HDR);
+    wr32(buf + 28, 1u << XRTP_KIND_WORLD);
+    wr64(buf + NV2A_TEX_PACK_HDR, HASH_C);
+    wr32(buf + NV2A_TEX_PACK_HDR + 8, w);
+    wr32(buf + NV2A_TEX_PACK_HDR + 12, h);
+    wr32(buf + NV2A_TEX_PACK_HDR + 16, 1);
+    wr32(buf + NV2A_TEX_PACK_HDR + 20, XRTP_KIND_WORLD | XRTP_FLAG_RECOLOUR);
+    wr64(buf + NV2A_TEX_PACK_HDR + 24, pay);
+    write_file("rc_big.pack", buf, n);
+    free(buf);
+    CHECK(nv2a_tex_pack_load("rc_big.pack", err, sizeof err) == 1, "rc_big: '%s'", err);
+    e = nv2a_tex_pack_find_recolour(HASH_C, 1, w, h);
+    px = e ? nv2a_tex_pack_recolour(e, pal, 1) : NULL;
+    CHECK(px && px[0] == pal[0] && px[(size_t)w * h - 1] == pal[0], "big recolour");
+    held = nv2a_tex_pack_resident_bytes();
+    CHECK(held == 2u * (size_t)w * h * 4u, "payload + buffer held: %zu", held);
+    nv2a_tex_pack_release(e);
+    CHECK(nv2a_tex_pack_resident_bytes() == (size_t)w * h * 4u,
+          "buffer kept past KEEP: %zu", nv2a_tex_pack_resident_bytes());
+    px = nv2a_tex_pack_recolour(e, pal, 1);
+    CHECK(px && px[17] == pal[0], "recolour after the buffer was freed");
+    nv2a_tex_pack_unload();
+    CHECK(nv2a_tex_pack_resident_bytes() == 0, "resident after unload");
+    remove("rc_big.pack");
+}
+
 static void test_misses(void)
 {
     struct nv2a_tex_pack_miss m[NV2A_TEX_PACK_MISSES + 4];
@@ -756,6 +1240,263 @@ static void test_resident(void)
     nv2a_tex_pack_set_resident_max(NV2A_TEX_PACK_RESIDENT_MAX);
 }
 
+static void test_edits(void)
+{
+    uint8_t base[512], ed[512], ed2[512];
+    char err[128] = "";
+    size_t nb = build_pack(base, HASH_A, HASH_B, 1);
+    /* A again (2x2, edited texels) and C, a hash the base lacks. */
+    size_t ne = build_pack(ed, HASH_A, HASH_C, 1);
+    size_t pay_a = NV2A_TEX_PACK_HDR + 2 * NV2A_TEX_PACK_ENTRY;
+    struct nv2a_tex_pack_entry *a, *b, *c;
+    const uint32_t *px;
+    uint32_t i;
+    int rc;
+
+    for (i = 0; i < TEXELS_A; i++)
+        wr32(ed + pay_a + i * 4, 0xFF00FF00u | i);
+    write_file("ebase.pack", base, nb);
+    write_file("edits.pack", ed, ne);
+
+    /* None set: the plain load, nothing said of edits. */
+    nv2a_tex_pack_set_edits(NULL);
+    CHECK(nv2a_tex_pack_load("ebase.pack", err, sizeof err) == 2, "plain: %s", err);
+    CHECK(!nv2a_tex_pack_edits_loaded() && !nv2a_tex_pack_edits_count()
+          && !*nv2a_tex_pack_edits_error() && !*nv2a_tex_pack_edits_path(), "plain: edits state");
+    a = nv2a_tex_pack_find(HASH_A, 1, 1);
+    CHECK(a && a->src == NV2A_TEX_PACK_BASE, "plain: A not the base's");
+    nv2a_tex_pack_unload();
+
+    nv2a_tex_pack_set_edits("edits.pack");
+    rc = nv2a_tex_pack_load("ebase.pack", err, sizeof err);
+    CHECK(rc == 3, "layered: %d (%s)", rc, err);
+    CHECK(nv2a_tex_pack_count() == 3 && nv2a_tex_pack_kind_count(XRTP_KIND_ART) == 3,
+          "layered counts %u, %u art", nv2a_tex_pack_count(),
+          nv2a_tex_pack_kind_count(XRTP_KIND_ART));
+    CHECK(nv2a_tex_pack_edits_loaded() && nv2a_tex_pack_edits_count() == 2
+          && nv2a_tex_pack_edits_replaced() == 1 && !*nv2a_tex_pack_edits_error(),
+          "layered: edits %d, %u entries, %u replaced, '%s'", nv2a_tex_pack_edits_loaded(),
+          nv2a_tex_pack_edits_count(), nv2a_tex_pack_edits_replaced(),
+          nv2a_tex_pack_edits_error());
+    a = nv2a_tex_pack_find(HASH_A, 1, 1);
+    b = nv2a_tex_pack_find(HASH_B, 2, 1);
+    c = nv2a_tex_pack_find(HASH_C, 2, 1);
+    CHECK(a && a->src == NV2A_TEX_PACK_EDITS, "A not the edit's");
+    CHECK(b && b->src == NV2A_TEX_PACK_BASE, "B not the base's");
+    CHECK(c && c->src == NV2A_TEX_PACK_EDITS && c->width == 4, "C not added");
+    px = a ? nv2a_tex_pack_texels(a) : NULL;
+    CHECK(px && px[0] == 0xFF00FF00u && px[3] == 0xFF00FF03u, "A's texels not the edit's");
+    px = b ? nv2a_tex_pack_texels(b) : NULL;
+    CHECK(px && px[0] == 0x80000000u && px[9] == 0x80000900u, "B's texels not the base's");
+    px = c ? nv2a_tex_pack_texels(c) : NULL;
+    CHECK(px && px[9] == 0x80000900u, "C's texels");
+
+    /* The edit pack rebuilt in place: its entries stop, the base's go on. */
+    if (a && b) {
+        nv2a_tex_pack_release(a);
+        nv2a_tex_pack_release(b);
+        write_file("edits.pack", ed, ne + 4);
+        CHECK(nv2a_tex_pack_texels(a) == NULL, "A read from a rewritten edit pack");
+        CHECK(nv2a_tex_pack_texels(b) != NULL, "B stopped with the edit pack");
+    }
+    nv2a_tex_pack_unload();
+    CHECK(!nv2a_tex_pack_edits_loaded() && !nv2a_tex_pack_edits_count(), "unload kept edits");
+    CHECK(!strcmp(nv2a_tex_pack_edits_path(), "edits.pack"), "the path not kept");
+
+    /* A new load takes the rewritten file (4 bytes longer, still valid). */
+    CHECK(nv2a_tex_pack_load("ebase.pack", err, sizeof err) == 3, "reload: %s", err);
+    a = nv2a_tex_pack_find(HASH_A, 1, 1);
+    CHECK(a && nv2a_tex_pack_texels(a) != NULL, "a reload did not reset the edit check");
+    nv2a_tex_pack_unload();
+
+    /* An edit of another aspect replaces the base entry whole. */
+    write_file("edits.pack", ed2, build_pack(ed2, HASH_B, HASH_C, 1));
+    CHECK(nv2a_tex_pack_load("ebase.pack", err, sizeof err) == 3, "aspect: %s", err);
+    CHECK(nv2a_tex_pack_find(HASH_B, 2, 1) == NULL, "the base's B under an edit");
+    b = nv2a_tex_pack_find(HASH_B, 1, 1);
+    CHECK(b && b->src == NV2A_TEX_PACK_EDITS, "the edit's B");
+    nv2a_tex_pack_unload();
+
+    /* A bad or missing edit pack is refused alone. */
+    ed[0] = 'Y';
+    write_file("edits.pack", ed, ne);
+    rc = nv2a_tex_pack_load("ebase.pack", err, sizeof err);
+    CHECK(rc == 2, "bad edits: %d (%s)", rc, err);
+    CHECK(!nv2a_tex_pack_edits_loaded() && strstr(nv2a_tex_pack_edits_error(), "bad magic"),
+          "bad edits: '%s'", nv2a_tex_pack_edits_error());
+    a = nv2a_tex_pack_find(HASH_A, 1, 1);
+    CHECK(a && a->src == NV2A_TEX_PACK_BASE && nv2a_tex_pack_texels(a), "bad edits: A");
+    nv2a_tex_pack_unload();
+    remove("edits.pack");
+    CHECK(nv2a_tex_pack_load("ebase.pack", err, sizeof err) == 2, "no edits file: %s", err);
+    CHECK(strstr(nv2a_tex_pack_edits_error(), "cannot open") != NULL, "missing: '%s'",
+          nv2a_tex_pack_edits_error());
+    nv2a_tex_pack_unload();
+
+    /* No base: the edit pack is never opened. */
+    write_file("edits.pack", ed, ne);
+    CHECK(nv2a_tex_pack_load("no_base.pack", err, sizeof err) == -1, "no base loaded");
+    CHECK(!nv2a_tex_pack_edits_loaded() && !*nv2a_tex_pack_edits_error(), "no base: edits");
+    CHECK(nv2a_tex_pack_count() == 0, "no base: count");
+
+    nv2a_tex_pack_set_edits(NULL);
+    remove("edits.pack");
+    remove("ebase.pack");
+}
+
+/* One ASTC entry of HASH_C, v7: w x h over `levels`, the footprint field
+ * and flags as given (XRTP_FLAG_ASTC and the side's field for a good one),
+ * blocks of byte k at block k. */
+static size_t build_v7(uint8_t *buf, uint32_t flags, uint32_t w, uint32_t h, uint32_t levels,
+                       uint32_t side)
+{
+    size_t idx = NV2A_TEX_PACK_HDR, pay = idx + NV2A_TEX_PACK_ENTRY;
+    size_t bytes = nv2a_tex_pack_astc_bytes(w, h, levels, side), i;
+    memset(buf, 0, pay + bytes);
+    memcpy(buf, NV2A_TEX_PACK_MAGIC, 4);
+    wr32(buf + 4, 7);
+    wr32(buf + 8, 1);
+    wr32(buf + 12, 1);
+    wr64(buf + 16, idx);
+    wr32(buf + 28, 1u << XRTP_KIND_WORLD);
+    wr64(buf + idx, HASH_C);
+    wr32(buf + idx + 8, w);
+    wr32(buf + idx + 12, h);
+    wr32(buf + idx + 16, levels);
+    wr32(buf + idx + 20, flags);
+    wr64(buf + idx + 24, pay);
+    for (i = 0; i < bytes; i++)
+        buf[pay + i] = (uint8_t)(i / 16u);
+    return pay + bytes;
+}
+
+#define ASTC6 (XRTP_KIND_WORLD | XRTP_FLAG_ASTC | (XRTP_ASTC_6X6 << XRTP_ASTC_SHIFT))
+
+static void test_v7(void)
+{
+    static uint8_t buf[4096];
+    char err[256] = "";
+    struct nv2a_tex_pack_entry *e;
+    size_t n;
+
+    /* The sizes: 16 bytes a block, each level's last row and column padded. */
+    CHECK(nv2a_tex_pack_astc_bytes(10, 6, 1, 6) == 2 * 1 * 16, "10x6 at 6x6");
+    CHECK(nv2a_tex_pack_astc_bytes(16, 16, 5, 4) == (16 + 4 + 1 + 1 + 1) * 16, "16x16 chain");
+    CHECK(nv2a_tex_pack_astc_bytes(13, 7, 2, 8) == (2 + 1) * 16, "13x7 at 8x8");
+    CHECK(nv2a_tex_pack_astc_side(XRTP_ASTC_4X4) == 4 && nv2a_tex_pack_astc_side(XRTP_ASTC_8X8) == 8
+          && nv2a_tex_pack_astc_side(4) == 0, "footprint sides");
+
+    /* Sides that are not whole blocks are fine for ASTC. */
+    n = build_v7(buf, ASTC6, 10, 6, 2, 6);
+    write_file("v7_astc.pack", buf, n);
+    CHECK(nv2a_tex_pack_load("v7_astc.pack", err, sizeof err) == 1, "v7: '%s'", err);
+    CHECK(nv2a_tex_pack_version() == 7, "v7 version %u", nv2a_tex_pack_version());
+    e = nv2a_tex_pack_find(HASH_C, 10, 6);
+    CHECK(e && e->bc == XRTP_BC_ASTC && e->astc == 6 && e->bytes == (2 + 1) * 16u,
+          "v7 entry bc %d side %u bytes %zu", e ? e->bc : -1, e ? e->astc : 0, e ? e->bytes : 0);
+    if (e) {
+        const uint8_t *p = (const uint8_t *)nv2a_tex_pack_texels(e);
+        CHECK(p && p[0] == 0 && p[16] == 1 && p[32] == 2, "v7 payload");
+    }
+    nv2a_tex_pack_unload();
+
+    /* What a v7 reader refuses, and what an older version does not know. */
+    n = build_v7(buf, ASTC6, 10, 6, 1, 6);
+    wr32(buf + 4, 6);
+    refuse("v6_astc.pack", buf, n, "unknown flags");
+    n = build_v7(buf, XRTP_KIND_WORLD | (XRTP_ASTC_6X6 << XRTP_ASTC_SHIFT), 8, 8, 1, 4);
+    refuse("v7_nofl.pack", buf, n, "ASTC footprint without");
+    n = build_v7(buf, XRTP_KIND_WORLD | XRTP_FLAG_ASTC | (4u << XRTP_ASTC_SHIFT), 8, 8, 1, 4);
+    refuse("v7_fp.pack", buf, n, "unknown ASTC footprint");
+    n = build_v7(buf, ASTC6 | XRTP_FLAG_BC1, 8, 8, 1, 6);
+    refuse("v7_two.pack", buf, n, "two block formats");
+    n = build_v7(buf, XRTP_KIND_ART | XRTP_FLAG_ASTC | XRTP_FLAG_RECOLOUR, 8, 8, 1, 4);
+    refuse("v7_rc.pack", buf, n, "recolour entry with a block format");
+    n = build_v7(buf, ASTC6, 10, 6, 2, 6);
+    refuse("v7_short.pack", buf, n - 1, "outside the file");
+}
+
+/* The stock transcode cache: its own index beside the pack, found only at
+ * the guest's size, untouched by the pack's switches and its unload, and
+ * sharing the payload reads and the resident budget. */
+static void test_stock(void)
+{
+    static uint8_t buf[4096], base[512];
+    char err[256] = "";
+    struct nv2a_tex_pack_entry *e, *a;
+    size_t n, nb, astc = nv2a_tex_pack_astc_bytes(16, 8, 2, 4);
+
+    n = build_v7(buf, XRTP_KIND_WORLD | XRTP_FLAG_ASTC, 16, 8, 2, 4);
+    write_file("stock.pack", buf, n);
+    CHECK(nv2a_tex_pack_load_stock("stock.pack", err, sizeof err) == 1, "stock: '%s'", err);
+    CHECK(nv2a_tex_pack_stock_count() == 1 && nv2a_tex_pack_count() == 0,
+          "stock count %u, pack %u", nv2a_tex_pack_stock_count(), nv2a_tex_pack_count());
+    CHECK(nv2a_tex_pack_stock_version() == 7 && nv2a_tex_pack_stock_astc_count(XRTP_ASTC_4X4) == 1,
+          "stock version and counts");
+    /* Not the pack's: the pack's find never sees it. */
+    CHECK(nv2a_tex_pack_find(HASH_C, 16, 8) == NULL, "pack find saw a stock entry");
+    /* The guest's own size only: an aspect match at another size is not
+     * this texture in another codec. */
+    CHECK(nv2a_tex_pack_find_stock(HASH_C, 8, 4, 2) == NULL, "stock at half size");
+    CHECK(nv2a_tex_pack_stock_hits() == 0, "stock hits %llu",
+          (unsigned long long)nv2a_tex_pack_stock_hits());
+    e = nv2a_tex_pack_find_stock(HASH_C, 16, 8, 2);
+    CHECK(e && e->src == NV2A_TEX_PACK_STOCK && e->bytes == astc, "stock entry");
+    CHECK(nv2a_tex_pack_stock_hits() == 1, "stock hit counted");
+    /* A shorter chain than the guest binds would cut its mips: passed
+     * over and counted as short, not as a hit. 0 levels is taken as 1. */
+    CHECK(nv2a_tex_pack_find_stock(HASH_C, 16, 8, 3) == NULL, "short chain returned");
+    CHECK(nv2a_tex_pack_stock_short() == 1 && nv2a_tex_pack_stock_hits() == 1,
+          "short %llu, hits %llu", (unsigned long long)nv2a_tex_pack_stock_short(),
+          (unsigned long long)nv2a_tex_pack_stock_hits());
+    CHECK(nv2a_tex_pack_find_stock(HASH_C, 16, 8, 0) == e
+          && nv2a_tex_pack_find_stock(HASH_C, 16, 8, 1) == e, "a longer chain serves");
+    CHECK(nv2a_tex_pack_stock_hits() == 3, "stock hits %llu",
+          (unsigned long long)nv2a_tex_pack_stock_hits());
+    /* The pack's switches belong to the HD pack. */
+    nv2a_tex_pack_set_enabled(0);
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, 0);
+    CHECK(nv2a_tex_pack_find_stock(HASH_C, 16, 8, 2) != NULL, "stock off with the pack");
+    nv2a_tex_pack_set_enabled(1);
+    nv2a_tex_pack_set_kind_enabled(XRTP_KIND_WORLD, 1);
+
+    /* A base pack loads and unloads beside it; a held stock payload stays
+     * held and counted. */
+    nv2a_tex_pack_set_keep(1);
+    CHECK(e && nv2a_tex_pack_texels(e) != NULL, "stock read");
+    nb = build_pack(base, HASH_A, HASH_B, 1);
+    write_file("stock_base.pack", base, nb);
+    CHECK(nv2a_tex_pack_load("stock_base.pack", err, sizeof err) == 2, "base: '%s'", err);
+    a = nv2a_tex_pack_find(HASH_A, 2, 2);
+    CHECK(a && nv2a_tex_pack_texels(a) != NULL, "base read");
+    CHECK(nv2a_tex_pack_resident_bytes() == astc + TEXELS_A * 4, "both held: %zu",
+          nv2a_tex_pack_resident_bytes());
+    CHECK(nv2a_tex_pack_stock_count() == 1, "pack load dropped the stock cache");
+    nv2a_tex_pack_unload();
+    CHECK(nv2a_tex_pack_resident_bytes() == astc, "unload left %zu bytes, want %zu",
+          nv2a_tex_pack_resident_bytes(), astc);
+    CHECK(e && e->data != NULL && nv2a_tex_pack_find_stock(HASH_C, 16, 8, 2) == e,
+          "stock entry after the pack's unload");
+    nv2a_tex_pack_set_keep(0);
+    nv2a_tex_pack_release(e);
+    CHECK(nv2a_tex_pack_resident_bytes() == 0, "release left %zu",
+          nv2a_tex_pack_resident_bytes());
+    nv2a_tex_pack_unload_stock();
+    CHECK(nv2a_tex_pack_stock_count() == 0 && nv2a_tex_pack_find_stock(HASH_C, 16, 8, 2) == NULL
+          && nv2a_tex_pack_stock_hits() == 0 && nv2a_tex_pack_stock_short() == 0,
+          "stock unload");
+
+    /* A bad file is refused whole, by the pack's own checks. */
+    n = build_v7(buf, XRTP_KIND_WORLD | XRTP_FLAG_ASTC, 16, 8, 2, 4);
+    write_file("stock_short.pack", buf, n - 1);
+    CHECK(nv2a_tex_pack_load_stock("stock_short.pack", err, sizeof err) == -1
+          && strstr(err, "outside the file") && nv2a_tex_pack_stock_count() == 0,
+          "short stock: '%s'", err);
+    remove("stock.pack");
+    remove("stock_base.pack");
+    remove("stock_short.pack");
+}
+
 int main(void)
 {
     test_write();
@@ -764,8 +1505,18 @@ int main(void)
     test_v2();
     test_bc3();
     test_v3();
+    test_v4();
+    test_v5();
+    test_v6();
+    test_blend_exhaustive();
+    test_volatile();
+    test_volatile_cycles();
+    test_recolour_buffer();
     test_misses();
     test_resident();
+    test_edits();
+    test_v7();
+    test_stock();
     if (fails) {
         printf("tex_pack: %d failure(s)\n", fails);
         return 1;

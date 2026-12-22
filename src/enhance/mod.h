@@ -56,7 +56,7 @@
 extern "C" {
 #endif
 
-#define XBOX_MOD_API_VERSION 8u
+#define XBOX_MOD_API_VERSION 16u
 
 struct xbox_mod_api;
 
@@ -130,7 +130,29 @@ struct xbox_mod {
      * that follows what it actually does, live. */
     uint32_t needs;
     const char *follows;
+    /* v16, appended as above (a table written before reads 0).
+     *
+     * flags: XBOX_MOD_HIDDEN marks the game's own glue, not a feature
+     * the player chooses: it inits and runs as any mod (hooks, on_frame,
+     * the mods= token through active or follows), but no listing shows
+     * it (the Mods page, its toggle and items, the status panel, the
+     * descriptor dump) and mods.<id> is read and ignored, so no key or
+     * menu turns it off. A hidden mod has no player input: its
+     * action_register is refused (-1, one [MOD] line), since no page
+     * could free or rebind a key it held. An init that fails is in the
+     * log only: no page shows a hidden mod, failed or not. A mod whose
+     * effect has a player switch elsewhere (a toolkit setting it
+     * follows) uses it, so the Mods page does not show a second switch
+     * that is not the one that counts. Only for a mod with no
+     * descriptor in the game's own table: with a descriptor (settings
+     * the player could not reach) or from a third-party package (which
+     * must stay the player's to turn on, v14) the mod fails, listed with
+     * that reason. */
+    uint32_t flags;
 };
+
+/* struct xbox_mod.flags. */
+#define XBOX_MOD_HIDDEN 0x1u
 
 /* struct xbox_mod.needs. */
 #define XBOX_MOD_NEED_ASPECT 0x01u
@@ -175,6 +197,13 @@ enum {
     XBOX_SET_LINK
 };
 #define XBOX_SET_ENABLE 0x1u    /* flags: this setting is the mod's switch */
+/* flags, with XBOX_SET_ENABLE only: the switch follows display.aspect, on
+ * when the run's aspect is wider than 4:3 and off at 4:3, for a mod that
+ * only matters on a wide screen. The user files' key and the menu cannot
+ * change it (read-only, "set by display.aspect", source "aspect"); its
+ * env row still can, for A/B runs. A toolkit before it ignores the bit
+ * and reads the switch as any other. */
+#define XBOX_SET_FOLLOWS_ASPECT 0x2u
 
 /* A setting the toolkit owns (all but a LINK): it resolves the value (env
  * row, then the user files' key then aliases, then config.default.toml's
@@ -232,6 +261,25 @@ struct xbox_mod_desc {
     const struct xbox_mod_control *controls;
     uint32_t n_controls;
 };
+
+/* host_image's texture (version 13): the stock level 0 as the guest holds
+ * it, decoded. */
+struct xbox_mod_texture {
+    uint64_t hash;              /* the pack hash (a tex_dump file's name) */
+    uint32_t width, height;     /* level 0 */
+    uint32_t format;            /* the NV2A colour format (0x0B: P8) */
+    const uint32_t *texels;     /* A8R8G8B8, width * height, row-major */
+};
+/* host_image's answer: one level, any size. */
+struct xbox_mod_image {
+    uint32_t width, height;
+    const uint32_t *texels;     /* A8R8G8B8, the mod's buffer, good until its
+                                 * next call */
+};
+typedef int (*xbox_mod_image_fn)(const struct xbox_mod_texture *src, unsigned scale,
+                                 struct xbox_mod_image *out, void *user);
+/* file_read's callback: len bytes at buf, read from file offset off. */
+typedef void (*xbox_mod_file_fn)(uint64_t off, uint8_t *buf, uint32_t len, void *user);
 
 typedef void (*xbox_mod_frame_fn)(void *user);
 /* Non-zero skips the batch (nv2a_backend_common.h, "Batch filter"). */
@@ -348,7 +396,7 @@ struct xbox_mod_api {
      * BUTTON: raw[0] 0..255, the most of its bindings (a digital button,
      * a host key or a mouse button reads 255). STICK: raw[0..1] the stick's x and y, src
      * which stick (the caller picks the dead zone by it). connected is 0
-     * while no capture holds port 0, before its first poll, and with no
+     * while no capture (nor, version 11, a watch) holds port 0, before its first poll, and with no
      * pad (a host key still reads). Returns 1 when it read a source: a
      * connected pad, or a host key or mouse button binding. */
     int (*control_value)(const struct xbox_mod_desc *desc, uint32_t idx,
@@ -507,6 +555,108 @@ struct xbox_mod_api {
     int (*draw3d_tris)(const struct xbox_dbg_vtx *v, uint32_t n_tris, uint32_t flags);
     int (*draw3d_lines)(const struct xbox_dbg_vtx *v, uint32_t n_lines, uint32_t flags);
     int (*draw3d_end)(const struct xbox_mod *m);
+
+    /* ---- version 9 (check size before using these) ---------------------
+     * Pad playback (pad-recording-ui R3). While a recording plays, port 0
+     * is the recording's: the title gets the replay, never a mod's
+     * capture. input_capture(1) is then ignored (a version 8 mod keeps
+     * working, its capture simply does not take). */
+
+    /* input_capture with an answer: 0 when done, -1 when refused (on
+     * during a playback). Off is never refused. Any thread. */
+    int (*input_capture_try)(int on);
+    /* fn(user) when a capture held as a playback starts is taken away, on
+     * the guest's thread (xbox_mod_frame), once per loss: a free camera
+     * lands and says so. Init only; up to XBOX_MOD_MAX_FRAME across mods. */
+    void (*on_capture_lost)(void (*fn)(void *user), void *user);
+
+    /* ---- version 10 (check size before using these) --------------------
+     * Pad scripts fire host actions (pad-recording-ui R5): a !<name> step
+     * in a recording fires the action as its binding would, and a record
+     * writes the action's fires. A mod opts in per action; the toolkit's
+     * menu, screenshot, recorder, saves and files actions never are. */
+
+    /* 0, or -1 for an unknown id, a refused action or another mod's
+     * action. During the mod's init only (its own actions). */
+    int (*action_pad_fireable)(int id);
+
+    /* ---- version 11 (check size before using these) --------------------
+     * Watch port 0 without taking it: the title keeps its pad. */
+
+    /* m's watch on (1) or off (0). While any mod watches and no capture
+     * holds port 0, control_value answers BUTTON and STICK controls from
+     * the title's own read of port 0 (after [input.pad], [input.bindings]
+     * and the consumed-chord mask), connected as the pad is, so a mod can
+     * follow a button the title also gets: a "skip" bound to the game's
+     * Start by default. A capture wins while it holds port 0, and reads as
+     * before. A watch never changes what the title gets. It is dropped
+     * when m is turned off or fails. 0, or -1 when m is not in the table
+     * (or not on, for on = 1). Any thread. */
+    int (*input_watch)(const struct xbox_mod *m, int on);
+
+    /* ---- version 12 ----------------------------------------------------
+     * No new entry here: a hook's struct xbox_mod_call carries the guest
+     * registers at entry (in_eax, in_ebx, in_esi, in_edi, in_ebp;
+     * recomp_hook_mod.h). Read them only when version >= 12. */
+
+    /* ---- version 13 (check size before using these) --------------------
+     * What the title shows and hears, changed without its code: a mod's
+     * own image for a texture, and the bytes of a file as it is read. Both
+     * follow the mod's state as hooks do: while it is off (dormant, or
+     * switched off live) nothing of the mod's runs and the title gets the
+     * stock texture and the file's own bytes. */
+
+    /* Init only. fn answers the host image (nv2a_host_image.h) of any
+     * texture whose pack hash is one of hashes[0..n) (up to
+     * XBOX_MOD_IMAGE_HASHES; copied): src is the stock level 0, decoded
+     * from guest memory, scale the render scale. Fill *out and return 1,
+     * or 0 to keep the stock texture. Called on the thread that uploads
+     * textures, never for a cube map; it must not touch guest memory
+     * outside src. The provider is added while the mod is on and removed
+     * while it is off, at the next flip, and each switch uploads the
+     * textures again. An answer comes before a texture pack's entry. Metal
+     * and D3D11 ask it; the CPU rasteriser and GLES show the stock
+     * texture. Returns 0 when the table is full (XBOX_MOD_MAX_IMAGE) or an
+     * argument is missing. */
+    int (*host_image)(const struct xbox_mod *m, const uint64_t *hashes, uint32_t n,
+                      xbox_mod_image_fn fn, void *user);
+    /* Init only. fn sees each read of a guest file whose name ends with
+     * path (case-insensitive, '\\' and '/' alike, the name as the title
+     * opens it: "afs00.afs"), after the read and before the title gets the
+     * bytes (before the read's status block and event say it is done, so
+     * a thread waiting on either sees them changed), on the reading
+     * thread, inside the read: off is the file offset
+     * of buf[0], len the bytes read, and fn may change them. A read that
+     * reads nothing calls nothing; files of the RAM file system are not
+     * filtered (file_read_filter.h). Returns 0 when the table is full
+     * (XBOX_MOD_MAX_FILE) or an argument is missing. */
+    int (*file_read)(const struct xbox_mod *m, const char *path, xbox_mod_file_fn fn,
+                     void *user);
+
+    /* ---- version 14 ----------------------------------------------------
+     * No new entry here: the title's side gains xbox_mod_register_origins
+     * (below), which marks table entries as third-party packages. Such a
+     * mod is not inited unless mods.<id> = true, and that key also turns
+     * its enable setting on when the config does not set it (drop-in mods
+     * D11). Nothing changes for a mod's own code. */
+
+    /* ---- version 15 (check size before using this) -------------------- */
+
+    /* Tilt steering (openspec change tilt-steering D10): take the way
+     * the player holds the phone at the next sensor sample as straight
+     * ahead, as the menu's Re-centre does. For a moment only the game
+     * knows, a race starting. Any thread; nothing while tilt is off (on
+     * every desktop, and until the player turns it on). */
+    void (*tilt_recentre)(void);
+    /* Whether tilt may steer now (1, the start) or not (0): for a game
+     * whose menus read the stick tilt drives as a d-pad, so tilt steers
+     * the race only. While shut the pad or the touch stick passes as it
+     * is. Any thread; the last call wins. */
+    void (*tilt_gate)(int open);
+
+    /* ---- version 16 ----------------------------------------------------
+     * No new entry here: struct xbox_mod gains flags and XBOX_MOD_HIDDEN
+     * (above), a mod that runs but is never listed or switched. */
 };
 
 /* glyph_name's flags: one of the two. */
@@ -524,6 +674,9 @@ struct xbox_mod_api {
 #define XBOX_MOD_MAX_FRAME   16
 #define XBOX_MOD_MAX_FILTER  8
 #define XBOX_MOD_MAX_ITEMS   32
+#define XBOX_MOD_MAX_IMAGE   4      /* host_image calls, across mods */
+#define XBOX_MOD_IMAGE_HASHES 16    /* hashes per host_image call */
+#define XBOX_MOD_MAX_FILE    4      /* file_read calls, across mods */
 
 /* Guest memory through the API: XBOX_MOD_MEM32(api, 0x0035C2A0) = 1. The
  * guest is little-endian and so is every host the toolkit runs on. */
@@ -531,8 +684,32 @@ struct xbox_mod_api {
 #define XBOX_MOD_MEMF(api, va)  (*(volatile float *)((api)->mem + (uint32_t)(va)))
 
 /* The title's table, NULL-terminated and kept (not copied): before
- * xbox_enhance_init. A second call replaces the first; NULL clears it. */
+ * xbox_enhance_init. A second call replaces the first; NULL clears it. It
+ * leaves the origins (below) as they were: a game that merges generated
+ * package entries with its own mods registers them through
+ * xbox_mod_register_merged (xbr_mods.h), which sets both together. */
 void xbox_mod_register_table(const struct xbox_mod *const *mods);
+
+/* Version 14: one flag per entry of the table, non-zero for a third-party
+ * package (a mod the player added, not one the game ships). Kept, not
+ * copied, like the table, and read at xbox_enhance_init for every entry
+ * up to the table's NULL, so it must hold at least as many flags. Before
+ * xbox_enhance_init, in either order with the table (the generated
+ * xbr_mods.c calls both). NULL, or never calling it, makes every entry
+ * the game's own: the start behaves and prints exactly as API 13 did.
+ *
+ * A third-party entry differs in three ways (drop-in mods D11):
+ *   - mods.<id> defaults to false, so it is not inited at all unless the
+ *     config turns it on, whatever its descriptor says (an enable setting
+ *     on by default, or one the menu could switch live) and with no
+ *     descriptor;
+ *   - mods.<id> = true also turns its enable setting on (true, or an
+ *     ENUM's first choice that is not its default) when no row sets that
+ *     setting: one key starts the mod. An enable row in a config file, its
+ *     env row or display.aspect still wins;
+ *   - the [ENHANCE] mods= token prints it as name*, so a golden can tell
+ *     a run with a player's mod from a stock one. */
+void xbox_mod_register_origins(const unsigned char *third);
 
 /* Called by xbox_enhance_init. Runs the inits; returns the mods running. */
 int xbox_mod_init(void);
@@ -569,8 +746,9 @@ void xbox_enhance_pad_filter(DWORD port, const struct xbox_host_pad *host,
 /* ---- the menu's Mods page ---------------------------------------------
  *
  * The toolkit keeps the table, each init's result and the enable state.
- * `mods.<name>` (bool, default true) is the persisted key: a mod set false
- * is not inited at start. Index i is the table's. */
+ * `mods.<name>` (bool, default true; false for a third-party entry, v14)
+ * is the persisted key: a mod set false is not inited at start (a hidden
+ * one ignores it, v16). Index i is the table's. */
 enum xbox_mod_state {
     XBOX_MOD_ON = 0,
     XBOX_MOD_OFF,           /* off now: by its key at start, or live */
@@ -583,9 +761,21 @@ enum xbox_mod_state xbox_mod_state(int i);
 const char *xbox_mod_state_name(enum xbox_mod_state s);   /* "on", ... */
 int xbox_mod_has_on_enable(int i);
 int xbox_mod_enabled(int i);                /* the key's value as set now */
+/* 1 for a third-party entry (xbox_mod_register_origins), else 0. */
+int xbox_mod_third_party(int i);
+/* 1 for a mod XBOX_MOD_HIDDEN keeps out of every listing (v16): a loop
+ * over the table for the player (a page, a panel, the dump) skips it. 0
+ * for one whose flag was refused (a descriptor, a third-party entry): it
+ * fails and is listed with the reason. */
+int xbox_mod_hidden(int i);
+/* The Mods page's toggle as it reads: xbox_mod_enabled, except for a
+ * third-party mod whose enable setting is forced (env row,
+ * display.aspect), where it is mods.<id> alone (v14). */
+int xbox_mod_switched(int i);
 /* The Mods page's toggle (any thread): through on_enable at the next
  * xbox_mod_frame when the mod gave one and runs, else recorded for the
- * next start. Returns the new state. */
+ * next start. A third-party mod's toggle also sets mods.<id>, and only
+ * that while its enable setting is forced. Returns the new state. */
 enum xbox_mod_state xbox_mod_set_enabled(int i, int on);
 /* The items mod i added with menu_add, in order; returns the count. */
 int xbox_mod_items(int i, const struct enhance_item **out, int max);
@@ -609,9 +799,15 @@ int xbox_mod_setting_literal(int i, uint32_t idx, double v, char *out, size_t n)
 double xbox_mod_setting_value(int i, uint32_t idx);
 /* The precedence row the value came from: "env", "user", "user_alias",
  * "defaults", "defaults_alias", "default" (or "menu" once set live);
- * "link" for a LINK setting. */
+ * "link" for a LINK setting; "aspect" for a switch display.aspect sets;
+ * "switch" for a third-party mod's enable setting that mods.<id> = true
+ * turned on (v14). */
 const char *xbox_mod_setting_source(int i, uint32_t idx);
-int xbox_mod_setting_forced(int i, uint32_t idx);   /* env-set: read-only */
+int xbox_mod_setting_forced(int i, uint32_t idx);   /* env-set (or aspect): read-only */
+/* What forces setting idx, for the menu's "set by": its env row's name, or
+ * "display.aspect" for an XBOX_SET_FOLLOWS_ASPECT switch; NULL when not
+ * forced. */
+const char *xbox_mod_setting_forced_by(int i, uint32_t idx);
 const char *xbox_mod_setting_key(int i, uint32_t idx);   /* the full key */
 /* The menu's change (any thread): clamped and snapped as at load, stored,
  * and the mod's on_setting queued for the next xbox_mod_frame (a RESTART

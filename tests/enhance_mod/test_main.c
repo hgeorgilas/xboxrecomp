@@ -64,12 +64,25 @@ void nv2a_overlay_set_stats(int on) { (void)on; }
 float nv2a_overlay_set_ui_scale(float mul) { return mul; }
 /* The display probe needs a window system. */
 void enhance_display_start(void) {}
+/* The outside-Steam warning reads the host environment. */
+void enhance_display_steam_hint(void);
+void enhance_display_steam_hint(void) {}
 int nv2a_overlay_stats(void) { return 0; }
 /* api_toast's overlay push: the last line, to check the mod's text. */
 static char s_toast_last[256];
 /* The menu (tests/enhance_menu has it): enhance.c starts it. */
 void enhance_menu_start(void);
 void enhance_menu_start(void) {}
+/* The touch controls (enhance_touch.c) are not under test here. */
+void enhance_touch_start(void);
+void enhance_touch_start(void) {}
+void enhance_tilt_start(void);
+void enhance_tilt_start(void) {}
+/* Nor are wheels and joysticks (enhance_joy.c). */
+void enhance_joy_start(void);
+void enhance_joy_start(void) {}
+void enhance_prelaunch_start(void);
+void enhance_prelaunch_start(void) {}
 /* enhance_menu.c's item lookup for a mod's link setting: none here. */
 struct enhance_item;
 const struct enhance_item *enhance_menu_toolkit_item(const char *key);
@@ -136,9 +149,11 @@ static DWORD f_get_raw(DWORD p, InputRaw *raw, DWORD *packet, int extras)
     }
     return rc;
 }
-static const xbox_input_backend k_fake = { NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL };
+static const xbox_input_backend k_fake = { NULL, f_get_raw, f_set, xbox_InputKbmPoll, f_clock, NULL, NULL, NULL,
+    NULL, NULL, NULL };   /* no joysticks */
 /* input_core.c's default; never called here. */
-const xbox_input_backend xbox_input_host_backend = { NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL };
+const xbox_input_backend xbox_input_host_backend = { NULL, f_get_raw, f_set, NULL, f_clock, NULL, NULL, NULL,
+    NULL, NULL, NULL };   /* no joysticks */
 
 static void write_file(const char *path, const char *text)
 {
@@ -544,25 +559,28 @@ static void test_shutdown_once(void)
     CHECK(s_once_frames == 1 && s_once_asks == 1 && s_drawn == 1);
 }
 
-/* ---- 7. the exit hook table: eight, and a full one says so ----------- */
+/* ---- 7. the exit hook table: sixteen, and a full one says so -------- */
 
 static int s_hooks_run;
 #define HOOK(n) static void hook##n(const char *w) { (void)w; s_hooks_run++; }
 HOOK(0) HOOK(1) HOOK(2) HOOK(3) HOOK(4) HOOK(5) HOOK(6) HOOK(7)
+HOOK(8) HOOK(9) HOOK(10) HOOK(11) HOOK(12) HOOK(13) HOOK(14) HOOK(15)
 
 static void test_exit_hooks(void)
 {
     static const recomp_exit_hook_fn hooks[] = { hook0, hook1, hook2, hook3,
-                                                 hook4, hook5, hook6, hook7 };
+                                                 hook4, hook5, hook6, hook7,
+                                                 hook8, hook9, hook10, hook11,
+                                                 hook12, hook13, hook14, hook15 };
     int i, added = 0;
 
     /* mod.c's hook is in already (test_table ran a mod). */
-    for (i = 0; i < 8; i++)
+    for (i = 0; i < 16; i++)
         added += recomp_exit_hook_add(hooks[i]);
-    CHECK(added == 7);
+    CHECK(added == 15);
     CHECK(recomp_exit_hook_add(hook0) == 1);    /* twice keeps one */
     recomp_exit_hook_run("test");
-    CHECK(s_hooks_run == 7);
+    CHECK(s_hooks_run == 15);
 }
 
 /* ---- 8. a mod off by mods.<name> takes its keys' warnings with it ---- */

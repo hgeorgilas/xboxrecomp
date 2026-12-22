@@ -10,13 +10,18 @@
  * options stay all zero, which is stock.
  *
  * Keys read here (docs/runtime/config.md):
- *   render.scale        1..4, internal resolution factor (Metal, D3D11)
+ *   render.scale        1 and up, internal resolution factor (Metal, D3D11,
+ *                       GLES); the GPU's texture limit lowers it
+ *                       (nv2a_host_set_max_dim)
  *   present.filter      nearest | linear | integer
  *   present.fullscreen  borderless desktop fullscreen at start
  *   present.pacing      sleep (the toolkit's default; a game may set its
  *                       own with enhance_cfg_set_code_default) | spin
  *                       (stock, the console-original timing): how lowered
  *                       guest spin waits wait (kernel_pacing.h)
+ *   present.vsync       stock | on | off: whether presents wait for the
+ *                       display (nv2a_host_vsync); stock is each
+ *                       presenter's own default
  *   display.aspect      4:3 (stock) or a wider W:H: Hor+ (Metal, D3D11)
  *   display.movie       black | fit | fill: full-screen movies with a wide aspect
  *
@@ -35,6 +40,8 @@
 #ifndef XBOX_ENHANCE_H
 #define XBOX_ENHANCE_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -48,11 +55,34 @@ extern "C" {
  * files and the environment apply). */
 int xbox_enhance_init(const char *root, const char *title);
 
+/* textures.pack's value to the file it names, into out: 0 for "none" or
+ * empty (no pack), else 1. An absolute path is taken as is, a relative
+ * one with a folder in it from the executable's directory; a bare file
+ * name ("hex.pack", as the menu's picker writes it) from the user's
+ * textures folder, then <exe dir>/textures, then the executable's
+ * directory. */
+int xbox_enhance_pack_path(const char *value, char *out, size_t n);
+/* The two folders the menu lists packs from, both absolute: the user's,
+ * a textures folder beside the config folder (the parent of
+ * enhance_cfg_user_dir, else <root>), and <exe dir>/textures. Either may
+ * be NULL. Returns 0. */
+int xbox_enhance_pack_dirs(char *user, char *exe, size_t n);
+
 /* present.pacing changed while the game runs (the in-game menu): mode is
  * XBOX_PACING_SPIN or XBOX_PACING_SLEEP (kernel_pacing.h), anything else is
  * ignored. Any thread; logs one line. The other live keys go through
  * nv2a_host_opts_request (nv2a_backend_common.h). */
 void xbox_enhance_set_pacing(int mode);
+
+/* Whether this is a Steam Deck: SteamDeck=1 (Steam's Game Mode) or the
+ * Deck's SMBIOS names (Valve Jupiter or Galileo; Linux's DMI, the Windows
+ * registry, which Proton fills from DMI). Needs no SDL nor video, so a
+ * game or host calls it before xbox_enhance_init for its own defaults:
+ *   if (xbox_host_is_deck())
+ *       enhance_cfg_set_code_default("present.vsync", "on");
+ * xbox_host_deck_board is the SMBIOS half alone (0 on macOS). */
+int xbox_host_is_deck(void);
+int xbox_host_deck_board(void);
 
 #ifdef __cplusplus
 }

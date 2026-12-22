@@ -59,12 +59,50 @@ extern "C" {
 /* PAD_CLOCK and PAD_QUIT: a game that gives them defaults tests
  * this first, since its public pin may predate them. */
 #define RECOMP_ENV_HAVE_PAD_CLOCK_ROW 1
+/* RUN_AHEAD is on at 64 when unset (it was opt-in). A game
+ * that runs better in the old lockstep gives D(RUN_AHEAD, "0") under this
+ * test, since its public pin may predate the row. */
+#define RECOMP_ENV_HAVE_RUN_AHEAD_DEFAULT 1
+/* OCC_CKPT_DEFER and OCC_SEMA_DEFER are on when unset (they
+ * were opt-in). A game that keeps one off gives D(OCC_SEMA_DEFER, "0")
+ * under this test, since its public pin may predate the rows. */
+#define RECOMP_ENV_HAVE_OCC_DEFER_DEFAULT 1
+/* GR_CALLBACKS (RECOMP_DEBUG=gr_callbacks) delivers D3D's InsertCallback
+ * methods, off when unset. A game whose title waits on one gives
+ * D(GR_CALLBACKS, "1") under this test, since its public pin may predate
+ * the row. */
+#define RECOMP_ENV_HAVE_GR_CALLBACKS_ROW 1
 
 #ifdef RECOMP_ENV_HAVE_GAME_KEYS
 #include "recomp_env_game.h"
 #endif
 #ifndef RECOMP_ENV_GAME_KEYS
 #define RECOMP_ENV_GAME_KEYS(X)
+#endif
+
+/* Third-party mod packages' rows (drop-in mods D7), after the game's, so
+ * neither the toolkit's ids nor the game's move when a package comes or
+ * goes. xboxrecomp_mods() (cmake/xboxrecomp_mods.cmake) defines
+ * RECOMP_ENV_HAVE_MOD_KEYS on this target, PUBLIC, and puts the CLI's
+ * generated recomp_env_mods.h on its include path; that header defines
+ * RECOMP_ENV_MOD_KEYS(X), same row format. A row's name is RECOMP_<ID> or
+ * RECOMP_<ID>_..., <ID> the package's id, so no package takes a toolkit or
+ * game key (the CLI checks). With the define set the header must be there:
+ * a build that silently lost a mod's rows would refuse its descriptor
+ * ("no env row") at run time instead. */
+#ifdef RECOMP_ENV_HAVE_MOD_KEYS
+#  if defined(__has_include)
+#    if !__has_include("recomp_env_mods.h")
+#      error "RECOMP_ENV_HAVE_MOD_KEYS is set but recomp_env_mods.h is not on the include path (xboxrecomp_mods(), XBR_MODS_ENV_HEADER)"
+#    endif
+#  endif
+#include "recomp_env_mods.h"
+#  ifndef RECOMP_ENV_MOD_KEYS
+#    error "recomp_env_mods.h does not define RECOMP_ENV_MOD_KEYS(X)"
+#  endif
+#endif
+#ifndef RECOMP_ENV_MOD_KEYS
+#define RECOMP_ENV_MOD_KEYS(X)
 #endif
 
 /* The opt-in enhancements layer (src/enhance/, XBOXRECOMP_ENHANCE=ON) adds
@@ -79,6 +117,10 @@ extern "C" {
     X(RENDER_SCALE,      CONFIG, "RECOMP_RENDER_SCALE",      NULL, "enhancements: render.scale, internal resolution factor (1 = stock)") \
     X(RENDER_ANISO,      CONFIG, "RECOMP_RENDER_ANISO",      NULL, "enhancements: render.aniso, anisotropic filtering on mipmapped textures, 0/1 (stock) or 2..16") \
     X(RENDER_SNAP_2D,    CONFIG, "RECOMP_RENDER_SNAP_2D",    NULL, "enhancements: render.snap_2d, above render.scale 1 2D batches sample textures on the guest grid, as at 1x (no seams between tiles, blockier 2D art) (1/0, default 0)") \
+    X(RENDER_AO,         CONFIG, "RECOMP_RENDER_AO",         NULL, "enhancements: render.ao, ambient occlusion on the 3D scene before the HUD, from the depth buffer (1/0, default 0)") \
+    X(RENDER_AO_STRENGTH, CONFIG, "RECOMP_RENDER_AO_STRENGTH", NULL, "enhancements: render.ao_strength, how dark full occlusion gets, 0.0 to 2.0 (default 1.5)") \
+    X(RENDER_AO_RADIUS,  CONFIG, "RECOMP_RENDER_AO_RADIUS",  NULL, "enhancements: render.ao_radius, the occlusion's reach in 480-line guest pixels, 2 to 32 (default 20)") \
+    X(RENDER_AO_SUITED,  CONFIG, "RECOMP_RENDER_AO_SUITED",  NULL, "enhancements: render.ao_suited, a game's config.default.toml sets false where AO does not suit the art (cel-shaded): the menu says so (1/0, default 1)") \
     X(DISPLAY_ASPECT,    CONFIG, "RECOMP_DISPLAY_ASPECT",    NULL, "enhancements: display.aspect, 4:3 (stock), 16:9, 16:10, 21:9") \
     X(DISPLAY_MOVIE,     CONFIG, "RECOMP_DISPLAY_MOVIE",     NULL, "enhancements: display.movie, the sides of a 4:3 movie or still on a wide display.aspect: black (default, pillarbox), fit (stretched to the width), fill (scaled to cover, top and bottom cropped)") \
     X(DISPLAY_HUD_ASPECT, CONFIG, "RECOMP_DISPLAY_HUD_ASPECT", NULL, "enhancements: display.hud_aspect, how wide the HUD reaches under a HUD mod on a wide display.aspect: display (default, the frame's edges) or W:H from 4:3 up") \
@@ -88,21 +130,45 @@ extern "C" {
     X(PRESENT_FULLSCREEN, CONFIG, "RECOMP_PRESENT_FULLSCREEN", NULL, "enhancements: present.fullscreen, borderless desktop fullscreen at start (1/0)") \
     X(PRESENT_PACING,    CONFIG, "RECOMP_PRESENT_PACING",    NULL, "enhancements: present.pacing, sleep (default: lowered spin waits sleep) or spin (stock busy-wait, the console-original timing)") \
     X(PRESENT_SURFACE,   CONFIG, "RECOMP_PRESENT_SURFACE",   NULL, "enhancements: present.surface, auto (default), window, internal") \
-    X(PRESENT_SHADER,    CONFIG, "RECOMP_PRESENT_SHADER",    NULL, "enhancements: present.shader, none (stock), crt-lottes, crt-lottes-fast, crt-hyllian, fsr, or a .slangp path") \
+    X(PRESENT_SHADER,    CONFIG, "RECOMP_PRESENT_SHADER",    NULL, "enhancements: present.shader, none (stock), crt-lottes, crt-lottes-fast, crt-hyllian, fsr, smaa, cas, or a .slangp path") \
     X(PRESENT_PROFILE,   CONFIG, "RECOMP_PRESENT_PROFILE",   NULL, "enhancements: present.profile, a shader profile's file name (config/shader-profiles/<name>.toml), or none; RECOMP_PRESENT_SHADER wins over it") \
     X(PRESENT_SHADER_LIB, CONFIG, "RECOMP_PRESENT_SHADER_LIB", NULL, "enhancements: present.shader_lib, the librashader library path (default: beside the executable)") \
     X(HOST_GAMESCOPE,    CONFIG, "RECOMP_HOST_GAMESCOPE",    NULL, "host: 1 when the launcher runs the game under gamescope (Steam Game Mode); present.surface=auto then means internal") \
     X(TEXTURES_PACK,     CONFIG, "RECOMP_TEXTURES_PACK",     NULL, "enhancements: textures.pack, a texture pack file (host-side texture replacements; unset = stock)") \
+    X(TEXTURES_GLYPHS,   CONFIG, "RECOMP_TEXTURES_GLYPHS",   NULL, "enhancements: textures.glyphs, a glyph file (.xrgl, xboxrecomp-cli enhance glyphs): glyph-cache pages the game writes as it runs drawn at render.scale (unset = stock)") \
+    X(TEXTURES_EDITS,    CONFIG, "RECOMP_TEXTURES_EDITS",    NULL, "enhancements: textures.edits, an edit pack layered over textures.pack (its entries win, new hashes added; unset = stock)") \
+    X(TEXTURES_STOCK,    CONFIG, "RECOMP_TEXTURES_STOCK",    NULL, "enhancements: textures.stock, a stock transcode cache (the game's own textures as ASTC, for GPUs without BC; GLES only); unset = stock decode") \
+    X(TEXTURES_ART,      CONFIG, "RECOMP_TEXTURES_ART",      NULL, "enhancements: textures.art, the pack's art entries (HUD pieces, other images), on (default) or off") \
     X(TEXTURES_FONT,     CONFIG, "RECOMP_TEXTURES_FONT",     NULL, "enhancements: textures.font, the pack's font-atlas entries, on (default) or off") \
     X(TEXTURES_TEXT,     CONFIG, "RECOMP_TEXTURES_TEXT",     NULL, "enhancements: textures.text, the pack's baked-text entries, on (default) or off") \
     X(TEXTURES_WORLD,    CONFIG, "RECOMP_TEXTURES_WORLD",    NULL, "enhancements: textures.world, the pack's world entries, on (default) or off") \
+    X(TEXTURES_DETILE,   CONFIG, "RECOMP_TEXTURES_DETILE",   NULL, "enhancements: textures.detile, world entries the pack marks detile = hex sample hex-tiled to hide their repeat, off (default) or on") \
     X(INPUT_PAD_SQUARE_LEFT,  CONFIG, "RECOMP_INPUT_PAD_SQUARE_LEFT",  NULL, "enhancements: input.pad_square_left, circle-to-square mapping of the left host stick so a full diagonal reads about (1,1) like the Duke's square gate (full diagonal movement), blended in from 0.7 of full so drift and partial tilts keep their length; ramped left-stick keys keep their diagonal at (1,1) too (1/0, default 0)") \
     X(INPUT_PAD_SQUARE_RIGHT, CONFIG, "RECOMP_INPUT_PAD_SQUARE_RIGHT", NULL, "enhancements: input.pad_square_right, the same for the right host stick (1/0, default 0)") \
     X(INPUT_CHORD_DELAY_MS, CONFIG, "RECOMP_INPUT_CHORD_DELAY_MS", NULL, "enhancements: input.chord_delay_ms, ms a host-action chord member is held back from the game after its press, 0 (default) to 100") \
+    X(AUDIO_VOLUME,      CONFIG, "RECOMP_AUDIO_VOLUME",      NULL, "enhancements: audio.volume, the master volume on the final mix, 0 to 100 percent (default 100: stock, no sample touched); the gain is the square of the fraction (50 = -12 dB); live from the menu's Audio page") \
     X(OVERLAY_STATS,     CONFIG, "RECOMP_OVERLAY_STATS",     NULL, "enhancements: overlay.stats, the stats strip (fps, frame ms, pacing, scale, backend) in the window's top right corner (1/0, default 0)") \
     X(OVERLAY_UI_SCALE,  CONFIG, "RECOMP_OVERLAY_UI_SCALE",  NULL, "enhancements: overlay.ui_scale, the menu's and the overlays' size over the automatic scale, 0.75 to 2 (default 1); live from the menu") \
     X(OVERLAY_UI_FIT,    CONFIG, "RECOMP_OVERLAY_UI_FIT",    NULL, "enhancements: overlay.ui_fit, what the overlay's automatic scale follows: display (default: the output height, never under the OS's UI scale or a handheld's density) or output (the output height alone); live from the menu") \
-    X(MENU,              CONFIG, "RECOMP_MENU",              NULL, "enhancements: menu.enabled, the in-game enhancements menu opened by the menu.open action (F10, guide+a, paddle1) (1/0, default 0)") \
+    X(OVERLAY_MENU_SIZE, CONFIG, "RECOMP_OVERLAY_MENU_SIZE", NULL, "enhancements: overlay.menu_size, the menu's size: compact (default: a panel at the left, the game beside it) or expanded (most of the window, over a dimmed game); R3 and the header's button flip it and write it at once") \
+    X(OVERLAY_MENU_HINTS, CONFIG, "RECOMP_OVERLAY_MENU_HINTS", NULL, "enhancements: overlay.menu_hints, where the menu shows the focused row's help: detail (default: a pane under the rows, or a column beside them when expanded; tooltip is read as detail), inline (under each row) or off; L3, F1 and the header's ? cycle it and write it at once") \
+    X(OVERLAY_THEME,     CONFIG, "RECOMP_OVERLAY_THEME",     NULL, "enhancements: overlay.theme, the overlay's colours: stock (default) or game (an accent and a tint from overlay.accent, the game's preset or the player's enhance/overlay/theme.toml, each colour held to its contrast guard; RECOMP_TRACE=overlay says which fell back to stock)") \
+    X(OVERLAY_ACCENT,    CONFIG, "RECOMP_OVERLAY_ACCENT",    NULL, "enhancements: overlay.accent, \"#RRGGBB\": the game theme's accent, over the game's preset (only with overlay.theme=game; unset = the preset's)") \
+    X(MENU,              CONFIG, "RECOMP_MENU",              NULL, "enhancements: menu.enabled, the in-game enhancements menu opened by the menu.open action (F10, guide+a, paddle1, back+left_thumb@400) (1/0, default 0)") \
+    X(PADREC_CLOCK,      CONFIG, "RECOMP_PADREC_CLOCK",      NULL, "pad recordings: padrec.clock, the clock an in-game record is timed by: auto (default: the game's pad_clock, else poll on the game's own pad poll, flip on the USB model when flips count, else poll), poll or flip") \
+    X(PADREC_START,      CONFIG, "RECOMP_PADREC_START",      NULL, "pad recordings: padrec.start, when a record or playback started from the menu begins: menu_close (default: as the menu closes) or now; the shortcuts start at once") \
+    X(OVERLAY_PADREC_HUD, CONFIG, "RECOMP_OVERLAY_PADREC_HUD", NULL, "pad recordings: overlay.padrec_hud, the strip that shows a record or playback: auto (default: sessions started in the game) or off") \
+    X(TOUCH_CONTROLS,    CONFIG, "RECOMP_TOUCH_CONTROLS",    NULL, "enhancements: touch.controls, the on-screen touch controls shown while no pad is connected: auto (default: on for iOS and Android, off elsewhere), on, off (iOS: the Connect a game controller banner instead)") \
+    X(TOUCH_OPACITY,     CONFIG, "RECOMP_TOUCH_OPACITY",     NULL, "enhancements: touch.opacity, the idle touch controls' alpha, 0.1 to 1.0 (default 0.5)") \
+    X(TOUCH_SCALE,       CONFIG, "RECOMP_TOUCH_SCALE",       NULL, "enhancements: touch.scale, the touch controls' size over their layout, 0.5 to 2.0 (default 1.0)") \
+    X(TILT_AXIS,         CONFIG, "RECOMP_TILT_AXIS",         NULL, "enhancements: tilt.axis, the stick axis tilt steering drives, the game's opt-in: none (default: tilt not offered), left_x, left_y, right_x, right_y; set in the game's config.default.toml") \
+    X(TILT,              CONFIG, "RECOMP_TILT",              NULL, "enhancements: tilt.enabled, steering by tilting the phone or tablet (Android and iOS, a game with tilt.axis set, an accelerometer) (1/0, default 0)") \
+    X(TILT_RANGE,        CONFIG, "RECOMP_TILT_RANGE",        NULL, "enhancements: tilt.range, degrees of tilt for full lock, 10 to 90 (default 30)") \
+    X(TILT_DEAD_ZONE,    CONFIG, "RECOMP_TILT_DEAD_ZONE",    NULL, "enhancements: tilt.dead_zone, degrees around the centre that steer nothing, 0 to 10 and 5 under tilt.range (default 2)") \
+    X(TILT_SMOOTHING,    CONFIG, "RECOMP_TILT_SMOOTHING",    NULL, "enhancements: tilt.smoothing, 0 (quickest, shakiest) to 1 (smoothest, slowest) (default 0.5)") \
+    X(TILT_INVERT,       CONFIG, "RECOMP_TILT_INVERT",       NULL, "enhancements: tilt.invert, tilt steers the other way (1/0, default 0)") \
+    X(INPUT_JOYSTICKS,   CONFIG, "RECOMP_INPUT_JOYSTICKS",   NULL, "enhancements: input.joysticks, wheels, pedals and other joysticks that are not gamepads, bound in [input.joy.<device>] or the menu, drive a Duke pad (1/0, default 1: the kill switch; a device with no binding does nothing)") \
+    X(PRELAUNCH,         CONFIG, "RECOMP_PRELAUNCH",         NULL, "enhancements: prelaunch.show, the launch page: the menu on its Start section before the game starts, Start game saves and boots (1/0; default 1 on Android, 0 elsewhere; needs menu.enabled)") \
     X(MODS_DESCRIBE,     CONFIG, "RECOMP_MODS_DESCRIBE",     NULL, "mods: json writes every mod's descriptor and resolved settings and bindings as JSON (schema 1) before the game starts, then exits; no mod init runs. Any other value is logged and ignored") \
     X(MODS_DESCRIBE_OUT, CONFIG, "RECOMP_MODS_DESCRIBE_OUT", NULL, "mods: the file RECOMP_MODS_DESCRIBE=json writes (replaced); unset = stdout. A Windows or Proton launcher needs it: the game has no stdout there")
 #else
@@ -116,19 +182,21 @@ extern "C" {
 #define RECOMP_ENV_KEYS(X) \
     /* ── config ─────────────────────────────────────────────────────── */ \
     X(PB_EXEC,           CONFIG, "RECOMP_PB_EXEC",           NULL, "pushbuffer executor (draws frames); default on, 0: off") \
-    X(PB_BACKEND,        CONFIG, "RECOMP_PB_BACKEND",        NULL, "executor backend: cpu (default), metal, d3d11, null") \
+    X(PB_BACKEND,        CONFIG, "RECOMP_PB_BACKEND",        NULL, "executor backend: cpu, metal, d3d11, gles, null; default d3d11 in the dxvk-native Linux build, gles in an Android GLES build (cpu when it has no ES 3 context), else cpu") \
     X(HEADLESS,          CONFIG, "RECOMP_HEADLESS",          NULL, "1: no window (SDL host); the template's Windows fatal-error dialog is skipped too") \
     X(WINDOW_SCALE,      CONFIG, "RECOMP_WINDOW_SCALE",      NULL, "window scale factor (SDL host and the Win32 framebuffer window, 1-8, default 2)") \
     X(FB_FULLSCREEN,     CONFIG, "RECOMP_FULLSCREEN",        NULL, "Win32 framebuffer window: 1 starts in borderless fullscreen (F11 / Alt+Enter toggle)") \
     X(D3D_PRESENT,       CONFIG, "RECOMP_D3D_PRESENT",       NULL, "Win32 framebuffer window: 1 presents through D3D11 instead of GDI (falls back to GDI on failure)") \
     X(CLOSE_KEEPS_RUNNING, CONFIG, "RECOMP_CLOSE_KEEPS_RUNNING", NULL, "Win32 framebuffer window: 1 closing the window only closes it; default ends the process") \
-    X(PRESENT_VSYNC,     CONFIG, "RECOMP_PRESENT_VSYNC",     NULL, "vsync: SDL host 0 = off (default on); D3D11 1 = on (default off)") \
+    X(PRESENT_VSYNC,     CONFIG, "RECOMP_PRESENT_VSYNC",     NULL, "vsync at present; with enhancements the env tier of present.vsync: stock (each path's own: SDL window and Metal layer on, D3D11 off), on or off, 1 = on, 0 = off; without the layer SDL host 0 = off (default on), D3D11 1 = on (default off)") \
     X(WINDOW_QUIT_AFTER, CONFIG, "RECOMP_WINDOW_QUIT_AFTER", NULL, "close the window after this many seconds") \
     X(FB_WINDOW,         CONFIG, "RECOMP_FB_WINDOW",         NULL, "Windows: show the framebuffer window (not beside the d3d11 backend)") \
     X(GAME_FILES,        CONFIG, "RECOMP_GAME_FILES",        NULL, "game files directory; the launcher sets it, the game's main.c has the default") \
     X(HDD_DIR,           CONFIG, "RECOMP_HDD_DIR",           NULL, "emulated hard disk: partition images, saves, caches (default: <data>/xboxrecomp/<title id>)") \
     X(SAVE_DIR,          CONFIG, "RECOMP_SAVE_DIR",          NULL, "root for the title's UDATA/TDATA/CACHE") \
     X(DXBC_CACHE,        CONFIG, "RECOMP_DXBC_CACHE",        NULL, "D3D11 compiled-shader (DXBC) cache: on (default, <hdd dir>/ShaderCache/dxbc), 0/off/false/no: off, or an absolute directory") \
+    X(GLES_CACHE,        CONFIG, "RECOMP_GLES_CACHE",        NULL, "OpenGL ES program-binary cache: on (default, <hdd dir>/ShaderCache/gles), 0/off/false/no: off, or an absolute directory") \
+    X(GLES_WARM,         CONFIG, "RECOMP_GLES_WARM",         NULL, "OpenGL ES shader warm-up: programs made on a compile thread from the game's warm list before the draw path needs them: on (default, list <hdd dir>/ShaderCache/gles-warm.txt), 0/off/false/no: off, or an absolute list file") \
     X(AC97_READY,        CONFIG, "RECOMP_AC97_READY",        NULL, "emulated APU and audio; default on (x86-64 Windows/Proton, macOS/Linux arm64), 0: off") \
     X(VBLANK,            CONFIG, "RECOMP_VBLANK",            NULL, "vblank interrupt: unset, empty or 0 off (default); paced the 60 Hz schedule with the KickOff ack watch; any other value the plain tick, which becomes the schedule when RECOMP_DISPATCH_GATE or RECOMP_FLIP_PACING is on") \
     X(TITLE_KEVENTS,     CONFIG, "RECOMP_TITLE_KEVENTS",     NULL, "1: a KEVENT the title builds itself gets a host event (upstream, default off)") \
@@ -152,7 +220,10 @@ extern "C" {
     X(PAD_DEADZONE,      CONFIG, "RECOMP_PAD_DEADZONE",      NULL, "stick deadzone, 0..32767 (default 0); input.pad_deadzone_left/_right (percent) win over it") \
     X(STEAM_GAME_ID,     CONFIG, "SteamGameId",              NULL, "set by Steam, read only: Steam launched the game; on the XInput backend (Windows, Proton) Steam Input may then stand between the pad and the game (xbox_InputSteamInput: maybe)") \
     X(STEAM_DECK,        CONFIG, "SteamDeck",                NULL, "set by Steam, read only: 1 on a Steam Deck; on the XInput backend Steam Input may then stand between the pad and the game (xbox_InputSteamInput: maybe)") \
+    X(STEAM_APP_ID,      CONFIG, "SteamAppId",               NULL, "set by Steam, read only: with SteamGameId, Steam started the game; on a Steam Deck neither set shows the outside-Steam warning (RECOMP_STEAM_HINT)") \
+    X(STEAM_HINT,        CONFIG, "RECOMP_STEAM_HINT",        NULL, "the warning (log line and overlay toast) that a Steam Deck game started outside Steam gets Steam's desktop controller layout (the pad as keys): 0/off/false/no never (the harnesses set 0), 1/on/true/yes always (a test off a Deck); default: on a Deck with neither SteamGameId nor SteamAppId set") \
     X(STDIO_LOG,         CONFIG, "RECOMP_STDIO_LOG",         NULL, "send stdout/stderr to this file") \
+    X(LOG_KEEP,          CONFIG, "LOG_KEEP",                 NULL, "launcher: the game logs (logs/game-*.log) kept, the run's own included (default 10; 1 or less: only the run's own); the shell launchers read it themselves, the iOS and Android entries (ios_host.m, android_host.c) through this row") \
     X(LOG_LEVEL,         CONFIG, "RECOMP_LOG_LEVEL",         "XBOX_LOG_LEVEL", "kernel log level, 0 (error) .. 4 (trace)") \
     X(AUDIO_BUF_SAMPLES, CONFIG, "RECOMP_AUDIO_BUF_SAMPLES", NULL, "audio output buffer size in samples") \
     X(AUDIO_BUF_COUNT,   CONFIG, "RECOMP_AUDIO_BUF_COUNT",   NULL, "audio output buffer count (default 4; XA2_NUM_BUFS_WINE under Wine)") \
@@ -161,11 +232,29 @@ extern "C" {
     X(CMDLINE,           CONFIG, "RECOMP_CMDLINE",           NULL, "launch-data command line handed to the title") \
     X(FMV_HOST,          CONFIG, "RECOMP_FMV_HOST",          NULL, "play the title's movies through the host player") \
     X(RASTER_THREADS,    CONFIG, "RECOMP_RASTER_THREADS",    NULL, "CPU raster threads, 1..16 (default: cores - 4)") \
+    X(APU_PACE_FRAMES,   CONFIG, "RECOMP_APU_PACE_FRAMES",   NULL, "0: pace the APU a period (8 voice frames) at a time, as before; default on: each 32-sample voice-processor frame is paced on its own, about 0.67 ms apart (upstream v0.18)") \
+    X(APU_SSL_ADVANCE,   CONFIG, "RECOMP_APU_SSL_ADVANCE",   NULL, "1: a stream voice goes on through an empty segment list to the other list and never replays a list it has played (default off; one title so far)") \
+    X(HEAP_SPLIT,        CONFIG, "RECOMP_HEAP_SPLIT",        NULL, "0: heap reuse hands a freed block over whole; default on: a block with 64 KB or more to spare is split") \
+    X(NT_VA_ALIGN,       CONFIG, "RECOMP_NT_VA_ALIGN",       NULL, "alignment of a kernel-chosen NtAllocateVirtualMemory address, a power of two 4096..65536 (default 65536, the console's; 4096: page-aligned, for a title whose small requests fragment the heap)") \
+    X(PHYS_RAM_ALIAS,    CONFIG, "RECOMP_PHYS_RAM_ALIAS",    NULL, "0: MmGetPhysicalAddress names a heap page by its identity; default on: by its alias in the first RAM mirror") \
+    X(VIDEO_WIDESCREEN,  CONFIG, "RECOMP_VIDEO_WIDESCREEN",  NULL, "1: XGetVideoFlags reports widescreen") \
+    X(VIDEO_480P,        CONFIG, "RECOMP_VIDEO_480P",        NULL, "1: XGetVideoFlags reports HDTV 480p") \
+    X(PS_TEXT_CACHE,     CONFIG, "RECOMP_PS_TEXT_CACHE",     NULL, "D3D8 combiners: 0 compiles every state, no shader reuse by HLSL text (default on)") \
     /* ── trace: RECOMP_TRACE=key[=value],... ─────────────────────────── */ \
     X(FLIP_LOG,          TRACE, "flip",            "RECOMP_FLIP_LOG",          "one line per flip, machine-readable") \
+    X(SKIP_TRACE,        TRACE, "skip",            NULL,                       "Metal and D3D11: one line per draw the backend skipped (the flip line's \"skipped\"): the flip it belongs to, why, prim, index count, program hash, guest batches") \
     X(PRESENT_TRACE,     TRACE, "present",         "RECOMP_PRESENT_TRACE",     "present-surface choices") \
     X(PRESENT_STATS,     TRACE, "present_stats",   "RECOMP_PRESENT_STATS",     "SDL host present statistics") \
+    X(AO_TRACE,          TRACE, "ao",              NULL,                       "render.ao every 300 flips: frames occluded, missed and refused, the depth fit (A, B, inlier share, W mode, scene depth), GPU passes") \
+    X(AO_FRAMES,         TRACE, "ao_frames",       NULL,                       "render.ao: one line per flip with the trigger's events (why each fired, the candidate's depth-writing draws, its target), the one occluded, the memo, the depth fit and the target shown") \
+    X(AO_VIEW,           DEBUG, "ao_view",         NULL,                       "=1: render.ao draws its occlusion map in place of the scene (white = open), for tuning") \
+    X(AO_FB_FORCE,       DEBUG, "ao_fb_force",     NULL,                       "=1: render.ao's memo one event high on every frame, so each frame at the low count ends one short and takes the flip's fallback pass (the early fire below the memo off); a repro for the fallback's look") \
+    X(AO_DUMP,           DEBUG, "ao_dump",         NULL,                       "=DIR[:FROM[:N]]: render.ao writes the 3D target before and after occlusion as DIR/ao-<flip>-{pre,post}.ppm (a fallback: prefb, postfb and snapfb, the copy at the event before) and the trigger state as DIR/ao-frames.txt, N frames (default 300) from flip FROM; heavy") \
     X(METAL_PROF,        TRACE, "metal_prof",      NULL,                       "Metal flip cost every 300 flips: GPU wait, readbacks, write-back, slot blit, hand-off, GPU time") \
+    X(PB_COST,           TRACE, "pb_cost",         NULL,                       "[PB-COST] line per flip: the walker's on_draw time by stage (setup, streams, aspect, pixel, draw...) in ms, with the CPU vertex-program runs; cycle-counter marks") \
+    X(PB_CENSUS,         TRACE, "pb_census",       NULL,                       "[PB-CENSUS] every 300 flips: batches a flip, distinct vertex and pixel shader keys (window, run, per flip), batches by combiner and fixed-function feature, stage modes, texture bytes decoded and their formats, render-to-texture binds and copies, write-backs by trigger, occlusion counts handed to the title; =all also a line every flip; =keys also each new combiner key and vertex program once (ps-key, vs-prog lines: tests/d3d8_glsl_split's GLSL_CENSUS_KEYS); Metal") \
+    X(D3D11_PROF,        TRACE, "d3d11_prof",      NULL,                       "D3D11 GPU time per flip from timestamp queries (read back a few flips late) and the Present call's time; a summary every 300 flips, =all also a [D3D11-PROF] line per flip") \
+    X(D3D11_CALLS,       TRACE, "d3d11_calls",     NULL,                       "[D3D11-CALLS] line per flip: the D3D11 context calls by kind (maps by buffer, binds, draws)") \
     X(METAL_TRACE,       TRACE, "metal",           NULL,                       "Metal render-target events: each decode sync and stale drop, with target, texture and flip; each new pitch-alias pair once") \
     X(METAL_SHADERS,     TRACE, "metal_shaders",   NULL,                       "Metal shader and pipeline builds: each MSL library and pipeline state with its ms, and a [metal] build line for every flip that built one or uploaded textures for 5 ms or more") \
     X(VSH_TRACE,         TRACE, "vsh",             "RECOMP_VSH_TRACE",         "vertex programs and their batches") \
@@ -176,7 +265,8 @@ extern "C" {
     X(TEX_STATE,         TRACE, "tex_state",       "RECOMP_TEX_STATE",         "texture-state methods seen, in the report") \
     X(BUMP_TRACE,        TRACE, "bump",            NULL,                       "[BUMP] line per distinct BUMPENVMAP stage setup (stage, input, matrix as stored, scale, offset, formats), with the flip; GPU backends") \
     X(TEX_PACK_TRACE,    TRACE, "tex_pack",        NULL,                       "texture pack misses every 600 flips: hash, size, format, count, candidate") \
-    X(TEX_MAG_TRACE,     TRACE, "tex_mag",         NULL,                       "Metal and D3D11: host pixels per source texel of each texture hash, an upper bound (occluded fragments count), at exit and into the tex_dump sidecars") \
+    X(GLYPHS_TRACE,      TRACE, "glyphs",          NULL,                       "textures.glyphs: one line per glyph-cache page composed at render.scale (cells found, unknown and scaled by xBR, empty)") \
+    X(TEX_MAG_TRACE,     TRACE, "tex_mag",         NULL,                       "Metal and D3D11: host pixels per source texel of each texture hash, an upper bound (occluded fragments count), and the repeats each draw spans per axis, at exit and into the tex_dump sidecars") \
     X(CLIP_TRACE,        TRACE, "clip",            "RECOMP_CLIP_TRACE",        "near-plane clipping, per triangle") \
     X(ZPASS_TRACE,       TRACE, "zpass",           "RECOMP_ZPASS_TRACE",       "occlusion report writes") \
     X(PB_EXEC_VERBOSE,   TRACE, "pb_verbose",      "RECOMP_PB_EXEC_VERBOSE",   "executor bring-up detail") \
@@ -189,21 +279,30 @@ extern "C" {
     X(HEAP_TRACE,        TRACE, "heap",            "RECOMP_HEAP_TRACE",        "=va: heap blocks covering that address") \
     X(FILE_TRACE,        TRACE, "file",            NULL,                       "[READ]/[WRITE] records per NtReadFile/NtWriteFile call: caller, buffer, offset, length, status and the first bytes") \
     X(KERNEL_SUMMARY,    TRACE, "kernel_summary",  NULL,                       "the 2 s [KERNEL] summary block: cumulative calls, the ordinal the tick landed on, esp, the six most-called ordinals") \
+    X(SUSPEND_TRACE,     TRACE, "suspend",         NULL,                       "[=va]: [SUSPEND] line once a second: per target thread, the NtSuspendThread/NtResumeThread (and Ke forms) calls that second and in all, the previous suspend counts they returned, and with va the guest dword there, now and at each target's last call") \
     X(KERNEL_LOG_BUDGET, TRACE, "kernel_budget",   "RECOMP_KERNEL_LOG_BUDGET", "=n: kernel log lines per call site (200)") \
     X(TRACE_BUDGET,      TRACE, "call_budget",     "RECOMP_TRACE_BUDGET",      "=n: call-trace line budget (400000)") \
     X(TRACE_ARGS,        TRACE, "call_args",       "RECOMP_TRACE_ARGS",        "=n: call trace prints n stack args") \
     X(TRACE_DEREF,       TRACE, "call_deref",      "RECOMP_TRACE_DEREF",       "call trace follows pointer args") \
     X(TRACE_PROFILE,     TRACE, "call_profile",    "RECOMP_TRACE_PROFILE",     "call profile; =n report interval") \
+    X(STORE_TRACE,       TRACE, "stores",          NULL,                       "=LO+LEN|LO-HI,...: guest stores into those ranges, in code lifted with --trace-stores (unset: the lift's defaults; 0: off); rows to stores_out") \
+    X(STORE_TRACE_OUT,   TRACE, "stores_out",      NULL,                       "=path: the store-trace file (store_trace.bin); read it with python -m tools.recomp.store_trace") \
+    X(STORE_TRACE_MAX,   TRACE, "stores_max",      NULL,                       "=n: store-trace rows before it stops (4194304, 128 MB; 0: no limit)") \
     X(IRQL_TRACE,        TRACE, "irql",            "RECOMP_IRQL_TRACE",        "first IRQL transitions") \
+    X(WAIT_LOG,          TRACE, "wait",            "RECOMP_WAIT_LOG",          "[WAIT] line per single-object guest wait that times out or lasts 500 ms or more: thread, handle, timeout, how long, result") \
     X(APU_TRACE,         TRACE, "apu",             "RECOMP_APU_TRACE",         "APU register and frame trace; [APU-IRQ] line every 5 s") \
     X(AUDIO_HOST,        TRACE, "audio_host",      NULL,                       "host audio playback vs wall clock; [AUDIO-HOST] starve lines (on with apu)") \
     X(APU_LOCK_TRACE,    TRACE, "apu_lock",        NULL,                       "APU model lock: [APU-LOCK] hold and wait histograms per holder every 5 s") \
+    X(APU_STREAM,        TRACE, "apu_stream",      NULL,                       "APU stream voices (SSL packet lists): [APU-SSL] line per SSL A/B the title submits (segments, frames, lead), per list the VP finishes, and per dry spell (a persist stream with no list to play); apu_stream=2 adds a line per PRD the title writes; also the per-voice [APU-VSTAT] stats, without the apu tier's register lines") \
     X(APU_RING,          TRACE, "apu_ring",        NULL,                       "looping APU buffers refilled by the title: [APU-RING] lead and stale-lap replays") \
     X(USB_TRACE,         TRACE, "usb",             "RECOMP_USB_TRACE",         "OHCI trace") \
     X(USB_STATS,         TRACE, "usb_stats",       "RECOMP_USB_STATS",         "OHCI summary line every 5 s") \
     X(INPUT_DIAG,        TRACE, "input_diag",      "RECOMP_INPUT_DIAG",        "input chain probe once a second") \
     X(KEY_TRACE,         TRACE, "key",             "RECOMP_KEY_TRACE",         "every key and mouse edge by binding name (first 200, then 1 in 50)") \
     X(MOUSE_TRACE,       TRACE, "mouse",           NULL,                       "mouse model per poll: counts in, stick out (first 200)") \
+    X(TOUCH_TRACE,       TRACE, "touch",           NULL,                       "touch controls: every finger capture and lift, each change of the published pad and of the show/hide state") \
+    X(JOY_TRACE,         TRACE, "joy",             NULL,                       "wheels and joysticks: devices listed, opened and closed (key, name, type, counts), each binding at config time, the as = joystick skips, and the capture's candidate axes") \
+    X(TILT_TRACE,        TRACE, "tilt",            NULL,                       "tilt steering: the sensors opened and closed, each change of who has the axis (tilt or the pad), and the steer once a second") \
     X(TITLE_STATS,       TRACE, "title",           NULL,                       "window title also shows FPS and draws, once a second") \
     X(CS_TRACE_CRT,      TRACE, "cs_crt",          "RECOMP_CS_TRACE_CRT",      "CRT critical sections; =all every one") \
     X(CS_WATCH,          TRACE, "cs_watch",        "RECOMP_CS_WATCH",          "=va: critical section at that address") \
@@ -237,11 +336,14 @@ extern "C" {
     X(PB_NULL_DRAW_US,   DEBUG, "null_draw_us",    "RECOMP_PB_NULL_DRAW_US",   "=us: null backend cost per draw") \
     X(PB_INJECT_STOP,    DEBUG, "pb_inject_stop",  "RECOMP_PB_INJECT_STOP",    "=n: stop every nth walk (test hook)") \
     X(PB_MLOG,           DEBUG, "pb_mlog",         NULL,                       "=flip: every method of that flip (subchannel, method, parameter) to stderr as [MLOG]") \
-    X(PB_MERGE,          DEBUG, "pb_merge",        NULL,                       "=0: draw every guest batch on its own, no merging of back-to-back triangle batches on a GPU backend") \
+    X(PB_MERGE,          DEBUG, "pb_merge",        NULL,                       "=0: draw every guest batch on its own, no merging of back-to-back triangle batches on a GPU backend; =narrow: merge only batches with nothing between them (no cull face changes or unchanged writes)") \
+    X(PB_MERGE_WHY,      DEBUG, "pb_merge_why",    NULL,                       "=1: per flip, the methods that ended held merge chains, the top five as [PB-MERGE] with the flip log's [PB-PERF] line") \
     X(FAST_KICK,         DEBUG, "fast_kick",       "RECOMP_FAST_KICK",         "=0: ack loop ticks at Sleep(1)") \
     X(KICK_EVENT,        DEBUG, "kick_event",      NULL,                       "=1: the ack loop sleeps until the guest pokes it instead of polling the KickOff every ~50 us (default off)") \
-    X(RUN_AHEAD,         DEBUG, "run_ahead",       NULL,                       "=N: the walker publishes GET as it walks and acks the KickOff flush with up to N segments (1 for any other value but 0) submitted past its walk; D3D's notify NOPs raise the PGRAPH interrupt (default off; docs/env.md)") \
-    X(KICK_NAP,          DEBUG, "kick_nap",        NULL,                       "=hybrid|timer|delay|spin: how the ack loop naps between its ~50 us polls (docs/env.md)") \
+    X(RUN_AHEAD,         DEBUG, "run_ahead",       NULL,                       "=N (1-1024): the walker publishes GET as it walks and acks the KickOff flush with up to N segments submitted past its walk; D3D's notify NOPs raise the PGRAPH interrupt. Unset: on at 64, off in the deterministic mode. =0 or =off (or a game default of 0): the old lockstep. A bare run_ahead, =on or any other non-number is depth 1, not 64 (docs/env.md)") \
+    X(GR_CALLBACKS,      DEBUG, "gr_callbacks",    NULL,                       "=1 or =on (any value not starting with 0, other than off): D3D's InsertCallback software methods (6 READ, 7 WRITE) are raised as the PGRAPH notify at any pacing, run-ahead or lockstep, deterministic or not; a title that counts frames in flight with a WRITE callback spins for good without them (Breakdown's default). Unset, empty, =0 or =off: not delivered (the default until the other games' goldens have run with them; docs/env.md)") \
+    X(HOST_CPUS,         DEBUG, "host_cpus",       NULL,                       "=mask (hex): the whole process on these logical CPUs from start (Windows; a Deck-shaped PC run: 0xFF = 4 cores, 8 threads); default every CPU") \
+    X(KICK_NAP,          DEBUG, "kick_nap",        NULL,                       "=hybrid|timer|delay|spin|yield|spindelay[:US]: how the ack loop naps between its ~50 us polls (docs/env.md)") \
     X(FORCE_RETURN,      DEBUG, "force_return",    "RECOMP_FORCE_RETURN",      "honour forced returns in the build") \
     X(TRAP_NULL,         DEBUG, "trap_null",       "RECOMP_TRAP_NULL",         "guest page zero faults") \
     X(DSP_ACK,           DEBUG, "dsp_ack",         "RECOMP_DSP_ACK",           "=va,...: zero these words (no APU)") \
@@ -256,7 +358,7 @@ extern "C" {
     X(GUEST_PRIORITY,    DEBUG, "guest_priority",  NULL,                       "=0: KeSetBasePriorityThread leaves host thread priorities alone and KeQueryBasePriorityThread reads 0; default 1: the title's priorities reach its host threads where they exclude (native Windows, not Wine, guest threads pinned to one core, guest CPU lock off); =2: everywhere (A/B)") \
     X(GUEST_QUANTUM,     DEBUG, "guest_quantum",   "RECOMP_GUEST_QUANTUM",     "=ms: a guest thread that has held the guest CPU (RECOMP_GUEST_LOCK) this long with another waiting hands it over at its next kernel call (default 4; 0: at every kernel call)") \
     X(GUEST_SCHED,       DEBUG, "guest_sched",     NULL,                       "=1: with the guest CPU lock on and guest_priority not 0, the guest CPU follows the title's thread priorities: a release goes to the highest-priority waiter, a holder that outranks every waiter keeps it, the priority query reads the stored value and another guest thread's suspend is counted guest-side (default 0: FIFO, priorities as guest_priority says)") \
-    X(CS_MODE,           DEBUG, "cs_mode",         "RECOMP_CS_MODE",           "=single: one lock for every guest lock") \
+    X(CS_MODE,           DEBUG, "cs_mode",         "RECOMP_CS_MODE",           "=single: one lock for every guest lock; =guest: the guest's own structure") \
     X(ASYNC_IO,          DEBUG, "async_io",        "RECOMP_ASYNC_IO",          "asynchronous file I/O") \
     X(UNIMPL_TRAP,       DEBUG, "unimpl_trap",     "RECOMP_UNIMPL_TRAP",       "stop at an unimplemented instruction") \
     X(D3D11_MEMO,        DEBUG, "d3d11_memo",      "RECOMP_D3D11_MEMO",        "=0: no D3D11 memo (state shadows, texture stages, stage-loop views)") \
@@ -273,7 +375,7 @@ extern "C" {
     X(METAL_POINT,       DEBUG, "metal_point",     "RECOMP_METAL_POINT",       "Metal point sampling") \
     X(METAL_NO_RTT,      DEBUG, "metal_no_rtt",    "RECOMP_METAL_NO_RTT",      "Metal decodes render targets from memory (implies metal_writeback=always)") \
     X(METAL_PRESENT,     DEBUG, "metal_present",   NULL,                       "=layer|readback: Metal window present, CAMetalLayer from GPU slots (default) or the old texture readback") \
-    X(METAL_HOST_DUMP,   DEBUG, "metal_host_dump", NULL,                       "=prefix: Metal host-size frame dumps (render.scale, display.aspect) as <prefix>host_NNNNN.bmp, every fb_dump_flips flip") \
+    X(METAL_HOST_DUMP,   DEBUG, "metal_host_dump", NULL,                       "=prefix: Metal host-size frame dumps (render.scale, display.aspect) as <prefix>host_NNNNN.png, every fb_dump_flips flip") \
     X(METAL_WRITEBACK,   DEBUG, "metal_writeback", NULL,                       "=lazy|always: Metal writes guest memory when a dump reads it (default) or at every flip") \
     X(METAL_FB_GUARD,    DEBUG, "metal_fb_guard",  NULL,                       "trap title reads of the last Metal present surface; a read switches to metal_writeback=always") \
     X(METAL_OCC,         DEBUG, "metal_occ",       "RECOMP_METAL_OCC",         "=sync|fixed: Metal occlusion mode") \
@@ -281,7 +383,21 @@ extern "C" {
     X(METAL_MSL_VERSION, DEBUG, "metal_msl_version", NULL, "=major.minor: Metal compiles its shaders at this MSL version instead of 3.0; 0 takes the OS default (much slower on macOS 27); an unknown version is ignored with a warning") \
     X(METAL_SHADER_DUMP, DEBUG, "metal_shader_dump", NULL, "=prefix: Metal writes each runtime shader's MSL to <prefix><kind>_<hash>.metal") \
     X(OCC_DELAY_US,      DEBUG, "occ_delay_us",    NULL,                       "=us: hold every visibility result back this long (test hook)") \
-    X(OCC_SETTLE_US,     DEBUG, "occ_settle_us",   NULL,                       "=us: per-frame wait for pending visibility results before settling them at a walk end, semaphore release or flip (8000; 0 none)") \
+    X(OCC_SETTLE_US,     DEBUG, "occ_settle_us",   NULL,                       "=us: per-frame wait for pending visibility results before settling them at a walk end, semaphore release or flip (8000, Android 0; 0 none)") \
+    X(OCC_SETTLE_SPIN,   DEBUG, "occ_settle_spin", NULL,                       "poll every pending visibility query in a loop during occ_settle_us instead of waiting on the GPU's fence or completion (the old settle, for an A/B)") \
+    X(OCC_BOOL,          DEBUG, "occ_bool",        NULL,                       "Metal and D3D11: every visibility result reaches the title as visible (0x10000) or 0, never a count, as a GLES backend's any-samples queries will (gles-backend D8); an A/B for what a title does with the counts") \
+    X(GLES_CAPS,         DEBUG, "gles_caps",       NULL,                       "=mali|floor: the GLES backend masks its driver's caps to the phone's measured set (no clip control: the 2z - w epilogue) or to bare OpenGL ES 3.0 (no copy image, border clamp, clip control or SSBOs), so Mesa runs the narrow paths (gles-backend D2)") \
+    X(GLES_PRESENT,      DEBUG, "gles_present",    NULL,                       "=sync: the GLES backend reads the flipped frame back for the window at its own flip, waiting for it, instead of a frame later (gles-backend D9); =pbo: a frame later through two pixel buffers even where a CPU-readable image exists (Android, P4); =readback: a frame later through the CPU-readable images; any value keeps a readback instead of Android's window images, which the presenter samples itself; for A/B and bring-up") \
+    X(GLES_D24S8,        DEBUG, "gles_d24s8",      NULL,                       "the GLES backend's depth buffers as DEPTH24_STENCIL8 instead of DEPTH32F_STENCIL8 (half the bytes a sample; 24-bit fixed-point z, so depth ties may resolve differently): a P4 measurement knob, off at stock") \
+    X(THREAD_PLACE,      DEBUG, "thread_place",    NULL,                       "=<role>:big|bigN|little[+...]: that host thread (guest-main, guest-worker, apu-frame, nv2a-ack, sdl-main, ...) on the cores with the highest sysfs cpu_capacity, on the n-th of them (bigN; unplaced when there are fewer), or on the others, where they differ (Linux, Android); =none: no placement. Default on Android: with RECOMP_GUEST_LOCK=1 guest-main:big0+guest-worker:big0+apu-frame:big1 (the guest threads on one big core, the APU frame thread on the other; with one big core it stays unplaced), without it guest-worker:little; nothing elsewhere") \
+    X(GLES_SALT,         DEBUG, "gles_salt",       NULL,                       "=word: the GLES backend adds a comment line naming it to every shader text, so no text is in the program cache or the driver's own (Android's EGL blob cache): a first-time compile on demand, for measuring the shader warm-up (gles-warmup); frames unchanged") \
+    X(GLES_DRAW,         DEBUG, "gles_draw",       NULL,                       "=elements: the GLES backend draws with glDrawElements, without the index range glDrawRangeElements gives the driver; for A/B") \
+    X(GLES_OCC_FENCE,    DEBUG, "gles_occ_fence",  NULL,                       "=test|pass|flip: where the GLES backend puts the barrier and fence after a visibility test: at its end (the default with an occlusion settle budget), shared at the pass end or flip (the default with occ_settle_us 0, Android), or only at the flip and the settle waits; counts are unchanged, only how soon they can be read; for A/B") \
+    X(GLES_STREAMS,      DEBUG, "gles_streams",    NULL,                       "=f4: the GLES backend expands every vertex input to float4 on the CPU, as before the stream planner (gles-backend 5.4), instead of copying the guest's own formats; for A/B") \
+    X(GLES_HOST_DUMP,    DEBUG, "gles_host_dump",  NULL,                       "=prefix: GLES host-size frame dumps (render.scale, display.aspect) as <prefix>host_NNNNN.png, every fb_dump_flips flip, as metal_host_dump") \
+    X(GLES_LOSE,         DEBUG, "gles_lose",       NULL,                       "=flip: the GLES backend destroys its context at that flip as a driver reset would, then makes a new one and reseeds its targets from guest memory (gles-backend D10); a test of the loss path") \
+    X(OCC_CKPT_DEFER,    DEBUG, "occ_ckpt_defer",  NULL,                      "a run-ahead checkpoint with a visibility result still pending holds the ack, and GET at the oldest owed report; a later checkpoint, the notify raise, a semaphore release, the walk end or the flip settles it (on by default, off unset or empty in the deterministic mode; =0 or =off off)") \
+    X(OCC_SEMA_DEFER,    DEBUG, "occ_sema_defer",  NULL,                       "a semaphore release with a visibility result still pending queues its write and wake instead of settling; the next settle (a checkpoint, the notify raise, the walk end, a release with nothing pending) writes the reports, then the queued words in order (on by default, off unset or empty in the deterministic mode; =0 or =off off)") \
     X(RT_ALIAS_CHECK,    DEBUG, "rt_alias_check",  NULL,                       "=0: Metal and D3D11 keep render targets whose guest memory the title rewrote (before rt-stale-alias)") \
     X(FB_VA,             DEBUG, "fb_va",           "RECOMP_FB_VA",             "=va: framebuffer window shows that address") \
     X(USB,               DEBUG, "ohci",            "RECOMP_USB",               "emulated OHCI/XID USB: the pad through the title's own XAPI driver (=0 off)") \
@@ -290,12 +406,14 @@ extern "C" {
     X(USB_NDP,           DEBUG, "usb_ndp",         "RECOMP_USB_NDP",           "=n: root-hub ports, 1..4") \
     X(PAD_PRESS,         DEBUG, "pad_press",       "RECOMP_PAD_PRESS",         "=mask: pulse these buttons (USB pad)") \
     X(FB_DUMP,           DEBUG, "fb_dump",         "RECOMP_FB_DUMP",           "=prefix: frame dumps (CPU/Metal, window)") \
+    X(DUMP_FORMAT,       DEBUG, "dump_format",     NULL,                       "=png|bmp: the format of every debug image dump (fb_dump, d3d11_dump, metal_host_dump, hud_capture, window shots, A/B and CPU texture images); png (the default) is lossless and a quarter of a BMP or less, bmp the old files (src/platform/img_dump.h)") \
+    X(DUMP_BUDGET_MB,    DEBUG, "dump_budget_mb",  NULL,                       "=MiB: the most bytes of image and texture dumps one run writes, then one [DUMP] line and no further dumps (default 2048 on macOS, else none; 0 none)") \
     X(FB_DUMP_AT,        DEBUG, "fb_dump_at",      "RECOMP_FB_DUMP_AT",        "=flips: fb_dump at these flips (up to 256 ranges)") \
     X(FB_DUMP_FLIPS,     DEBUG, "fb_dump_flips",   "RECOMP_FB_DUMP_FLIPS",     "=n: fb_dump every nth flip") \
     X(FB_DUMP_PROG,      DEBUG, "fb_dump_prog",    NULL,                       "=hash[,hash]: fb_dump the flips around the first draw of these vertex programs (hex, up to 16)") \
     X(FB_DUMP_PROG_BEFORE, DEBUG, "fb_dump_prog_before", NULL,                 "=n: fb_dump_prog flips kept before the trigger, 0..240 (default 30; CPU/Metal)") \
     X(FB_DUMP_PROG_AFTER, DEBUG, "fb_dump_prog_after", NULL,                   "=n: fb_dump_prog flips dumped from the trigger on, capped at 240 (default 60)") \
-    X(HUD_CAPTURE,       DEBUG, "hud_capture",     NULL,                       "=dir: the HUD mapping capture (hud_capture.h): capture.jsonl and one BMP per captured guest frame; records and changes nothing") \
+    X(HUD_CAPTURE,       DEBUG, "hud_capture",     NULL,                       "=dir: the HUD mapping capture (hud_capture.h): capture.jsonl and one picture per captured guest frame; records and changes nothing") \
     X(HUD_CAPTURE_AT,    DEBUG, "hud_capture_at",  NULL,                       "=from:count: hud_capture's guest frames (default 1:1, count up to 10000)") \
     X(HUD_CAPTURE_TABLE, DEBUG, "hud_capture_table", NULL,                     "=path: a HUD table (TOML) hud_capture loads and hooks itself, so a capture needs no mod; a table a mod registered wins") \
     X(FB_WINDOW_DUMP_EVERY, DEBUG, "fb_window_dump_every", "RECOMP_FB_WINDOW_DUMP_EVERY", "=n: window dump period") \
@@ -303,9 +421,11 @@ extern "C" {
     X(WINDOW_SHOT_PREFIX, DEBUG, "window_shot_prefix", "RECOMP_WINDOW_SHOT_PREFIX", "=prefix: window shot files") \
     X(RESET_PROBE,       DEBUG, "reset_probe",     NULL,                       "=flips (N, A-B or A-B/S, comma-separated): the stop probe (game-reset phase 0): at each flip, how long every guest thread takes to reach a point where a reset could stop it, one [RESET-PROBE] line per thread and a summary; nothing is stopped") \
     X(OPTS_AT,           DEBUG, "opts_at",         NULL,                       "=flip:key=value,...: live option requests at those flips, as the in-game menu makes them (scale, filter, fullscreen, aniso, movie, overscan, snap_2d, pacing)") \
+    X(PRELAUNCH_AT,      DEBUG, "prelaunch_at",    NULL,                       "=ms[,key=value...][,start|cancel]: the launch page (prelaunch.show) set those rows ms after it opens, then Start game (default) or Cancel, as a player would; for the Mac checks") \
     X(MOD_SET_AT,        DEBUG, "mod_set_at",      NULL,                       "=frame:key=value,...: mod settings changed live from the flip tick once the guest reaches that xbox_mod_frame count, as the Mods page does (needs the menu armed)") \
-    X(TEX_DUMP,          DEBUG, "tex_dump",        "RECOMP_TEX_DUMP",          "=dir: Metal and D3D11 write each uploaded texture once per texel hash as <hash>.xtd and <hash>.json, the hash a texture pack matches (docs/formats/texture-dump.md); the CPU rasteriser writes first-use BMPs with it as a file prefix instead") \
+    X(TEX_DUMP,          DEBUG, "tex_dump",        "RECOMP_TEX_DUMP",          "=dir: Metal and D3D11 write each uploaded texture once per texel hash as <hash>.xtd and <hash>.json, the hash a texture pack matches (docs/formats/texture-dump.md); the CPU rasteriser writes first-use images with it as a file prefix instead") \
     X(TEX_PACK_KEEP,     DEBUG, "tex_pack_keep",   NULL,                       "keep a pack entry's payload in RAM after its GPU upload, under the resident budget, for A/B") \
+    X(TEX_PACK_EXACT,    DEBUG, "tex_pack_exact",  NULL,                       "look pack entries up by the full texel hash only, without the level-0 fallback, for A/B") \
     X(TEX_DUMP_EVERY,    DEBUG, "tex_dump_every",  "RECOMP_TEX_DUMP_EVERY",    "=n: tex_dump every nth bind too") \
     X(VSH_DUMP,          DEBUG, "vsh_dump",        "RECOMP_VSH_DUMP",          "=prefix: vertex programs, raw, once each (every backend)") \
     X(VSH_CONST_DUMP,    DEBUG, "vsh_const_dump",  NULL,                       "=path: every program batch's constants c[0..191] with its flip, draw and program hash, one file (src/kernel/nv2a_vsh_cdump.h); stops at 256 MB") \
@@ -323,23 +443,27 @@ extern "C" {
     X(WATCHDOG_SECS,     DEBUG, "watchdog",        "RECOMP_WATCHDOG_SECS",     "=s: dump and exit after s seconds") \
     /* from upstream (merge of origin/main 1409a7d), appended */ \
     X(USB_PADS,          CONFIG, "RECOMP_USB_PADS",          NULL, "emulated USB pads plugged in, 1..4 (default 1)") \
-    X(PAD_SCRIPT,        DEBUG, "pad_script",      "RECOMP_PAD_SCRIPT",        "=ms:btn[+btn][:hold],... f<flip>:btn[:flips] or g<poll>:btn[:polls], <clock>:@open:<name>[:btn/period] anchors, <clock>:@end, or =@file: timed pad presses") \
+    X(PAD_SCRIPT,        DEBUG, "pad_script",      "RECOMP_PAD_SCRIPT",        "=ms:btn[+btn][:hold],... f<flip>:btn[:flips] or g<poll>:btn[:polls], <clock>:@open:<name>[:btn/period] anchors, <clock>:@end, <clock>:!<action>, =@file, or =@a.pad;@b.pad (a chain): timed pad presses") \
     X(PAD_LIVE,          DEBUG, "pad_live",        "RECOMP_PAD_LIVE",          "=file: press each line appended to it (btn[+btn][:hold], or f<flip>:/g<poll>: on the script's clock)") \
     X(PAD_RECORD,        DEBUG, "pad_record",      "RECOMP_PAD_RECORD",        "=file: write the pads' presses as a pad_script timed by flip or poll (pad_clock), ending in @end") \
     X(PAD_ANCHOR,        DEBUG, "pad_anchor",      NULL,                       "=text[|text...]: pad_record writes an anchor (f<flip>: or g<poll>:@open:<name>) for each open whose path holds one") \
     X(PAD_CLOCK,         DEBUG, "pad_clock",       NULL,                       "=poll: pad_record times its steps by the title's pad polls (g<poll>), with exact stick and analog values; =flip (default) by the walker's flip") \
     X(PAD_QUIT,          DEBUG, "pad_quit",        NULL,                       "once the pad script's last step (its @end, if it has one) has ended, close the window as its close button does (no window: exit hooks, then ExitProcess(0), on a thread of its own)") \
     X(KBM_SCRIPT,        DEBUG, "kbm_script",      NULL,                       "=file: inject key and mouse events on the pad poll (src/input/kbm_script.c); refused with RECOMP_INPUT_SCRIPT") \
+    X(TOUCH_TEST,        DEBUG, "touch_test",      NULL,                       "touch controls (touch.controls on): shown with a pad or keyboard present, and the left mouse button acts as a finger (layout and drawing on a Mac or the Deck)") \
+    X(TILT_NOGYRO,       DEBUG, "tilt_nogyro",     NULL,                       "tilt steering: the gyroscope is not opened, the accelerometer alone steers (a feel comparison, or a platform whose gyroscope axes disagree)") \
     X(PB_REPORT_MS,      TRACE, "pb_report_ms",    "RECOMP_PB_REPORT_MS",      "=ms: [PB] report / fb_dump interval (10000, min 100)") \
     X(DPC_PROF,          TRACE, "dpc",             NULL,                       "[DPCPROF] time per host-run DPC/ISR routine and its waits, under the 600-vblank line") \
     X(PACING_TRACE,      TRACE, "pacing",          NULL,                       "[PACING] flip intervals, vblank gaps, the flip hold (holds, held ms, timeouts, intervals), CPU and spin-wait sites every 600 flips; =all also every flip") \
     X(PROF,              TRACE, "prof",            NULL,                       "=hz (1: 250): sample every thread's pc in-process (Windows, Wine, macOS); report at exit, module offsets for the bench to symbolise (host_prof.h)") \
     X(PROF_DELAY,        TRACE, "prof_delay",      NULL,                       "=s: prof starts sampling after this many seconds (default 0)") \
+    X(PROF_DUR,          TRACE, "prof_dur",        NULL,                       "=s: prof samples for this many seconds, then writes its report without waiting for the exit (default 0: at exit)") \
     X(PROF_OUT,          TRACE, "prof_out",        NULL,                       "=path: prof's report (default recomp-prof.txt in the working directory)") \
     X(MEM_TRACE,         TRACE, "mem",             NULL,                       "=s (bare: 1): a [MEM] sample line (process RAM and GPU memory) every s seconds; the [MEM] exit line prints always (mem_stats.h)") \
     X(GUEST_CPU_TRACE,   TRACE, "guest_cpu",       "RECOMP_GUEST_CPU_TRACE",   "=ms: [GUEST] each hold of the guest CPU (RECOMP_GUEST_LOCK) longer than ms and where it ended (first 50, then one a second)") \
     X(VBLANK_CLOCK,      DEBUG, "vblank_clock",    NULL,                       "=ms: the old millisecond vblank schedule and timer loop (A/B)") \
     X(MENU_INPUT_TRACE,  TRACE, "menu_input",      NULL,                       "the enhancements menu's input: the device each event comes from, focus moves, pointer hits and clicks, tooltip shows and the text field's codepoints (overlay-revamp D3, D4)") \
+    X(OVERLAY_TRACE,     TRACE, "overlay",         NULL,                       "overlay.theme=game: one line per colour the contrast solver sent back to stock, with the seeds, the guard and its ratio (overlay-menu-rework D9)") \
     X(DETERMINISTIC,     DEBUG, "deterministic",   NULL,                       "virtual guest clock: every clock the title reads (performance counter, system, interrupt and tick time, rdtsc) and every timed wait runs on emulated vblanks, one 60 Hz period each, from a fixed 2004-01-01 epoch (src/kernel/guest_time.h)") \
     X(DET_TRACE,         DEBUG, "det_trace",       NULL,                       "=path: with deterministic and the guest lock, the scheduler's hand-offs, vblank steps and GPU catch-ups, one line each, and a hash of every 64 KB page of guest RAM at each step to path.pages (src/kernel/kernel_guest_det.c)") \
     X(DET_DUMP,          DEBUG, "det_dump",        NULL,                       "=S<n>|C<n>[,...]: with det_trace, all of guest RAM at that step or catch-up to path.<event>.ram (up to 16)") \
@@ -353,14 +477,18 @@ extern "C" {
     X(IRQ_SAFE_POINTS,   DEBUG, "irq_safe_points", "RECOMP_IRQ_SAFE_POINTS",   "=0: with RECOMP_DISPATCH_GATE, device interrupts run beside the gate holder after a hold-off (default with the gate: posted, run by the holder at its next kernel call, spin-wait yield or gate release; without the gate: off)") \
     X(IRQ_SAFE_MS,       DEBUG, "irq_safe_ms",     "RECOMP_IRQ_SAFE_MS",       "=ms: how long a posted interrupt waits for the holder's safe point before the [IRQ] wait log (default 250; again every second)") \
     X(IRQ_SAFE_FORCE,    DEBUG, "irq_safe_force",  "RECOMP_IRQ_SAFE_FORCE",    "=1: past irq_safe_ms, deliver beside the holder (A/B; reinstates the race)") \
-    X(DPC_ON_RAISE,      DEBUG, "dpc_on_raise",    "RECOMP_DPC_ON_RAISE",      "=0: with RECOMP_DISPATCH_GATE, DPCs queued by an interrupt wait for the timer thread's drain (default with the gate: a guest thread runs them on its next raise to DISPATCH or at its gate release, and KeInsertQueueDpc wakes the timer thread; without the gate: off)") \
+    X(DPC_ON_RAISE,      DEBUG, "dpc_on_raise",    "RECOMP_DPC_ON_RAISE",      "=0: with RECOMP_DISPATCH_GATE, DPCs queued by an interrupt wait for the timer thread's drain, and KeInsertQueueDpc leaves the thread asleep unless dpc_wake=1 (default with the gate: a guest thread runs them on its next raise to DISPATCH or at its gate release, and KeInsertQueueDpc wakes the timer thread; without the gate: off)") \
+    X(DPC_WAKE,          DEBUG, "dpc_wake",        "RECOMP_DPC_WAKE",          "=1: KeInsertQueueDpc wakes the kernel timer thread without RECOMP_DISPATCH_GATE too, so on the paced vblank loop a device's DPC runs at once instead of at the thread's next edge (an A/B for the paced titles without the gate; no effect on the unpaced loop, vblank_clock=ms or det mode). Default off: without the gate the drain takes no lock, so an immediate wake runs the DPC beside a title thread at DISPATCH; with the gate dpc_on_raise already wakes it") \
     X(PRESENT_STALE,     DEBUG, "present_stale",   NULL,                       "=n: a colour surface not drawn or cleared for n flips no longer sets the present size (default 120)") \
-    X(TEX_CACHE,         DEBUG, "tex_cache",       NULL,                       "=n: GPU texture-cache entries in use, 1..512 (default 512 on D3D11, 256 on Metal)") \
+    X(PACK_MIP_BIAS,     DEBUG, "pack_mip_bias",   NULL,                       "=x: the LOD bias, -2..2, of a texture-pack chain marked mip blend under a guest of one level (default -0.5, half a level sharper)") \
+    X(TEX_CACHE,         DEBUG, "tex_cache",       NULL,                       "=n: GPU texture-cache entries in use, 4..512 (default 512 on D3D11, 256 on Metal and OpenGL ES)") \
     X(ZBUF_SLOTS,        DEBUG, "zbuf_slots",      NULL,                       "=n: CPU raster depth/stencil buffers kept, by zeta offset and clip extent, 1..16 (default 8)") \
     /* ── the enhancements layer's keys (RECOMP_ENV_ENHANCE_KEYS, below) ── */ \
     RECOMP_ENV_ENHANCE_KEYS(X) \
     /* ── the game's own keys (RECOMP_ENV_GAME_KEYS, below) ──────────────── */ \
-    RECOMP_ENV_GAME_KEYS(X)
+    RECOMP_ENV_GAME_KEYS(X) \
+    /* ── third-party mod packages' keys (RECOMP_ENV_MOD_KEYS, above) ───── */ \
+    RECOMP_ENV_MOD_KEYS(X)
 
 typedef enum {
 #define RECOMP_ENV_ENUM_(id, tier, name, legacy, help) RENV_##id,

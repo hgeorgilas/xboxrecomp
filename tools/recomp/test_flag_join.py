@@ -101,3 +101,78 @@ def test_a_join_with_an_unknown_predecessor_is_not_guessed():
     from tools.recomp.translator import _edge_flag_plan
     assert _edge_flag_plan(None, set(), {}) is None
     assert _edge_flag_plan(None, {1, 2}, {1: ('cmp', []), 2: None}) is None
+
+
+def test_mixed_width_compares_join_on_each_edge():
+    # DOA3's "is this fighter in move list N" check reaches its jne from a
+    # cmp al,1 and a cmp ecx,eax; the fallback made the stage wall clamp
+    # skip both fighters every frame. js needs each compare's own sign bit.
+    # test ecx,ecx; jz narrow; cmp ecx,eax; jmp join; narrow: cmp al,1;
+    # join: jcc +1; inc eax; ret
+    code = translate(bytes.fromhex('85c9740439c1eb023c01' + '7501' + '40c3'))
+    assert code.count('_jf_0001000A = (CMP_NE(_fa, _fb)) ? 1 : 0;') == 2, code
+    assert 'if (_flags' not in code, code
+    code = translate(bytes.fromhex('85c9740439c1eb023c01' + '7801' + '40c3'))
+    assert '(uint32_t)(_fas) - (uint32_t)(_fbs)) >> 31' in code, code
+    assert '(uint8_t)(_fas) - (uint8_t)(_fbs)) >> 7' in code, code
+    assert 'if (_flags' not in code, code
+
+
+def test_ors_into_different_registers_join_on_each_edge():
+    # DOA3's title input ORs a pad mask into ecx on one path and edx on the
+    # other, then branches on ZF; the fallback acted on an unpressed START.
+    # test ecx,ecx; jz other; mov ecx,edx; or ecx,ebx; jmp join;
+    # other: or edx,ebx; join: jcc +1; inc eax; ret
+    for jcc, cond in (('74', '(_fa == 0)'), ('75', '(_fa != 0)')):
+        code = translate(bytes.fromhex('85c9740689d109d9eb0209da' + jcc + '0140c3'))
+        assert code.count(f'_jf_0001000C = ({cond}) ? 1 : 0;') == 2, code
+        assert 'if (_flags' not in code, code
+
+
+def test_zero_flag_join_reads_the_snapshot_after_a_move():
+    # BLiNX 1's Round 1 boss (0x3B590): rand() % 2 picks its hop direction.
+    # and eax,0x80000001; jns join; dec eax; or eax,-2; inc eax;
+    # join: mov eax,[esi+0x10]; je other; or eax,8; jmp out; other: and eax,-9; out: ret
+    # The and edge and the inc edge merge into one zero-flag state; the je
+    # must read their published result, not eax, which the mov reloaded.
+    code = translate(bytes.fromhex('250100008079054883c8fe408b4610740583c808eb0383e0f7c3'))
+    assert 'if ((_fa == 0)) goto' in code, code
+    assert 'if ((eax == 0))' not in code, code
+
+
+def test_zero_flag_join_snapshot_is_width_masked():
+    # The same shape at 8 bits: and al,1; jns join; dec al; or al,0xfe;
+    # inc al; join: mov al,[esi+0x10]; jne out; nop; out: ret
+    code = translate(bytes.fromhex('24017906fec80cfefec08a46107501' + '90c3'))
+    assert 'if ((_fa != 0)) goto' in code, code
+    assert 'LO8(eax) != 0' not in code, code
+    # both edges into the join publish the 8-bit result, masked: the and on
+    # the jns edge, the inc on the fall-through
+    assert ('_fa = (uint32_t)(LO8(eax)) & 0xFFu; _fas = (int32_t)(int8_t)(_fa);'
+            ' /* and result */') in code, code
+    assert ('_fa = (uint32_t)(LO8(eax)) & 0xFFu;\n'
+            '    _fas = (int32_t)(int8_t)(_fa); _fb = (_fa == 0x80u);'
+            ' /* inc result/SF/OF; CF unchanged */') in code, code
+
+
+def test_zero_flag_join_snapshot_at_16_bits():
+    # and ax,1; jns join; dec ax; or ax,-2; inc ax;
+    # join: mov ax,[esi+0x10]; je out; nop; out: ret
+    code = translate(bytes.fromhex('66250100' '7908' '6648' '6683c8fe' '6640'
+                                   '668b4610' '7401' '90' 'c3'))
+    assert 'if ((_fa == 0)) goto' in code, code
+    assert 'LO16(eax) == 0' not in code, code
+    assert ('_fa = (uint32_t)(LO16(eax)) & 0xFFFFu; _fas = (int32_t)(int16_t)(_fa);'
+            ' /* and result */') in code, code
+    assert ('_fa = (uint32_t)(LO16(eax)) & 0xFFFFu;\n'
+            '    _fas = (int32_t)(int16_t)(_fa); _fb = (_fa == 0x8000u);'
+            ' /* inc result/SF/OF; CF unchanged */') in code, code
+
+
+def test_zero_flag_join_feeds_a_setcc_after_a_move():
+    # The 32-bit shape with a sete in place of the je:
+    # and eax,0x80000001; jns join; dec eax; or eax,-2; inc eax;
+    # join: mov eax,[esi+0x10]; sete al; ret
+    code = translate(bytes.fromhex('250100008079054883c8fe40' '8b4610' '0f94c0' 'c3'))
+    assert 'SET_LO8(eax, ((_fa == 0)) ? 1 : 0)' in code, code
+    assert '(eax == 0)' not in code, code

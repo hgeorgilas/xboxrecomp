@@ -4,7 +4,10 @@ include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/msvc_atomic.cmake)
 # Cross-platform: the same kernel_pacing.c runs on both hosts, under each
 # host's own clock and wait primitives.
 set(CMAKE_C_STANDARD 11)
-add_subdirectory(../.. runtime)
+# Under tests/CMakeLists.txt the whole suite shares one runtime build.
+if(NOT TARGET xboxrecomp)
+    add_subdirectory(../.. runtime)
+endif()
 add_executable(spin_wait_test test_main.c)
 target_include_directories(spin_wait_test PRIVATE ../../src/kernel ../../src)
 target_link_libraries(spin_wait_test PRIVATE xboxrecomp)

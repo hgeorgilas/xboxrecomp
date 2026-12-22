@@ -24,7 +24,10 @@
  *              own vertices) only what the backend's merge_placed takes
  *              is merged: nothing without the hook or when it says no,
  *              the strips as stock when it says yes, which it is asked
- *              with the batch's program flag, 1 for a program batch;
+ *              with the batch's program flag, 1 for a program batch
+ *              and for a fixed-function one with a composite matrix sent,
+ *              whose synthesised program is in place for the question
+ *              (the merge-aspect fix);
  *              a no mid-chain draws the chain held so far and leaves
  *              that batch alone
  *   placed     nv2a_merge_placed takes only a settled 3D program batch
@@ -33,6 +36,23 @@
  *              batch from its own vertices) only what merge_placed takes
  *              is merged, as under Hor+; at scale 1, where the snap is
  *              off, batches merge as stock
+ *   faces      a cull face or front face change between batches (FRONT or
+ *              BACK, CW or CCW) keeps the chain: a batch that culls the
+ *              other winding joins wound the other way (first two vertices
+ *              of each triangle swapped), one that culls the same as is,
+ *              and the chain draws with its first batch's faces, the
+ *              stream's restored after; FRONT_AND_BACK, a face change
+ *              inside a batch and a cull enable change still end it.
+ * TRIANGLES, QUADS and FAN batches flip per
+ *              triangle too; a batch past the span after a face change
+ *              draws the chain under its faces and starts a new one under
+ *              the new faces; the walk's end and a transform constant run
+ *              draw a held flipped chain and restore the stream's faces
+ *   unchanged  a cull enable or vertex array offset / format write that
+ *              leaves the state as it is keeps the chain; one that changes
+ *              it ends the chain
+ *   narrow     with pb_merge=narrow (the second ctest, argument "narrow")
+ *              only batches with nothing between them merge
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -44,6 +64,10 @@
 
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 void nv2a_pb_exec_walk_end(void);
+void nv2a_pb_exec_prologue_state(uint32_t *methods, int *batch_pure,
+                                 int *fence_ref_next, uint32_t *held);
+uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
+                          const uint32_t *p, uint32_t n);
 
 /* The kernel library expects these from the title's generated code. */
 typedef void (*recomp_func_t)(void);
@@ -60,10 +84,27 @@ recomp_func_t recomp_lookup_manual(unsigned int va) { (void)va; return 0; }
 #define TEX0_OFF    0x1B00u     /* SET_TEXTURE_OFFSET(0) */
 #define TEX0_CTL0   0x1B0Cu     /* SET_TEXTURE_CONTROL0(0), bit 30 enables */
 #define XFORM_MODE  0x1E94u     /* SET_TRANSFORM_EXECUTION_MODE, 2: PROGRAM */
+#define COMPOSITE   0x0680u     /* SET_COMPOSITE_MATRIX(0) */
+#define CULL_ENABLE 0x0308u
+#define CULL_FACE   0x039Cu     /* 0x404 FRONT, 0x405 BACK, 0x408 both */
+#define FRONT_FACE  0x03A0u     /* 0x900 CW, 0x901 CCW */
+#define VA_OFF0     0x1720u     /* SET_VERTEX_DATA_ARRAY_OFFSET(0) */
+#define VA_FMT0     0x1760u     /* SET_VERTEX_DATA_ARRAY_FORMAT(0) */
+#define XFORM_CONST 0x0B80u     /* SET_TRANSFORM_CONSTANT(0) */
+#define DEPTH_TEST  0x030Cu     /* SET_DEPTH_TEST_ENABLE */
+#define LIGHTING    0x0314u     /* SET_LIGHTING_ENABLE */
+#define LIGHT_CTL   0x0294u     /* SET_LIGHT_CONTROL, bit 16 local eye */
+#define SPECULAR    0x03B8u     /* SET_SPECULAR_ENABLE */
+#define LIGHT_MASK  0x03BCu     /* SET_LIGHT_ENABLE_MASK, 2 bits a light, 3 spot */
+#define DEPTH_MASK  0x035Cu     /* SET_DEPTH_MASK */
+#define BLEND_EQ    0x0350u     /* SET_BLEND_EQUATION */
+#define BREAK_VB    0x1710u     /* BREAK_VERTEX_BUFFER_CACHE */
 
 #define MAX_DRAWS 16
 static struct {
     uint32_t prim, n, batches;
+    uint32_t cull, front;       /* the faces the executor drew with */
+    int dmask;                  /* and the depth mask */
     uint16_t idx[64];
 } s_draw[MAX_DRAWS];
 static int s_draws;
@@ -75,6 +116,9 @@ static void rec_on_draw(const struct nv2a_pb_draw *d)
         s_draw[s_draws].prim = d->prim;
         s_draw[s_draws].n = d->idx_count;
         s_draw[s_draws].batches = d->batches;
+        s_draw[s_draws].cull = nv2a_pb_vsh_state()->cull_face;
+        s_draw[s_draws].front = nv2a_pb_vsh_state()->front_face;
+        s_draw[s_draws].dmask = nv2a_pb_vsh_state()->depth_mask;
         memcpy(s_draw[s_draws].idx, d->idx,
                (d->idx_count < 64 ? d->idx_count : 64) * sizeof *d->idx);
     }
@@ -92,11 +136,13 @@ static const struct nv2a_pb_backend s_rec = {
  * when s_placed_seq is set, its call'th character, '1' for yes) and
  * records what it was asked. */
 static int s_placed, s_placed_calls, s_placed_program = -1;
+static int s_placed_ff;     /* the last call saw a synthesised program in place */
 static const char *s_placed_seq;
 static int rec_merge_placed(int program)
 {
     s_placed_calls++;
     s_placed_program = program;
+    s_placed_ff = (nv2a_pb_vsh_state()->prog_dwords & 0x80000000u) != 0;
     if (s_placed_seq)
         return s_placed_seq[s_placed_calls - 1] == '1';
     return s_placed;
@@ -140,7 +186,225 @@ static void build_xbe(uint8_t *xbe, size_t n)
     v = 0x00010800u ^ 0x5B6D40B6u; memcpy(xbe + 0x158, &v, 4); /* empty thunks */
 }
 
-int main(void)
+/* The faces and unchanged-write cases. narrow: pb_merge=narrow,
+ * where each of them draws its batches apart. */
+static void faces(int narrow)
+{
+    /* Strips of 4, 3 and 4 from 0, 4 and 7 under BACK, FRONT, BACK: the
+     * middle one culls the other winding, so it joins as (5 4 6). */
+    static const uint16_t flipped[] = {0, 1, 2, 2, 1, 3, 5, 4, 6, 7, 8, 9, 9, 8, 10};
+    static const uint16_t chain[] = {0, 1, 2, 2, 1, 3, 4, 5, 6, 7, 8, 9, 9, 8, 10};
+    static const uint16_t strip4[] = {0, 1, 2, 3};
+    static const uint16_t pair[] = {0, 1, 2, 2, 1, 3, 4, 5, 6};
+    static const uint16_t pairflip[] = {0, 1, 2, 2, 1, 3, 5, 4, 6};
+    static const uint16_t tris_flip[] = {0, 1, 2, 3, 4, 5, 7, 6, 8};
+    static const uint16_t fan_flip[] = {0, 1, 2, 0, 2, 3, 5, 4, 6, 6, 4, 7};
+    static const uint16_t far_flip[] = {0x2000, 0x2001, 0x2002, 0x2004, 0x2003, 0x2005,
+                                        0x2004, 0x2005, 0x2006};
+    const char *tag = narrow ? "narrow: " : "";
+    char what[96];
+
+#define CHECK(text, ok) (snprintf(what, sizeof what, "%s%s", tag, (text)), check(what, (ok)))
+    M(CULL_ENABLE, 1);
+    M(FRONT_FACE, 0x901);
+    M(CULL_FACE, 0x405);
+    M(VA_OFF0, 0x1000);
+    M(VA_FMT0, 0x1002);
+    M(BLEND, 0);
+
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(CULL_ENABLE, 1);                      /* as BLiNX 2 sends it, unchanged */
+    M(CULL_FACE, 0x404);
+    batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+    M(CULL_ENABLE, 1);
+    M(CULL_FACE, 0x405);
+    batch(NV_PRIM_TRIANGLE_STRIP, 7, 4);
+    M(CULL_FACE, 0x404);                    /* between batches: still held */
+    if (narrow) {
+        M(BLEND, 0);
+        CHECK("faces: every strip drawn on its own", s_draws == 3
+              && draw_is(0, NV_PRIM_TRIANGLE_STRIP, strip4, 4)
+              && s_draw[0].cull == 0x405 && s_draw[1].cull == 0x404);
+        M(CULL_FACE, 0x405);
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        M(VA_OFF0, 0x1000);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(BLEND, 0);
+        CHECK("unchanged: an unchanged write ends the chain", s_draws == 2);
+        return;
+    }
+    CHECK("faces: a cull face flip between strips keeps the chain held", s_draws == 0);
+    M(BLEND, 0);
+    CHECK("faces: one draw, the FRONT strip wound the other way",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, flipped, 15)
+          && s_draw[0].batches == 3);
+    CHECK("faces: drawn with the first strip's faces",
+          s_draws == 1 && s_draw[0].cull == 0x405 && s_draw[0].front == 0x901);
+    CHECK("faces: the stream's cull face is back after the draw",
+          nv2a_pb_vsh_state()->cull_face == 0x404);
+
+    /* Front face CW with cull FRONT culls what CCW with BACK does: same
+     * parity, joined as is. CW with BACK culls the other: flipped. */
+    M(CULL_FACE, 0x405);
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(FRONT_FACE, 0x900);
+    M(CULL_FACE, 0x404);
+    batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+    M(BLEND, 0);
+    CHECK("faces: CW+FRONT after CCW+BACK culls alike, joined as is",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, pair, 9)
+          && s_draw[0].cull == 0x405 && s_draw[0].front == 0x901);
+    M(CULL_FACE, 0x405);
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(FRONT_FACE, 0x901);
+    batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+    M(BLEND, 0);
+    CHECK("faces: a front face change alone flips the batch",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, pairflip, 9)
+          && s_draw[0].front == 0x900 && nv2a_pb_vsh_state()->front_face == 0x901);
+
+    /* A one-batch chain is drawn as it came, with its own faces, even after
+     * a face change that kept it held. */
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(CULL_FACE, 0x404);
+    M(BLEND, 0);
+    CHECK("faces: a lone held strip draws as it came with its faces",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLE_STRIP, strip4, 4)
+          && s_draw[0].cull == 0x405 && nv2a_pb_vsh_state()->cull_face == 0x404);
+    M(CULL_FACE, 0x405);
+
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(CULL_FACE, 0x408);
+    CHECK("faces: FRONT_AND_BACK ends the chain", s_draws == 1);
+    batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+    M(CULL_FACE, 0x405);
+    batch(NV_PRIM_TRIANGLE_STRIP, 7, 4);
+    M(BLEND, 0);
+    CHECK("faces: and from FRONT_AND_BACK a face change ends it too",
+          s_draws == 3 && s_draw[1].cull == 0x408);
+
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(BEGIN_END, NV_PRIM_TRIANGLE_STRIP);
+    M(CULL_FACE, 0x404);                    /* inside the next batch */
+    CHECK("faces: a face change inside a batch ends the chain", s_draws == 1);
+    M(DRAW_ARRAYS, (2u << 24) | 4u);
+    M(BEGIN_END, 0);
+    CHECK("faces: and that batch draws on its own", s_draws == 2
+          && s_draw[1].prim == NV_PRIM_TRIANGLE_STRIP && s_draw[1].cull == 0x404);
+    M(CULL_FACE, 0x405);
+
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(CULL_ENABLE, 0);
+    batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+    M(CULL_ENABLE, 1);
+    batch(NV_PRIM_TRIANGLE_STRIP, 7, 4);
+    M(BLEND, 0);
+    CHECK("faces: a cull enable change ends the chain", s_draws == 3);
+
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(VA_OFF0, 0x1000);
+    M(VA_FMT0, 0x1002);
+    batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+    M(VA_OFF0, 0x1000);
+    batch(NV_PRIM_TRIANGLE_STRIP, 7, 4);
+    M(BLEND, 0);
+    CHECK("unchanged: unchanged array offset and format writes keep the chain",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, chain, 15));
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(VA_OFF0, 0x2000);
+    batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+    M(VA_FMT0, 0x1012);
+    batch(NV_PRIM_TRIANGLE_STRIP, 7, 4);
+    M(BLEND, 0);
+    CHECK("unchanged: a new offset or format ends the chain", s_draws == 3);
+
+    /* Lists, fans and quads flip per triangle too: (4 5 6) (4 6 7) of the
+     * second batch join as (5 4 6) (6 4 7), a TRIANGLES (6 7 8) as (7 6 8). */
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLES, 0, 6);
+    M(CULL_FACE, 0x404);
+    batch(NV_PRIM_TRIANGLES, 6, 3);
+    M(BLEND, 0);
+    CHECK("faces: a flipped TRIANGLES batch joins wound the other way",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, tris_flip, 9)
+          && s_draw[0].cull == 0x405);
+    M(CULL_FACE, 0x405);
+    s_draws = 0;
+    batch(NV_PRIM_QUADS, 0, 4);
+    M(CULL_FACE, 0x404);
+    batch(NV_PRIM_QUADS, 4, 4);
+    M(BLEND, 0);
+    CHECK("faces: a flipped QUADS batch joins wound the other way",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, fan_flip, 12)
+          && s_draw[0].batches == 2 && s_draw[0].cull == 0x405);
+    M(CULL_FACE, 0x405);
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_FAN, 0, 4);
+    M(CULL_FACE, 0x404);
+    batch(NV_PRIM_TRIANGLE_FAN, 4, 4);
+    M(BLEND, 0);
+    CHECK("faces: a flipped FAN batch joins wound the other way",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, fan_flip, 12));
+    M(CULL_FACE, 0x405);
+
+    /* A batch past the span after a face change: the chain so far draws
+     * under its own faces, and a new one starts under the new faces, so a
+     * later BACK batch is the one that flips. */
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(CULL_FACE, 0x404);
+    batch(NV_PRIM_TRIANGLE_STRIP, 0x2000, 3);
+    CHECK("faces: past the span the held chain draws under its faces",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLE_STRIP, strip4, 4)
+          && s_draw[0].cull == 0x405 && nv2a_pb_vsh_state()->cull_face == 0x404);
+    M(CULL_FACE, 0x405);
+    batch(NV_PRIM_TRIANGLE_STRIP, 0x2003, 4);
+    M(BLEND, 0);
+    CHECK("faces: and the new chain starts under the new faces",
+          s_draws == 2 && draw_is(1, NV_PRIM_TRIANGLES, far_flip, 9)
+          && s_draw[1].cull == 0x404 && nv2a_pb_vsh_state()->cull_face == 0x405);
+
+    /* The walk's end and a transform constant run draw a held flipped
+     * chain too, and give the stream its faces back. */
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(CULL_FACE, 0x404);
+    batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+    nv2a_pb_exec_walk_end();
+    CHECK("faces: the walk's end draws the chain, faces restored",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, pairflip, 9)
+          && s_draw[0].cull == 0x405 && nv2a_pb_vsh_state()->cull_face == 0x404);
+    M(CULL_FACE, 0x405);
+    s_draws = 0;
+    batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+    M(CULL_FACE, 0x404);
+    batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+    {
+        static const uint32_t konst[4];
+        nv2a_pb_exec_run(0, XFORM_CONST, 0, konst, 4);
+    }
+    CHECK("faces: a constant run draws the chain, faces restored",
+          s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, pairflip, 9)
+          && s_draw[0].cull == 0x405 && nv2a_pb_vsh_state()->cull_face == 0x404);
+    M(CULL_FACE, 0x405);
+
+    M(VA_OFF0, 0);
+    M(VA_FMT0, 0);
+    M(CULL_ENABLE, 0);
+#undef CHECK
+}
+
+int main(int argc, char **argv)
 {
     static uint8_t xbe[0x1000];
     /* Strips of 4, 3 and 4 from 0, 4 and 7: (0 1 2) (2 1 3), (4 5 6),
@@ -161,6 +425,10 @@ int main(void)
     }
     nv2a_pb_set_backend(&s_rec);
     M(BLEND, 0);                            /* first method: the executor's setup */
+    if (argc > 1 && !strcmp(argv[1], "narrow")) {
+        faces(1);
+        goto done;
+    }
 
     draws0 = nv2a_pb_gpu_state()->draws;
     verts0 = nv2a_pb_gpu_state()->verts;
@@ -222,6 +490,71 @@ int main(void)
     check("walk end: the held chain is drawn",
           s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, chain, 15));
 
+    /* Writes held back between batches (merge_defer): depth writes turned
+     * on and straight back off between flakes, as BLiNX 1's snow does. */
+    {
+        uint32_t m0, m1, held;
+        int pure, fref;
+
+        M(DEPTH_MASK, 0);
+        M(BLEND_EQ, 0x8006);
+        nv2a_pb_exec_prologue_state(&m0, &pure, &fref, &held);
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        M(DEPTH_MASK, 1);
+        M(DEPTH_MASK, 0);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(BREAK_VB, 0);
+        M(BLEND_EQ, 0x8006);
+        batch(NV_PRIM_TRIANGLE_STRIP, 7, 4);
+        check("defer: writes that change nothing keep the chain held", s_draws == 0);
+        M(BLEND, 0);
+        check("defer: one TRIANGLES draw with the depth mask it had",
+              s_draws == 1 && draw_is(0, NV_PRIM_TRIANGLES, chain, 15)
+              && s_draw[0].batches == 3 && s_draw[0].dmask == 0);
+        nv2a_pb_exec_prologue_state(&m1, &pure, &fref, &held);
+        check("defer: a held-back write is counted once", m1 - m0 == 14);
+
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        M(DEPTH_MASK, 1);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 4);
+        M(BLEND, 0);
+        check("defer: a write that changes the state ends the chain first",
+              s_draws == 2 && draw_is(0, NV_PRIM_TRIANGLE_STRIP, strip4, 4)
+              && s_draw[0].dmask == 0 && s_draw[1].dmask == 1);
+
+        M(DEPTH_MASK, 0);
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(DEPTH_MASK, 1);
+        M(BLEND, 0);
+        check("defer: another method draws the chain, then the write lands",
+              s_draws == 1 && s_draw[0].dmask == 0
+              && nv2a_pb_vsh_state()->depth_mask == 1);
+
+        M(DEPTH_MASK, 0);
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(DEPTH_MASK, 1);
+        nv2a_pb_exec_walk_end();
+        check("defer: the walk's end draws the chain, then the write lands",
+              s_draws == 1 && s_draw[0].dmask == 0
+              && nv2a_pb_vsh_state()->depth_mask == 1);
+
+        M(DEPTH_MASK, 0);
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        M(DEPTH_MASK, 1);
+        batch(NV_PRIM_QUADS, 20, 4);
+        M(BLEND, 0);
+        check("defer: another primitive draws each with its own depth mask",
+              s_draws == 2 && s_draw[0].dmask == 0 && s_draw[1].dmask == 1);
+        M(DEPTH_MASK, 0);
+    }
+
     M(COLOR_OFF, 0x00100000u);
     M(TEX0_OFF, 0x00100000u);
     M(TEX0_CTL0, 1u << 30);
@@ -261,6 +594,10 @@ int main(void)
         o.aspect_h = 9;
         nv2a_host_opts_set(&o);
     }
+    /* The real gates refuse depth off first, and the walker spares a
+     * fixed-function batch the question then; the cases below ask with it
+     * on so the stand-in gate is reached. */
+    M(DEPTH_TEST, 1);
     s_draws = 0;
     batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
     batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
@@ -318,7 +655,96 @@ int main(void)
           s_placed_calls == 2 && s_placed_program == 1 && s_draws == 1
           && s_draw[0].prim == NV_PRIM_TRIANGLES);
     M(XFORM_MODE, 0);
+    /* A fixed-function batch with a composite matrix sent draws through
+     * its synthesised program, so it is asked with 1 and that program in
+     * place, then the stream's program is back; the probe leaves the
+     * fixed-function batch count to the draws. */
+    {
+        const struct nv2a_pb_vsh *v = nv2a_pb_vsh_state();
+        static uint32_t prog0[NV2A_VSH_SLOTS][4];
+        static float c0[NV2A_FF_LC_ROWS][4];
+        uint32_t ff0, dw0, long0;
+        int r;
+        for (r = 0; r < 16; r++)
+            M(COMPOSITE + 4u * (uint32_t)r, r % 5 ? 0u : 0x3F800000u);
+        s_placed = 1;
+        s_placed_calls = 0;
+        s_placed_program = -1;
+        s_placed_ff = 0;
+        s_draws = 0;
+        ff0 = v->batches_ff;
+        dw0 = v->prog_dwords;
+        memcpy(prog0, v->prog, sizeof prog0);
+        memcpy(c0, &v->c[NV2A_FF_LC_BASE], sizeof c0);
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        batch(NV_PRIM_TRIANGLE_STRIP, 7, 4);
+        check("aspect: a fixed-function batch held so far", s_draws == 0);
+        check("aspect: it is asked with program 1 and its program in place",
+              s_placed_calls == 3 && s_placed_program == 1 && s_placed_ff);
+        check("aspect: the stream's program is back after the question",
+              v->prog_dwords == dw0 && v->batches_ff == ff0);
+        check("aspect: its program slots and light rows are back too",
+              !memcmp(prog0, v->prog, sizeof prog0)
+              && !memcmp(c0, &v->c[NV2A_FF_LC_BASE], sizeof c0));
+        M(BLEND, 0);
+        check("aspect: fixed-function strips merge as stock", s_draws == 1
+              && draw_is(0, NV_PRIM_TRIANGLES, chain, 15)
+              && s_draw[0].batches == 3 && v->batches_ff == ff0 + 1);
+        s_placed = 0;
+        s_placed_calls = 0;
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(BLEND, 0);
+        check("aspect: a fixed-function no draws every batch on its own",
+              s_draws == 2 && draw_is(0, NV_PRIM_TRIANGLE_STRIP, strip4, 4)
+              && s_placed_calls == 2 && v->prog_dwords == dw0);
+        /* Depth off: not asked, so no program swap; drawn one by one. */
+        M(DEPTH_TEST, 0);
+        s_placed = 1;
+        s_placed_calls = 0;
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(BLEND, 0);
+        check("aspect: a fixed-function batch with depth off is not asked",
+              s_placed_calls == 0 && s_draws == 2 && v->batches_ff == ff0 + 5);
+        M(DEPTH_TEST, 1);
+        /* Eight local-eye spot lights with specular do not fit the slots:
+         * the probe says so without asking or counting, the batch is not
+         * held, and each draw skips it and counts it once. */
+        M(LIGHTING, 1);
+        M(LIGHT_MASK, 0xFFFF);
+        M(LIGHT_CTL, 0x10000);
+        M(SPECULAR, 1);
+        long0 = v->ff_too_long;
+        s_placed_calls = 0;
+        s_draws = 0;
+        batch(NV_PRIM_TRIANGLE_STRIP, 0, 4);
+        batch(NV_PRIM_TRIANGLE_STRIP, 4, 3);
+        M(BLEND, 0);
+        check("aspect: a fixed-function program too long is not held or asked",
+              s_placed_calls == 0 && s_draws == 0 && v->ff_too_long == long0 + 2
+              && v->prog_dwords == dw0);
+        M(LIGHTING, 0);
+        M(LIGHT_MASK, 0);
+        M(LIGHT_CTL, 0);
+        M(SPECULAR, 0);
+        /* The stream has no method that unsends the composite matrix; clear
+         * the walker's flag so the snap cases below are pass-through
+         * batches again. */
+        ((struct nv2a_pb_vsh *)v)->ff_composite = 0;
+    }
     nv2a_pb_set_backend(&s_rec);
+
+    {
+        struct nv2a_host_opts o = *nv2a_host_opts();
+        o.aspect_w = 0;
+        o.aspect_h = 0;
+        nv2a_host_opts_set(&o);
+    }
+    faces(0);
 
     {
         struct nv2a_host_opts o = *nv2a_host_opts();
@@ -380,6 +806,7 @@ int main(void)
               && !nv2a_merge_placed(1, 1, &gearly, 0) && !nv2a_merge_placed(1, 1, NULL, 0));
     }
 
+done:
     if (s_fail) {
         fprintf(stderr, "[pb_draw_merge] FAIL: %d check(s)\n", s_fail);
         return 1;

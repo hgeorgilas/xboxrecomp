@@ -6,10 +6,13 @@
  * site, and a run that never arms it (every golden: RECOMP_CONFIG=none)
  * allocates nothing, creates no UI context and bakes no atlas.
  *
- * Four layers, drawn in this order. Each has one writer at a time and the
+ * The layers, drawn in this order. Each has one writer at a time and the
  * presenting thread as its reader:
  *
  *   STATS   the presenting thread, at 2 Hz (nv2a_overlay_poll)
+ *   STATUS  the mods' status panels (enhance_mod_status.h)
+ *   PADREC  the pad recording strip (enhance_padrec.h)
+ *   TOUCH   the window's thread (the touch controls, fb_present_sdl.c)
  *   TOAST   the presenting thread, from a ring any thread pushes to
  *   MENU    the poll thread, or the flip tick, under the menu-step lock
  *   CURSOR  the presenting thread (phase 3F)
@@ -43,9 +46,13 @@ extern "C" {
 typedef struct mu_Context mu_Context;   /* third_party/microui/microui.h */
 
 /* In drawing order: the mods' status panels (enhance_mod_status.h) go
- * under the toasts and the menu, and the pointer over everything. */
+ * under the toasts and the menu, and the pointer over everything. The
+ * touch controls go over the strips and under the toasts and the menu. */
 enum nv2a_overlay_layer {
-    NV2A_OVL_STATS, NV2A_OVL_STATUS, NV2A_OVL_TOAST, NV2A_OVL_MENU, NV2A_OVL_CURSOR,
+    NV2A_OVL_STATS, NV2A_OVL_STATUS,
+    NV2A_OVL_PADREC,    /* the pad recording strip (pad-recording-ui R4) */
+    NV2A_OVL_TOUCH,     /* the on-screen touch controls (touch-controls D8) */
+    NV2A_OVL_TOAST, NV2A_OVL_MENU, NV2A_OVL_CURSOR,
     NV2A_OVL_COUNT
 };
 
@@ -66,6 +73,14 @@ struct nv2a_ovl_list {
     uint32_t layer;             /* enum nv2a_overlay_layer: a renderer's cache key */
     uint64_t gen, atlas_gen;    /* gen moves at every publish of the layer */
     uint32_t sum;               /* the writer's checksum; 0 when not set */
+    /* Only the vertices in [dirty_lo, dirty_hi) differ from the list
+     * published before this one (gen - 1), which had as many: a
+     * presenter that converted that one may convert only these. 0, nvtx
+     * when the writer does not say (every layer but the touch one). An
+     * empty range (0, 0 included) means nothing moved, so a list built by
+     * hand rather than through nv2a_overlay_build_publish must set the
+     * range, or a presenter keeps the previous list's vertices. */
+    uint32_t dirty_lo, dirty_hi;
 };
 
 /* The font atlas: premultiplied white (each texel's coverage in all four
@@ -146,6 +161,17 @@ void nv2a_overlay_display_mark_deck(struct nv2a_ovl_display *d, const char *stea
  * (the probe reads /sys's DMI on Linux, the BIOS registry key on Windows,
  * which Wine fills from the same DMI). Trailing whitespace is ignored. */
 int nv2a_overlay_is_deck_board(const char *vendor, const char *product);
+/* Whether to warn that the game runs outside Steam on a Steam Deck:
+ * Steam's desktop controller layout then turns the Deck's pad
+ * into keys (D-pad = arrows, A = Enter, B = Escape) unless the game was
+ * started from its Steam shortcut. deck: the machine is a Deck (SteamDeck=1
+ * or its SMBIOS names); game_id, app_id: SteamGameId and SteamAppId, which
+ * Steam sets for every game it starts, a non-Steam shortcut included;
+ * hint: RECOMP_STEAM_HINT, where 0/off/false/no (any case) never warns
+ * (the harnesses) and 1/on/true/yes always does (a test on another
+ * machine); any other value leaves the rule. */
+int nv2a_overlay_steam_hint_wanted(int deck, const char *game_id, const char *app_id,
+                                   const char *hint);
 /* The display the probe found, set directly (ctests); NULL forgets it. */
 void nv2a_overlay_set_display(const struct nv2a_ovl_display *d);
 int nv2a_overlay_armed(void);
@@ -169,6 +195,23 @@ const char *nv2a_overlay_game(void);
 
 /* Bit (1 << layer) per visible layer. One relaxed load. */
 uint32_t nv2a_overlay_visible(void);
+/* Whether the visible layers (a nv2a_overlay_visible() mask) want the
+ * output's own pixels: under present.surface=internal the presenter then
+ * draws at the output size instead of the frame's, so they are not
+ * resampled by the compositor. Only the menu does: it is open a
+ * short while and read closely. The stats strip, the pad-recording strip,
+ * toasts and status panels show in play, and holding the output for them
+ * would turn Steam's scaling and FSR off for as long as they are up. */
+int nv2a_overlay_wants_output(uint32_t visible);
+/* How long the output stays held after the menu closes. Closing the menu
+ * often shows a toast at once ("Saved") or reopens it; each switch of the
+ * surface costs a D3D11 swap chain resize, so a short tail keeps one hold
+ * across them. */
+#define NV2A_OVL_HOLD_MS 1500.0
+/* nv2a_overlay_wants_output with that tail: 1 while the menu is visible
+ * and for NV2A_OVL_HOLD_MS after it was last seen. *until is the caller's
+ * state (0 at start), now_ms any monotonic clock in ms. */
+int nv2a_overlay_hold_output(uint32_t visible, double now_ms, double *until);
 
 /* Composes STATS and TOAST when due, from the last placement. Returns a
  * value that moves whenever what the overlay would draw moves (a publish
@@ -208,6 +251,20 @@ void nv2a_overlay_to_output(int *x, int *y);
 void nv2a_overlay_to_window(int *x, int *y);
 void nv2a_overlay_view_fit(int ww, int wh, int ow, int oh, int r[4]);
 
+/* The placement inside the window's safe area: the notch, the Dynamic
+ * Island and the home indicator stay clear of the menu, the toasts and
+ * every other layer, as the touch controls already do. sa is the safe
+ * area (x, y, w, h) in window points, of a ww x wh point window shown as
+ * wpw x wph pixels; v is where the dw x dh output lands in the window
+ * (window pixels; any size 0 when the output is the window). r is the
+ * placement in output pixels, rounded inward. Where no edge is inset, r is
+ * the whole output, as is any input that cannot be mapped: SDL reports no
+ * inset on Windows, X11, Wayland and a windowed Mac, so their placement is
+ * unchanged. A fullscreen Mac window on a notched screen gets the notch's
+ * inset (SDL's Cocoa backend), as do iOS and Android. */
+void nv2a_overlay_safe_place(const int sa[4], int ww, int wh, int wpw, int wph, const int v[4],
+                             int dw, int dh, int r[4]);
+
 /* The presenter's name for the strip ("Metal", "D3D11", "SDL"). */
 void nv2a_overlay_set_presenter(const char *name);
 const char *nv2a_overlay_presenter(void);   /* NULL before the first present */
@@ -243,6 +300,52 @@ void nv2a_overlay_toast(const char *fmt, ...)
     __attribute__((format(printf, 1, 2)))
 #endif
     ;
+/* nv2a_overlay_toast shown for ms instead of 2 s (0: 2 s), for a line
+ * the player must read whole, such as a launch warning. */
+void nv2a_overlay_toast_for(unsigned ms, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+/* ── The touch controls (touch-controls D8) ──
+ *
+ * The TOUCH layer's one writer is the window's thread, which fills this
+ * snapshot from src/input's touch model (touch.h) and composes it here:
+ * the kernel never includes the input layer. Positions are output pixels
+ * of the placement out_w x out_h (0, 0: the placement's own size). */
+enum {
+    NV2A_OVL_TOUCH_BUTTON,      /* a round button */
+    NV2A_OVL_TOUCH_PILL,        /* a trigger, Black or White */
+    NV2A_OVL_TOUCH_STICK,       /* a ring and a knob */
+    NV2A_OVL_TOUCH_DPAD,        /* a cross of four arms */
+};
+enum { NV2A_OVL_TOUCH_THEME, NV2A_OVL_TOUCH_BLACK, NV2A_OVL_TOUCH_WHITE };
+#define NV2A_OVL_TOUCH_MAX 20
+struct nv2a_ovl_touch_item {
+    uint8_t kind;               /* NV2A_OVL_TOUCH_* */
+    uint8_t style;              /* NV2A_OVL_TOUCH_THEME, _BLACK, _WHITE */
+    uint16_t pressed;           /* held; the D-pad: its arms as the Duke's
+                                   bits (1 up, 2 down, 4 left, 8 right) */
+    int16_t src;                /* the glyph: an InputSource or NV2A_OVL_SRC_*, 0 none */
+    uint16_t icon;              /* or an icon (NV2A_OVL_ICON_*), 0 none */
+    const char *label;          /* or a word (Black, White), NULL none */
+    float x, y, r;              /* centre and radius (a pill: half its width) */
+    float kx, ky;               /* a stick's knob, -1..1 of its travel, y down */
+};
+struct nv2a_ovl_touch {
+    int n;
+    float opacity;              /* touch.opacity: the idle controls' alpha */
+    uint32_t out_w, out_h;
+    struct nv2a_ovl_touch_item it[NV2A_OVL_TOUCH_MAX];
+};
+/* Compose t into the TOUCH layer and show it; NULL hides the layer. A
+ * no-op while the layer is not armed. Returns the list's checksum, which
+ * is also its list.sum: FNV over the sums of the pieces it was copied from
+ * (nv2a_overlay_touch.c), not nv2a_overlay_list_sum. A snapshot that
+ * would change nothing publishes no list and returns the last list's sum.
+ * 0 when nothing was published (NULL, disarmed). */
+uint32_t nv2a_overlay_touch_draw(const struct nv2a_ovl_touch *t);
 
 /* ── Low level: the back slot itself (the converter and the ctest) ── */
 
@@ -254,6 +357,7 @@ struct nv2a_ovl_build {
     uint32_t cap_vtx, cap_idx, cap_cmd;
     uint32_t out_w, out_h;
     int cut;                    /* set when a command did not fit */
+    uint32_t dirty_lo, dirty_hi;    /* nv2a_ovl_list's; build_begin: all */
 };
 struct nv2a_ovl_build *nv2a_overlay_build_begin(enum nv2a_overlay_layer l,
                                                 uint32_t out_w, uint32_t out_h);

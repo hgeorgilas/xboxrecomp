@@ -226,14 +226,14 @@ def list_categories(translator):
 
 
 def _report_unimplemented(stats):
-    """List the mnemonics that were emitted as TODO comments.
+    """List the mnemonics emitted with RECOMP_UNIMPL runtime markers.
 
-    An unimplemented instruction is not a build error -- it is a comment, and
-    the generated function keeps running with whatever the destination already
-    held. That is the worst kind of failure: it looks like it worked. Wreckless
-    booted for weeks with `bsf eax, ecx` translated to nothing, which made the
-    CRT heap's free-list bitmap scan return its own argument and hand out the
-    address of an empty list head.
+    An unimplemented instruction is not a build error. Its effects remain a
+    no-op, but the generated function calls RECOMP_UNIMPL with the instruction
+    and guest address before it continues. The runtime can therefore report or
+    trap the omission. Wreckless booted for weeks with `bsf eax, ecx`
+    translated to nothing, which made the CRT heap's free-list bitmap scan
+    return its own argument and hand out the address of an empty list head.
 
     Sorted by count, with one example address each so the caller can go and
     look at it.
@@ -242,7 +242,8 @@ def _report_unimplemented(stats):
     if not unimplemented:
         return
     total = sum(len(a) for a in unimplemented.values())
-    print(f"{total} instruction(s) unimplemented, emitted as no-op comments "
+    print(f"{total} instruction(s) unimplemented, emitted as RECOMP_UNIMPL "
+          f"runtime calls "
           f"({len(unimplemented)} distinct mnemonics):", file=sys.stderr)
     ranked = sorted(unimplemented.items(),
                     key=lambda kv: (-len(kv[1]), kv[0]))
@@ -322,6 +323,23 @@ def main():
                         help="JSON list of addresses to emit an entry trace "
                              "for (RECOMP_TRACE_ENTER). For bring-up: shows "
                              "which call in an init chain is not returning")
+    parser.add_argument("--trace-stores", metavar="RANGES", nargs="?",
+                        const="", default=None,
+                        help="Bracket every guest store that can leave the "
+                             "stack with a range check that logs a hit "
+                             "(templates/runtime/recomp_store_trace.h): guest "
+                             "va, address, size, value and function. RANGES "
+                             "(LO+LEN or LO-HI, comma-separated) is the "
+                             "default; RECOMP_TRACE=stores=... overrides it at "
+                             "run time. Debug only: off, the output is "
+                             "unchanged. Blind spots: esp-relative stores "
+                             "and pushes, writes by manual code, mods, "
+                             "kernel HLE and DMA. A failed cmpxchg logs "
+                             "the unchanged value, as the locked write-back "
+                             "does")
+    parser.add_argument("--trace-stores-functions", metavar="FILE",
+                        help="JSON list of function addresses: --trace-stores "
+                             "instruments only these")
     parser.add_argument("--force-return", metavar="ADDR=VALUE",
                         action="append", default=[],
                         help="Make a function hand its callers a constant "
@@ -373,6 +391,17 @@ def main():
                              "gen/recomp_names.h)")
 
     args = parser.parse_args()
+
+    trace_stores_functions = None
+    if args.trace_stores_functions:
+        if args.trace_stores is None:
+            print("WARNING: --trace-stores-functions does nothing without "
+                  "--trace-stores", file=sys.stderr)
+        trace_stores_functions = _load_addrs(args.trace_stores_functions)
+        if not trace_stores_functions and args.trace_stores is not None:
+            print(f"WARNING: {args.trace_stores_functions} lists no "
+                  "function: --trace-stores instruments nothing",
+                  file=sys.stderr)
 
     spin_waits = None
     if args.spin_waits:
@@ -458,6 +487,8 @@ def main():
         spin_waits=spin_waits,
         back_edge_yield=args.back_edge_yield,
         entry_stubs=args.entry_stubs,
+        trace_stores=args.trace_stores,
+        trace_stores_functions=trace_stores_functions,
     )
     translator.observed_seeds = _load_observed_seeds(args.seeds)
 
@@ -709,8 +740,11 @@ def _write_flag_fallbacks(translator, output_dir):
     with open(path, "w", newline="\n") as f:
         json.dump(doc, f, indent=1)
         f.write("\n")
+    joins = doc["join_eflags"]
     print(f"Flag fallbacks: {doc['unique_sites']} unique sites "
-          f"({doc['emitted']} emitted), {doc['joins']} at joins ({path})",
+          f"({doc['emitted']} emitted), {doc['joins']} _flags at joins; "
+          f"{joins['blocks']} g_eflags joins, {joins['partial']} with an "
+          f"unassigned edge; {doc['live_unassigned']} live unassigned ({path})",
           file=sys.stderr)
     if doc["observed_functions"]:
         print("  in observed seeds: " + ", ".join(doc["observed_functions"]),

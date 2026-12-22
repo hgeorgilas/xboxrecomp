@@ -3,7 +3,8 @@
 # checksums of fixed frames, layout at 720 and 2160 lines, the layers'
 # publish, hide and visible mask, toast expiry, two writers and a reader,
 # the menu try-lock, the overflow cut, inert stats, the disarmed state and
-# the window-to-output view the pointer maps through.
+# the window-to-output view the pointer maps through, and the touch
+# controls' layer.
 # POSIX (pthreads):
 #   cmake -S tests/overlay -B build/overlay
 #   cmake --build build/overlay && ctest --test-dir build/overlay
@@ -20,13 +21,14 @@ set(XR_ROOT ${CMAKE_CURRENT_LIST_DIR}/../..)
 set(XR_SRC ${XR_ROOT}/src)
 set(XR_TP ${XR_ROOT}/third_party)
 set(_fonts "${XR_TP}/fonts/atkinson-hyperlegible/AtkinsonHyperlegible-Regular.ttf"
+           "${XR_TP}/fonts/atkinson-hyperlegible/AtkinsonHyperlegible-Bold.ttf"
            "${XR_TP}/lucide/lucide-subset.ttf" "${XR_TP}/kenney-input/xbr-input.ttf")
 string(REPLACE ";" "|" _fonts_arg "${_fonts}")
 set(_fonts_c "${CMAKE_CURRENT_BINARY_DIR}/nv2a_overlay_fonts.c")
 add_custom_command(
     OUTPUT "${_fonts_c}"
     COMMAND ${CMAKE_COMMAND} "-DOUT=${_fonts_c}"
-            "-DNAMES=nv2a_ovl_font_regular|nv2a_ovl_font_icons|nv2a_ovl_font_input"
+            "-DNAMES=nv2a_ovl_font_regular|nv2a_ovl_font_bold|nv2a_ovl_font_icons|nv2a_ovl_font_input"
             "-DFILES=${_fonts_arg}"
             -P "${XR_ROOT}/cmake/embed_files.cmake"
     DEPENDS ${_fonts} "${XR_ROOT}/cmake/embed_files.cmake"
@@ -40,6 +42,7 @@ add_executable(overlay_test test_main.c
     ${XR_SRC}/kernel/nv2a_overlay_font.c
     ${XR_SRC}/kernel/nv2a_overlay_glyph.c
     ${XR_SRC}/kernel/nv2a_overlay_ref.c
+    ${XR_SRC}/kernel/nv2a_overlay_touch.c
     ${XR_SRC}/kernel/nv2a_stats.c
     ${_vendored} "${_fonts_c}")
 target_include_directories(overlay_test PRIVATE ${XR_SRC}/kernel ${XR_TP}/microui ${XR_TP}/stb)

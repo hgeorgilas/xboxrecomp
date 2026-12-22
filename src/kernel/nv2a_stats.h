@@ -69,7 +69,10 @@ void nv2a_stats_flip_(uint32_t draws, uint64_t now_ns);
 
 struct nv2a_stats_snap {
     uint64_t count[NV2A_STAT_COUNT];
-    uint64_t pack_hits, pack_misses;
+    /* pack_top_hits: of pack_hits, those found by level 0 alone. */
+    uint64_t pack_hits, pack_top_hits, pack_misses;
+    /* The stock transcode cache's hits (textures.stock), by level 0 apart. */
+    uint64_t stock_hits, stock_top_hits;
     /* Frame times of the flips in the last second of the ring. */
     unsigned frames;
     float ms_avg, ms_max;

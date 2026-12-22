@@ -40,6 +40,7 @@
 
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "nv2a_pb_state.h"
+#include "nv2a_pb_cost.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -62,6 +63,8 @@ uint32_t nv2a_pb_scan_stops(void) { return s_tot_stops; }
 /* Executing is opt-in separately from surveying: a survey is read-only, while
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+extern uint32_t nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
+                                 const uint32_t *params, uint32_t n);
 extern void nv2a_pb_exec_report(void);
 extern uint32_t nv2a_pb_exec_semaphore_last_value(void);
 extern uint32_t nv2a_pb_exec_semaphore_releases(void);
@@ -296,6 +299,12 @@ static int s_noninc;
  * lives in this walk alone. */
 static int s_in_call;
 int nv2a_pb_scan_in_call(void) { return s_in_call; }
+/* The top-level word the walk last started on, a method header or a call:
+ * all before it has been executed, so GET may stand there. The executor
+ * keeps the one of its oldest owed report, where a checkpoint that defers
+ * on it stops GET. */
+static uint32_t s_top_va;
+uint32_t nv2a_pb_scan_top_va(void) { return s_top_va; }
 
 /* RECOMP_DEBUG=run_ahead (xbox_memory_layout.c): called at a method header
  * of the top level every NV2A_PB_CHECKPOINT_WORDS words or more, with the
@@ -322,10 +331,17 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         s_scan_enabled = recomp_env(RENV_PB_SCAN) != NULL;
     if (!(s_scan_enabled || s_exec_enabled) || end_va == start_va)
         return;
+    /* GET as the title holds it: a GET_REPORT that a method carried over
+     * from the last walk runs first must not latch that walk's header,
+     * behind the GET its end stored. */
+    s_top_va = start_va;
     if (s_exec_enabled) {
         extern void nv2a_pb_exec_walk_begin(void);
+        uint64_t t;
         nv2a_pb_perf_scan_begin();
+        t = nv2a_pb_cost_start();
         nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
+        nv2a_pb_cost_add(t, NV2A_COST_D_WALK);
     }
     /* Test hook: RECOMP_PB_INJECT_STOP=N stops every Nth walk at its first
      * word, so the recovery from a stop can be seen without a real desync.
@@ -337,6 +353,12 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
     if (inject > 0 && s_tot_segments && s_tot_segments % (uint32_t)inject == 0)
         why = "injected (RECOMP_DEBUG=pb_inject_stop)";
 
+    /* The header in progress and the two switches in locals for the walk:
+     * as statics, every word reloads them after the executor's call, which
+     * the compiler must assume can change them. The header
+     * carries over to the next walk through the statics. */
+    uint32_t left = s_left, subch = s_subch, method = s_method;
+    int noninc = s_noninc, exec_on = s_exec_enabled, scan_on = s_scan_enabled;
     /* Bounded at 4 MB of words, a sane single-frame amount: GET that never
      * reaches PUT is a stream this walk is out of step with. */
     while (!why && va != end_va) {
@@ -350,19 +372,59 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         va += 4;
         words++;
 
-        if (s_left) {                         /* a parameter */
+        if (left) {                           /* a parameter */
             /* Same walk, two consumers: the survey counts, the executor
              * acts. Keeping them on one decode means they can never
              * disagree about what the stream said. Only the survey reads
              * the counts (nv2a_pb_scan_report), and under Wine the count
              * costs ~1 ms of a 10k-batch frame, so it runs only then. */
-            if (s_scan_enabled)
-                note(s_subch, s_method);
-            if (s_exec_enabled)
-                nv2a_pb_exec_method(s_subch, s_method, w);
-            if (!s_noninc)
-                s_method += 4;
-            s_left--;
+            if (scan_on)
+                note(subch, method);
+            /* The rest of the header's words in one call where the
+             * executor can take them as a run (nv2a_pb_exec_run), bounded
+             * as the word-by-word walk would stop: at PUT when it lies
+             * ahead, at the window's end and at the word limit. Not for a
+             * survey, which counts every word. Only Kelvin's transform
+             * program and constant windows (0x0B00-0x0BFF) run, so the
+             * inline arrays and vertex data skip the call per word. */
+            else if (exec_on && left > 1 && subch == 0
+                     && method >= 0x0B00 && method < 0x0C00) {
+                uint32_t n = left, room, done;
+                uint64_t t;
+                if (end_va > at && n > (end_va - at) / 4)
+                    n = (end_va - at) / 4;
+                room = (XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE - at) / 4;
+                if (n > room)
+                    n = room;
+                if (n > 0x100000u - words + 1u)
+                    n = 0x100000u - words + 1u;
+                t = nv2a_pb_cost_start();
+                done = nv2a_pb_exec_run(subch, method, noninc,
+                                        (const uint32_t *)(mem + at), n);
+                if (done) {
+                    if (t) {
+                        nv2a_pb_cost_add(t, NV2A_COST_D_EXEC);
+                        nv2a_pb_cost_method(subch, method, t);
+                    }
+                    va = at + 4 * done;
+                    words += done - 1;
+                    if (!noninc)
+                        method += 4 * done;
+                    left -= done;
+                    continue;
+                }
+            }
+            if (exec_on) {
+                uint64_t t = nv2a_pb_cost_start();
+                nv2a_pb_exec_method(subch, method, w);
+                if (t) {
+                    nv2a_pb_cost_add(t, NV2A_COST_D_EXEC);
+                    nv2a_pb_cost_method(subch, method, t);
+                }
+            }
+            if (!noninc)
+                method += 4;
+            left--;
             continue;
         }
         if ((w & 3u) == 1u || (w & 0xE0000003u) == 0x20000000u) {
@@ -377,6 +439,7 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
             tgt = w & ~3u;
             if (in_call) { why = "call inside a call"; break; }
             if (tgt >= XBOX_CONTIG_SIZE) { why = "call outside the window"; break; }
+            s_top_va = at;
             ret_va = va;
             in_call = s_in_call = 1;
             va = XBOX_CONTIG_BASE | tgt;
@@ -391,27 +454,37 @@ void nv2a_pb_scan(uint32_t start_va, uint32_t end_va)
         if ((w & 0xE0030003u) == 0u || (w & 0xE0030003u) == 0x40000000u) {
             /* Only when the walk executes: a survey (RECOMP_PB_SCAN alone)
              * has drawn nothing for GET or an ack to stand for. */
-            if (s_checkpoint && s_exec_enabled > 0 && !in_call
+            if (s_checkpoint && exec_on > 0 && !in_call
                 && words - ckpt_words >= NV2A_PB_CHECKPOINT_WORDS) {
+                uint64_t t = nv2a_pb_cost_start();
                 ckpt_words = words;
                 s_checkpoint(at);
+                nv2a_pb_cost_add(t, NV2A_COST_D_CKPT);
             }
-            s_left   = (w >> 18) & 0x7FFu;
-            s_subch  = (w >> 13) & 7u;
-            s_method =  w & 0x1FFCu;
-            s_noninc = (w & 0xE0000000u) == 0x40000000u;
+            if (!in_call)
+                s_top_va = at;
+            left   = (w >> 18) & 0x7FFu;
+            subch  = (w >> 13) & 7u;
+            method =  w & 0x1FFCu;
+            noninc = (w & 0xE0000000u) == 0x40000000u;
             continue;
         }
         unknown++;
         why = "unknown word";
         break;
     }
+    s_left = left;
+    s_subch = subch;
+    s_method = method;
+    s_noninc = noninc;
     s_in_call = 0;
     /* The walk's reports, before GET moves or a stop's salvage releases a
      * semaphore: the title may read them once either happens. */
     if (s_exec_enabled) {
         extern void nv2a_pb_exec_walk_end(void);
+        uint64_t t = nv2a_pb_cost_start();
         nv2a_pb_exec_walk_end();
+        nv2a_pb_cost_add(t, NV2A_COST_D_WALK);
     }
     if (why) {
         static unsigned said;
